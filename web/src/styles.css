@@ -1318,6 +1318,10 @@ button.small {
   border: 1px solid var(--line);
   min-height: 400px;
 }
+.explore-map .leaflet-control-layers-selector {
+  width: auto;
+  padding: 0;
+}
 .explore .classics {
   max-height: none;
 }

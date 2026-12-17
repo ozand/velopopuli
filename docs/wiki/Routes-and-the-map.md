@@ -18,6 +18,8 @@ Press **Import GPX…**, or drag files onto the window. Any GPX works: exports f
 
 Open **Find a route**.
 
+Choose **CyclOSM** in the top-right corner of the map to see mapped cycle lanes, paths and other cycling infrastructure. Switch back to **Standard** at any time, including if cycling tiles fail to load. Changing the map keeps the current route and waypoints. CyclOSM tiles are hosted by [OpenStreetMap France](https://www.openstreetmap.fr/usage/).
+
 1. Search for a place, or move the map there.
 2. Pick a **Style for new sections**:
    - **Road bike:** fast, direct roads.
