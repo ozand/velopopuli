@@ -306,8 +306,42 @@ impl Buildings {
             .any(|b| (x - b.centre.0).hypot(z - b.centre.1) <= b.radius + reach)
     }
 
+    /// A level pad under the footprint, fading to the surrounding land beyond the walls.
+    /// The same neighbouring footprints are considered on either side of a chunk boundary.
+    pub(super) fn graded_ground(&self, at: (f64, f64), ground: f64) -> f64 {
+        const FADE: f64 = 12.0;
+        let (cx, cz) = chunk_of(at.0, at.1);
+        let mut closest = FADE;
+        let mut grade = ground;
+        for x in cx - 1..=cx + 1 {
+            for z in cz - 1..=cz + 1 {
+                let Some(buildings) = self.by_chunk.get(&(x, z)) else { continue };
+                for b in buildings {
+                    if (at.0 - b.centre.0).hypot(at.1 - b.centre.1) > b.radius + closest {
+                        continue;
+                    }
+                    let d = if inside(&b.ring, at.0, at.1) {
+                        0.0
+                    } else {
+                        (0..b.ring.len()).map(|i| super::scenery::to_segment(at, b.ring[i], b.ring[(i + 1) % b.ring.len()])).fold(f64::INFINITY, f64::min)
+                    };
+                    if d < closest {
+                        closest = d;
+                        grade = b.ground.iter().sum::<f64>() / b.ground.len() as f64;
+                    }
+                }
+            }
+        }
+        let weight = 1.0 - super::height::smoothstep(2.0, FADE, closest);
+        ground + (grade - ground).clamp(-3.0, 3.0) * weight
+    }
+
     /// Extrudes the buildings whose centre lies in chunk `(cx, cz)`.
     pub fn mesh(&self, cx: i32, cz: i32) -> BuildingMesh {
+        self.mesh_on(cx, cz, |_| None)
+    }
+
+    pub(super) fn mesh_on(&self, cx: i32, cz: i32, terrain: impl Fn((f64, f64)) -> Option<f64>) -> BuildingMesh {
         let mut mesh = BuildingMesh::default();
         let Some(list) = self.by_chunk.get(&(cx, cz)) else { return mesh };
         for b in list {
@@ -330,7 +364,15 @@ impl Buildings {
             let at = |p: (f64, f64), y: f64| [p.0, y, p.1];
             for i in 0..n {
                 let (a, c) = (b.ring[i], b.ring[(i + 1) % n]);
-                let (low, high) = b.wall_ground[i];
+                // Near roads the final lattice has been cut or filled since the
+                // footprint was loaded. Keep the sill above its rendered wall grade.
+                let steps = ((c.0 - a.0).hypot(c.1 - a.1) / (WALL_GROUND_SPACING * 0.5)).ceil().max(1.0) as usize;
+                let (low, high) = (0..=steps).fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), j| {
+                    let t = j as f64 / steps as f64;
+                    let p = (a.0 + (c.0 - a.0) * t, a.1 + (c.1 - a.1) * t);
+                    let (lo, hi) = terrain(p).map_or(b.wall_ground[i], |y| (y, y));
+                    (low.min(lo), high.max(hi))
+                });
                 let base = low - 1.5;
                 let window_base = facade_bottom(top, high);
                 // The ring has positive area in (x, z), which puts "outside" on this side of each edge.
@@ -405,6 +447,14 @@ mod height_tests {
             seed: 1,
         };
         let buildings = Buildings { by_chunk: HashMap::from([((0, 0), vec![b])]), count: 1 };
+        assert_eq!(buildings.graded_ground((8.0, 8.0), 101.0), 103.0);
+        assert_eq!(buildings.graded_ground((70.0, 8.0), 101.0), 101.0);
+        let raised = buildings.mesh_on(0, 0, |_| Some(105.0));
+        for (positions, uvs) in raised.positions.chunks_exact(3).zip(raised.uvs.chunks_exact(2)) {
+            if uvs != PLAIN {
+                assert!(positions[1] >= 105.15);
+            }
+        }
         let mesh = buildings.mesh(0, 0);
         let mut textured_on_low_side = 0;
         let mut textured_on_sloping_side = 0;

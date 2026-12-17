@@ -195,6 +195,9 @@ pub struct Sidewalk {
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct StreetDetail {
+    /// A mapped surface crossing on a walking or cycle way.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub marked_crossing: bool,
     pub markings: Option<bool>,
     pub two_way_two_lane: bool,
     /// Number of lanes used for nearby road paint. One suppresses dividers on unmarked roads.
@@ -241,7 +244,7 @@ pub struct MappedWay {
 
 /// Version of what `MappedWay` holds, and of the boundaries asked for with them; caches from
 /// older versions are fetched again.
-pub const WAY_TAGS: u32 = 9;
+pub const WAY_TAGS: u32 = 10;
 
 /// Usual carriageway width in metres for an OpenStreetMap `highway` class.
 pub fn highway_width(highway: &str) -> Option<f64> {
@@ -312,6 +315,7 @@ pub fn way_query(route: &Route, from: usize, to: usize, radius_m: f64, spacing_m
             "[out:json][timeout:25];(way[\"highway\"](around:{radius:.0},{line});",
             "way[\"highway\"~\"^((motorway|trunk|primary|secondary|tertiary)(_link)?|residential|unclassified)$\"]",
             "[~\"^(lanes|width|est_width|lane_markings)$\"~\".+\"](around:{nearby:.0},{line});",
+            "node[\"highway\"=\"crossing\"][~\"^(crossing|crossing:markings)$\"~\"^(unmarked|no|none)$\"](around:{radius:.0},{line});",
             "nw[\"ford\"][\"ford\"!=\"no\"](around:{radius:.0},{line});",
             "way[\"barrier\"~\"^(hedge|hedge_bank|wall|fence)$\"](around:{boundary:.0},{line}););out tags geom;"
         ),
@@ -361,7 +365,18 @@ fn street_detail<'a>(tag: impl Fn(&str) -> Option<&'a str>, highway: &str) -> Op
     let ordinary_road = matches!(highway, "residential" | "unclassified" | "tertiary" | "secondary" | "primary");
     let motor_road = ordinary_road || highway.ends_with("_link") || matches!(highway, "motorway" | "trunk");
     if !motor_road {
-        return None;
+        let path = matches!(highway, "footway" | "cycleway" | "path");
+        let crossing = tag("footway") == Some("crossing") || tag("cycleway") == Some("crossing") || matches!(tag("crossing"), Some("marked" | "zebra" | "traffic_signals" | "uncontrolled"));
+        let unmarked = matches!(tag("crossing"), Some("no" | "unmarked")) || matches!(tag("crossing:markings"), Some("no" | "none"));
+        let structure = ["bridge", "tunnel"].iter().any(|key| tag(key).is_some_and(|value| value != "no")) || tag("layer").is_some_and(|v| v != "0");
+        return (path && crossing && !unmarked && !structure).then_some(StreetDetail {
+            marked_crossing: true,
+            markings: None,
+            two_way_two_lane: false,
+            adjacent_lanes: None,
+            traffic_lanes: None,
+            sidewalks: [None; 2],
+        });
     }
     let two_way = matches!(tag("oneway"), None | Some("no" | "0" | "false")) && !matches!(tag("junction"), Some("roundabout" | "circular"));
     let lane_count = tag("lanes").and_then(|value| value.trim().parse::<u8>().ok()).filter(|lanes| (1..=8).contains(lanes));
@@ -404,6 +419,7 @@ fn street_detail<'a>(tag: impl Fn(&str) -> Option<&'a str>, highway: &str) -> Op
         sidewalk("sidewalk:right", "sidewalk:right:width", "sidewalk:right:kerb", matches!(tag("sidewalk"), Some("right" | "both"))),
     ];
     (traffic_lanes.is_some() || markings.is_some() || adjacent_lanes.is_some() || sidewalks.iter().any(Option::is_some)).then_some(StreetDetail {
+        marked_crossing: false,
         markings,
         two_way_two_lane,
         adjacent_lanes,
@@ -414,7 +430,7 @@ fn street_detail<'a>(tag: impl Fn(&str) -> Option<&'a str>, highway: &str) -> Op
 
 /// Roads and their tags from an Overpass reply produced with `out tags geom`.
 pub fn parse_ways(json: &str) -> Result<Vec<MappedWay>, String> {
-    Ok(Reply::parse(json)?.elements.iter().filter_map(mapped_way).collect())
+    Ok(parse_way_details(json)?.roads)
 }
 
 #[derive(Default)]
@@ -427,8 +443,24 @@ pub struct WayDetails {
 /// The connected road, field boundary and ford layers returned by [`way_query`].
 pub fn parse_way_details(json: &str) -> Result<WayDetails, String> {
     let mut details = WayDetails::default();
-    for element in Reply::parse(json)?.elements {
-        details.roads.extend(mapped_way(&element));
+    let reply = Reply::parse(json)?;
+    // A crossing node can explicitly override the default on its enclosing footway.
+    let unmarked: Vec<_> = reply
+        .elements
+        .iter()
+        .filter(|e| {
+            e.tags.get("highway").is_some_and(|v| v == "crossing")
+                && (matches!(e.tags.get("crossing").map(String::as_str), Some("unmarked" | "no")) || matches!(e.tags.get("crossing:markings").map(String::as_str), Some("no" | "none")))
+        })
+        .filter_map(|e| e.lat.zip(e.lon).map(|(lat, lon)| [lat, lon]))
+        .collect();
+    for element in reply.elements {
+        if let Some(mut way) = mapped_way(&element) {
+            if way.street.is_some_and(|s| s.marked_crossing) && way.line.iter().any(|p| unmarked.contains(p)) {
+                way.street = None;
+            }
+            details.roads.push(way);
+        }
         details.boundaries.extend(mapped_boundary(&element));
         details.fords.extend(mapped_ford(&element));
     }
@@ -610,5 +642,23 @@ mod tests {
         assert_eq!(cached.placement_lanes(), None);
         let old_two_way = StreetDetail { two_way_two_lane: true, ..cached };
         assert_eq!(old_two_way.placement_lanes(), Some(2));
+    }
+
+    #[test]
+    fn only_mapped_surface_crossings_receive_paint() {
+        let marked = |extra: serde_json::Value, node: &str| {
+            let mut tags = serde_json::json!({"highway":"footway","footway":"crossing"});
+            tags.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            let response = serde_json::json!({"elements":[
+                {"tags":tags,"geometry":[{"lat":1.0,"lon":3.0},{"lat":2.0,"lon":3.0}]},
+                {"tags":{"highway":"crossing","crossing":node},"lat":1.0,"lon":3.0}
+            ]});
+            parse_ways(&response.to_string()).unwrap()[0].street.is_some_and(|s| s.marked_crossing)
+        };
+        assert!(marked(serde_json::json!({}), "traffic_signals"));
+        assert!(!marked(serde_json::json!({}), "unmarked"));
+        for tags in [serde_json::json!({"footway":"sidewalk"}), serde_json::json!({"crossing:markings":"no"}), serde_json::json!({"bridge":"yes"}), serde_json::json!({"tunnel":"yes"})] {
+            assert!(!marked(tags, "uncontrolled"));
+        }
     }
 }

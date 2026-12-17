@@ -4,7 +4,7 @@
 
 use super::height::{smoothstep, BLEND, BRIDGE, TUNNEL};
 use super::mesh::TriMesh;
-use super::scenery::{runs, Deck, Overbridge};
+use super::scenery::{runs, Deck, Overbridge, GAUGE, RAIL_HEAD};
 use super::{World, DECK_DEPTH, ROAD_LIFT, ROAD_SECTION};
 
 /// One mesh for the whole route, like the road.
@@ -376,7 +376,7 @@ impl World {
     /// A bridge on another road: a deck from bank to bank, wherever the ground between falls away.
     fn deck(&self, mesh: &mut TriMesh, deck: &Deck) {
         let line = &deck.line;
-        let half = deck.kind.width() / 2.0 + if deck.kind.width() < 3.0 { 0.2 } else { 0.7 };
+        let half = deck.width / 2.0 + if deck.width < 3.0 { 0.2 } else { 0.7 };
         // A footbridge is a slimmer thing than a road bridge.
         let (slab, parapet) = if deck.kind.width() < 3.0 { (0.35, 1.1) } else { (0.9, 0.9) };
         let (surface, concrete, dark) = (rgb(deck.kind.colour()), rgb(CONCRETE), rgb(CONCRETE_DARK));
@@ -389,8 +389,16 @@ impl World {
             }))
             .collect();
         let total = lengths[line.len() - 1].max(1e-9);
-        let (first, last) = (ground(line[0]), ground(line[line.len() - 1]));
-        let top: Vec<f64> = (0..line.len()).map(|i| (first + (last - first) * lengths[i] / total).max(ground(line[i])) + 0.25).collect();
+        let abutment = |p: (f64, f64)| {
+            if let Some((from, to)) = deck.shared_span {
+                let distance = |i: usize| (p.0 - self.route.x[i]).hypot(p.1 - self.route.z[i]);
+                let end = if distance(from) < distance(to) { from } else { to };
+                return self.route.ele[end] as f64 + ROAD_LIFT;
+            }
+            self.profiled_pavement_at(p).unwrap_or_else(|| ground(p) + 0.25)
+        };
+        let (first, last) = (abutment(line[0]), abutment(line[line.len() - 1]));
+        let top: Vec<f64> = (0..line.len()).map(|i| (first + (last - first) * lengths[i] / total).max(ground(line[i]) + 0.05)).collect();
         let side = |i: usize| {
             let (a, b) = (line[i.saturating_sub(1)], line[(i + 1).min(line.len() - 1)]);
             let len = (b.0 - a.0).hypot(b.1 - a.1).max(1e-9);
@@ -404,6 +412,12 @@ impl World {
             mesh.quad([edge(i, -1.0, 0.0), edge(i, 1.0, 0.0), edge(i + 1, 1.0, 0.0), edge(i + 1, -1.0, 0.0)], [0.0, 1.0, 0.0], [surface; 4]);
             mesh.quad([edge(i, -1.0, -slab), edge(i, 1.0, -slab), edge(i + 1, 1.0, -slab), edge(i + 1, -1.0, -slab)], [0.0, -1.0, 0.0], [dark; 4]);
             for s in [-1.0, 1.0] {
+                if deck.kind.is_rail() {
+                    let a = (s * GAUGE - RAIL_HEAD) / (2.0 * half);
+                    let b = (s * GAUGE + RAIL_HEAD) / (2.0 * half);
+                    mesh.quad([edge(i, a, 0.025), edge(i, b, 0.025), edge(i + 1, b, 0.025), edge(i + 1, a, 0.025)], [0.0, 1.0, 0.0], [rgb([0.20, 0.19, 0.19]); 4]);
+                }
+                let parapet = if deck.shared_span.is_some() { 0.0 } else { parapet };
                 let n = side(i);
                 mesh.quad([edge(i, s, -slab), edge(i + 1, s, -slab), edge(i + 1, s, parapet), edge(i, s, parapet)], [n.0 * s, 0.0, n.1 * s], [dark, dark, concrete, concrete]);
             }
@@ -494,6 +508,52 @@ impl World {
                 mesh.quad([[a.0 .0, foot(&a), a.0 .1], [b.0 .0, foot(&b), b.0 .1], [b.0 .0, b.2, b.0 .1], [a.0 .0, a.2, a.0 .1]], [dz, 0.0, -dx], [bank; 4]);
                 mesh.quad([[a.1 .0, foot(&a), a.1 .1], [b.1 .0, foot(&b), b.1 .1], [b.1 .0, b.2, b.1 .1], [a.1 .0, a.2, a.1 .1]], [-dz, 0.0, dx], [bank; 4]);
                 s += 6.0;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod bridge_tests {
+    use super::*;
+    use crate::gpx::{build_route, RawPoint};
+    use crate::world::{Crossing, RoadKind, Scenery};
+    use std::sync::Arc;
+
+    #[test]
+    fn parallel_bridge_retains_both_tracks_and_the_other_carriageway() {
+        let start = RawPoint { lat: 45.0, lon: 7.0, ele: Some(100.0) };
+        let end = RawPoint { lat: 45.006, lon: 7.0, ele: Some(100.0) };
+        let route = Arc::new(build_route("shared bridge", &[start, end]).unwrap());
+        let bridge = |kind, x, reverse| {
+            let mut line = [-25.0, 25.0].map(|z| {
+                let (lat, lon) = route.to_lat_lon(x, z);
+                [lat, lon]
+            });
+            if reverse {
+                line.reverse();
+            }
+            Crossing { kind, tunnel: false, line: line.to_vec() }
+        };
+        let crossings = vec![
+            bridge(RoadKind::Main, 10.0, true),
+            bridge(RoadKind::Tram, 3.0, true),
+            bridge(RoadKind::Tram, 7.0, false),
+            bridge(RoadKind::Footway, 13.0, false),
+            bridge(RoadKind::Main, 0.0, false),
+            bridge(RoadKind::Cycleway, -3.0, false),
+        ];
+        let scenery = Scenery { crossings, ..Default::default() };
+        let world = World::with_map_course(route, None, 0.0, Some(&scenery), &[], true);
+        assert_eq!(world.scene.counts.bridges, 1);
+        assert_eq!(world.scene.decks.len(), 5);
+        assert_eq!(world.scene.decks.iter().filter(|d| d.kind == RoadKind::Tram).count(), 2);
+        for deck in &world.scene.decks {
+            assert!(deck.line[0].0.abs() > 2.0);
+            let mut mesh = TriMesh::default();
+            world.deck(&mut mesh, deck);
+            for z in [-22.0, 0.0, 22.0] {
+                assert!(mesh.positions.chunks_exact(3).any(|p| (p[1] - 100.07).abs() < 0.01 && (p[2] - z).abs() < 3.1));
             }
         }
     }

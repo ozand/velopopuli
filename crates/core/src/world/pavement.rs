@@ -29,7 +29,7 @@ pub(super) fn profiled(strip: &RoadStrip) -> bool {
     strip.profile_segment.is_some() && !strip.steel && profile_kind(strip.kind)
 }
 
-fn contains(quad: &[Point; 4], at: Point) -> bool {
+pub(super) fn contains(quad: &[Point; 4], at: Point) -> bool {
     let mut positive = false;
     let mut negative = false;
     for i in 0..4 {
@@ -236,7 +236,29 @@ impl World {
             return Vec::new();
         }
         let n = self.route.n;
-        (0..n).map(|i| (i + 1 < n || self.route.closed) && self.map_covers_interval(i, (i + 1) % n)).collect()
+        let mut covered: Vec<_> = (0..n).map(|i| (i + 1 < n || self.route.closed) && self.map_covers_interval(i, (i + 1) % n)).collect();
+        // A rider changing between a sidewalk and a parallel carriageway may
+        // traverse a short verge. The GPS trace is no evidence for a new road.
+        let mut start = 0;
+        for end in 0..n {
+            if !covered[end] {
+                continue;
+            }
+            if start > 0 && start < end && (end - start) as f64 * self.route.step <= 20.0 {
+                let point = |i: usize| (self.route.x[i], self.route.z[i]);
+                let sides = [start - 1, end].map(|i| self.pavement_strip_at(point(i)).map(|s| s.kind.is_path()));
+                if matches!(sides, [Some(true), Some(false)] | [Some(false), Some(true)])
+                    && (start..=end).all(|i| {
+                        let p = point(i);
+                        self.field.kinds()[i] == OPEN && !self.scene.fords.iter().any(|&f| f.abs_diff(i) <= 1) && self.strips_at(p).any(|s| to_segment(p, s.a, s.b) <= s.half + 2.0)
+                    })
+                {
+                    covered[start..end].fill(true);
+                }
+            }
+            start = end + 1;
+        }
+        covered
     }
 
     pub(super) fn road_follows_map(&self, i: usize) -> bool {
@@ -361,7 +383,7 @@ mod tests {
         assert_eq!(route.ele[22], 104.0);
         let (x, z) = (route.x[22], route.z[22] + 9.0);
         let foundation = world.field.surface(x, z).0;
-        assert!((foundation - (world.field.roadbed_ground(x, z) - 0.20)).abs() < 0.01);
+        assert!((foundation - (world.field.roadbed_ground(x, z) - super::super::height::SHOULDER_DROP)).abs() < 0.01);
         let visual = |i| route.ele[i] as f64 + world.rider_lift(i);
         for i in 15..32 {
             assert!((visual(i + 1) - visual(i)).abs() < 0.15);
@@ -376,7 +398,7 @@ mod tests {
         let ground = world.chunk(0, 0);
         // This vertex feeds terrain under the fallback ribbon even though the
         // raw terrain and GPS profile are both 100 m.
-        assert!((ground.positions[3 * (super::super::CELLS + 1) + 1] - 97.8).abs() < 0.02);
+        assert!((ground.positions[3 * (super::super::CELLS + 1) + 1] - 97.94).abs() < 0.02);
     }
 
     #[test]
