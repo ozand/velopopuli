@@ -34,6 +34,44 @@ function fmtGap(seconds: number): string {
   return `${seconds <= 0 ? '−' : '+'}${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`
 }
 
+function MapCoverage({ coverage }: { coverage: RideInit['mapCoverage'] }): React.JSX.Element | null {
+  const { planned, buildings, ways, tagged, footprints } = coverage
+  if (!planned || (buildings === null && ways === null)) return null
+  const completed = (buildings ?? 0) + (ways ?? 0)
+  const total = planned * (Number(buildings !== null) + Number(ways !== null))
+  return (
+    <details
+      className="map-coverage"
+      onKeyDown={(event) => {
+        if (event.key === ' ') event.stopPropagation()
+      }}
+    >
+      <summary>OSM queries · {Math.floor((100 * completed) / total)}% complete</summary>
+      {buildings !== null && (
+        <div>
+          Building stretches{' '}
+          <b>
+            {buildings}/{planned}
+          </b>
+        </div>
+      )}
+      {ways !== null && (
+        <div>
+          Street stretches{' '}
+          <b>
+            {ways}/{planned}
+          </b>
+        </div>
+      )}
+      {buildings !== null && (
+        <div>
+          Height or levels <b>{footprints ? `${tagged}/${footprints} (${Math.floor((100 * tagged) / footprints)}%)` : 'No outlines'}</b>
+        </div>
+      )}
+    </details>
+  )
+}
+
 export function Ride({ request, onExit, onDevices, onFinish }: Props): React.JSX.Element {
   const routeId = request.routeId
   const { settings, update } = useSettings()
@@ -156,6 +194,7 @@ export function Ride({ request, onExit, onDevices, onFinish }: Props): React.JSX
           realTerrain: started.realTerrain,
           buildings: started.buildings,
           scenery: started.scenery,
+          mapCoverage: started.mapCoverage,
           covered: started.covered,
           native: nativeRef.current,
           frames: () => frames,
@@ -569,6 +608,7 @@ export function Ride({ request, onExit, onDevices, onFinish }: Props): React.JSX
             )}
             <MiniMap route={route} lat={hud.lat} lon={hud.lon} />
             <RideCoordinates lat={hud.lat} lon={hud.lon} />
+            <MapCoverage coverage={init.mapCoverage} />
             {settings.look.photos && routeId !== 'demo' && <StreetPhoto distance={hud.distance} />}
           </div>
 

@@ -22,7 +22,7 @@ struct Segment {
     ends: [Point; 2],
     nodes: [Point; 2],
     oneway: bool,
-    access_penalty: f64,
+    cycling: [RideDirection; 2],
     chainage: f64,
     loop_length: Option<f64>,
     structure: bool,
@@ -33,6 +33,7 @@ struct Segment {
 #[derive(Clone, Copy)]
 struct Candidate {
     segment: Segment,
+    direction: RideDirection,
     foot: Point,
     chainage: f64,
     lateral: f64,
@@ -91,40 +92,86 @@ fn transition(from: Option<Candidate>, to: Option<Candidate>, step: f64) -> f64 
     }
 }
 
-/// Shortbread draws a busway as a minor road without retaining its highway type.
-/// Identify those vectors from the detailed OSM geometry, where bicycle access is known.
-fn restricted_busways(route: &Route, scenery: &Scenery) -> HashMap<(i32, i32), Vec<[Point; 2]>> {
-    let mut index: HashMap<(i32, i32), Vec<[Point; 2]>> = HashMap::new();
-    for way in scenery.ways.iter().filter(|w| w.highway == "busway" && !matches!(w.bicycle, Some(BicycleAccess::Allowed | BicycleAccess::Limited))) {
+/// Tile fragments can run opposite to the original OSM way. Resolve both riding
+/// directions once per piece and keep motor traffic direction for lane placement.
+#[derive(Clone, Copy)]
+struct RideDirection {
+    access: Option<BicycleAccess>,
+    network: bool,
+    blocked: bool,
+}
+
+impl RideDirection {
+    fn unrestricted(self) -> bool {
+        !self.blocked && matches!(self.access, None | Some(BicycleAccess::Allowed))
+    }
+}
+
+struct TaggedPiece<'a> {
+    ends: [Point; 2],
+    way: &'a super::MappedWay,
+    kind: RoadKind,
+}
+
+type CyclingIndex<'a> = HashMap<(i32, i32), Vec<TaggedPiece<'a>>>;
+
+fn cycling_index<'a>(route: &Route, scenery: &'a Scenery) -> CyclingIndex<'a> {
+    let mut index = CyclingIndex::new();
+    for way in scenery.ways.iter().filter(|w| w.highway == "busway" || w.cycling.is_some() || w.bicycle.is_some()) {
+        let Some(kind) = super::mvt::road_kind(&way.highway, false, false) else { continue };
         let local: Vec<_> = way.line.iter().map(|p| route.to_local(p[0], p[1])).collect();
         for pair in resample(&local, REACH).windows(2) {
             let [a, b] = [pair[0], pair[1]];
             let middle = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
-            index.entry(cell(middle)).or_default().push([a, b]);
+            index.entry(cell(middle)).or_default().push(TaggedPiece { ends: [a, b], way, kind });
         }
     }
     index
 }
 
-fn on_restricted_busway(index: &HashMap<(i32, i32), Vec<[Point; 2]>>, ends: [Point; 2], middle: Point) -> bool {
+fn ride_directions(index: &CyclingIndex<'_>, kind: RoadKind, [a, b]: [Point; 2], middle: Point, oneway: bool, tile_access: Option<BicycleAccess>) -> [RideDirection; 2] {
     let (cx, cz) = cell(middle);
-    let [a, b] = ends;
     let (dx, dz) = (b.0 - a.0, b.1 - a.1);
-    (cx - 1..=cx + 1).any(|x| {
-        (cz - 1..=cz + 1).any(|z| {
-            index.get(&(x, z)).is_some_and(|pieces| {
-                pieces.iter().any(|&[u, v]| {
-                    let (vx, vz) = (v.0 - u.0, v.1 - u.1);
-                    let span = vx.hypot(vz);
-                    span > 0.01 && (dx * vx + dz * vz).abs() >= 0.95 * dx.hypot(dz) * span && distance(middle, nearest_on_segment(middle, u, v)) <= 0.9
-                })
-            })
-        })
+    let mut nearest = 0.9;
+    let mut detail = super::CyclingDetail::default();
+    let mut general = tile_access;
+    let mut busway = false;
+    for x in cx - 1..=cx + 1 {
+        for z in cz - 1..=cz + 1 {
+            for piece in index.get(&(x, z)).into_iter().flatten().filter(|p| p.kind == kind) {
+                let [u, v] = piece.ends;
+                let (vx, vz) = (v.0 - u.0, v.1 - u.1);
+                let dot = dx * vx + dz * vz;
+                let d = distance(middle, nearest_on_segment(middle, u, v));
+                if d > nearest || vx.hypot(vz) < 0.01 || dot.abs() < 0.95 * dx.hypot(dz) * vx.hypot(vz) {
+                    continue;
+                }
+                nearest = d;
+                busway = piece.way.highway == "busway";
+                general = piece.way.bicycle.or(tile_access);
+                detail = piece.way.cycling.unwrap_or_default();
+                if dot < 0. {
+                    detail.access.reverse();
+                    detail.route.reverse();
+                    detail.oneway = detail.oneway.map(|n| -n);
+                }
+            }
+        }
+    }
+    [0, 1].map(|i| {
+        let access = detail.access[i].or(general);
+        let wrong_way = match detail.oneway {
+            Some(0) => false,
+            Some(direction) => (direction == 1) != (i == 0),
+            None => oneway && i == 1 && detail.access[i] != Some(BicycleAccess::Allowed),
+        };
+        let blocked = wrong_way || access == Some(BicycleAccess::Prohibited) || (busway && !matches!(access, Some(BicycleAccess::Allowed | BicycleAccess::Limited)));
+        RideDirection { access, network: detail.route[i], blocked }
     })
 }
 
 fn motor(segment: Segment, roads: &[&super::Road]) -> bool {
-    !segment.structure && segment.access_penalty == 0.0 && matches!(roads[segment.way].kind, RoadKind::Major | RoadKind::Main | RoadKind::Minor | RoadKind::Service)
+    !segment.structure && matches!(roads[segment.way].kind, RoadKind::Major | RoadKind::Main | RoadKind::Minor | RoadKind::Service)
 }
 
 /// Follow a matched arm towards a missing corner. Tile cuts may split a street
@@ -146,7 +193,7 @@ fn arm(start: Candidate, previous: Point, reverse: bool, roads: &[&super::Road],
                         continue;
                     }
                     for (q, backwards) in [(a, true), (b, false)] {
-                        if seg.oneway && backwards != reverse || distance(p, q) < 0.4 {
+                        if !seg.cycling[usize::from(backwards != reverse)].unrestricted() || distance(p, q) < 0.4 {
                             continue;
                         }
                         let cosine = ((p.0 - last.0) * (q.0 - p.0) + (p.1 - last.1) * (q.1 - p.1)) / (distance(p, last) * distance(p, q)).max(1e-8);
@@ -246,7 +293,7 @@ fn prefer_carriageway(p: Point, candidates: &mut [(Candidate, f64)], roads: &[&s
     };
     let outside = distance(p, alt.foot) - alternative_half;
     if outside <= 0.0
-        || alternative.bicycle == Some(BicycleAccess::Allowed)
+        || alt.direction.access == Some(BicycleAccess::Allowed)
         || candidates.iter().any(|(c, cost)| !c.segment.structure && roads[c.segment.way].kind == RoadKind::Cycleway && *cost <= alt_cost)
     {
         return;
@@ -255,7 +302,7 @@ fn prefer_carriageway(p: Point, candidates: &mut [(Candidate, f64)], roads: &[&s
         let Some(i) = c.segment.approach else {
             return false;
         };
-        if c.segment.way == alt.segment.way || c.segment.structure != alt.segment.structure || c.segment.access_penalty != 0.0 {
+        if c.segment.way == alt.segment.way || c.segment.structure != alt.segment.structure || !c.direction.unrestricted() {
             return false;
         }
         match roads[i].kind {
@@ -313,12 +360,12 @@ fn prefer_carriageway(p: Point, candidates: &mut [(Candidate, f64)], roads: &[&s
 /// form a connected route and most fixes lie outside the walking surface.
 fn keep_connected_street(route: &Route, roads: &[&super::Road], details: &NearbyRoadDetails, rows: &[Vec<Choice>], matched: &mut [Option<Candidate>]) {
     for start in 1..matched.len() - 1 {
-        let Some(mut previous) = matched[start - 1].filter(|c| motor(c.segment, roads)) else { continue };
+        let Some(mut previous) = matched[start - 1].filter(|c| c.direction.unrestricted() && motor(c.segment, roads)) else { continue };
         if matched[start].is_some() {
             continue;
         }
         let limit = (start + 1 + (120.0 / route.step) as usize).min(matched.len());
-        let Some(end) = (start + 1..limit).find(|&i| matched[i].is_some_and(|c| motor(c.segment, roads))) else { continue };
+        let Some(end) = (start + 1..limit).find(|&i| matched[i].is_some_and(|c| c.direction.unrestricted() && motor(c.segment, roads))) else { continue };
         if end < start + 3 || matched[end - 1].is_some() {
             continue;
         }
@@ -327,7 +374,7 @@ fn keep_connected_street(route: &Route, roads: &[&super::Road], details: &Nearby
         for i in start..end {
             let at = (route.x[i], route.z[i]);
             if let Some(c) = matched[i] {
-                if c.segment.structure || roads[c.segment.way].kind != RoadKind::Footway || roads[c.segment.way].bicycle.is_some() {
+                if c.segment.structure || roads[c.segment.way].kind != RoadKind::Footway || c.direction.access.is_some() {
                     break;
                 }
                 let width = details.mapped_width(RoadKind::Footway, c.segment.ends).unwrap_or_else(|| RoadKind::Footway.width());
@@ -340,7 +387,7 @@ fn keep_connected_street(route: &Route, roads: &[&super::Road], details: &Nearby
             let Some(next) = rows[i]
                 .iter()
                 .filter_map(|choice| choice.candidate)
-                .filter(|c| motor(c.segment, roads) && transition(Some(previous), Some(*c), route.step).is_finite())
+                .filter(|c| c.direction.unrestricted() && motor(c.segment, roads) && transition(Some(previous), Some(*c), route.step).is_finite())
                 .min_by(|a, b| distance(a.foot, at).total_cmp(&distance(b.foot, at)))
             else {
                 break;
@@ -358,15 +405,12 @@ fn keep_connected_street(route: &Route, roads: &[&super::Road], details: &Nearby
 pub fn match_road(route: &Route, scenery: &Scenery) -> Option<(Route, Vec<bool>)> {
     let point = |i| (route.x[i], route.z[i]);
     let mut index: HashMap<(i32, i32), Vec<Segment>> = HashMap::new();
-    let busways = restricted_busways(route, scenery);
+    let cycling = cycling_index(route, scenery);
     let details = NearbyRoadDetails::new(route, &scenery.ways, &scenery.roads);
     let surface_roads: Vec<_> = scenery.roads.iter().filter(|r| !r.kind.is_rail()).collect();
-    let roads = surface_roads.iter().map(|r| {
-        let check_busway = r.kind == RoadKind::Minor && !matches!(r.bicycle, Some(BicycleAccess::Allowed | BicycleAccess::Limited));
-        (&r.line, r.oneway, r.bicycle.map_or(0.0, BicycleAccess::match_penalty), None, check_busway)
-    });
-    let crossings = scenery.crossings.iter().filter(|r| !r.kind.is_rail()).map(|r| (&r.line, false, 0.0, Some(r), false));
-    for (way, (line, mut oneway, mut access_penalty, crossing, check_busway)) in roads.chain(crossings).enumerate() {
+    let roads = surface_roads.iter().map(|r| (&r.line, r.kind, r.oneway, r.bicycle, None));
+    let crossings = scenery.crossings.iter().filter(|r| !r.kind.is_rail()).map(|r| (&r.line, r.kind, false, None, Some(r)));
+    for (way, (line, kind, mut oneway, mut access, crossing)) in roads.chain(crossings).enumerate() {
         let local: Vec<_> = line.iter().map(|p| route.to_local(p[0], p[1])).collect();
         let structure = crossing.is_some();
         let approach = match crossing {
@@ -376,7 +420,7 @@ pub fn match_road(route: &Route, scenery: &Scenery) -> Option<(Route, Vec<bool>)
         };
         if let Some(i) = approach.filter(|_| structure) {
             oneway = surface_roads[i].oneway;
-            access_penalty = surface_roads[i].bicycle.map_or(0., BicycleAccess::match_penalty);
+            access = surface_roads[i].bicycle;
         }
         let loop_length = local.first().zip(local.last()).filter(|&(a, b)| distance(*a, *b) < 1.0).map(|_| local.windows(2).map(|pair| distance(pair[0], pair[1])).sum());
         let mut chainage = 0.0;
@@ -394,10 +438,8 @@ pub fn match_road(route: &Route, scenery: &Scenery) -> Option<(Route, Vec<bool>)
             for i in 0..pieces {
                 let ends = [at(i), at(i + 1)];
                 let middle = ((ends[0].0 + ends[1].0) / 2.0, (ends[0].1 + ends[1].1) / 2.0);
-                if check_busway && on_restricted_busway(&busways, ends, middle) {
-                    continue;
-                }
-                index.entry(cell(middle)).or_default().push(Segment { way, ends, nodes, oneway, access_penalty, chainage: chainage + distance(nodes[0], ends[0]), loop_length, structure, approach });
+                let cycling = ride_directions(&cycling, kind, ends, middle, oneway, access);
+                index.entry(cell(middle)).or_default().push(Segment { way, ends, nodes, oneway, cycling, chainage: chainage + distance(nodes[0], ends[0]), loop_length, structure, approach });
             }
             chainage += length;
         }
@@ -415,15 +457,20 @@ pub fn match_road(route: &Route, scenery: &Scenery) -> Option<(Route, Vec<bool>)
                     let [a, b] = segment.ends;
                     let delta = (b.0 - a.0, b.1 - a.1);
                     let cosine = (delta.0 * heading.0 + delta.1 * heading.1) / (distance(a, b) * distance(before, after)).max(1e-9);
-                    let alignment = if segment.oneway { cosine } else { cosine.abs() };
-                    if alignment < 0.65 {
+                    let direction = segment.cycling[usize::from(cosine < 0.)];
+                    let alignment = cosine.abs();
+                    if direction.blocked || alignment < 0.65 {
                         continue;
                     }
                     let foot = nearest_on_segment(p, a, b);
                     let d = distance(p, foot);
                     if d <= REACH {
                         let chainage = segment.chainage + distance(a, foot);
-                        candidates.push((Candidate { segment, foot, chainage, lateral: 0.0 }, d + 2.0 * (1.0 - alignment) + segment.access_penalty));
+                        // Relation membership can break a sub-metre tie. Never use it to
+                        // waive restrictions or to pull a clear fix to another way.
+                        let bonus = if direction.network && direction.unrestricted() { 0.35 } else { 0. };
+                        let cost = d + 2.0 * (1.0 - alignment) + direction.access.map_or(0., BicycleAccess::match_penalty) - bonus;
+                        candidates.push((Candidate { segment, direction, foot, chainage, lateral: 0.0 }, cost));
                     }
                 }
             }
@@ -456,20 +503,17 @@ pub fn match_road(route: &Route, scenery: &Scenery) -> Option<(Route, Vec<bool>)
     // A turn may briefly snap to a crossing footway before losing the street.
     let mut turns = HashMap::new();
     for i in 1..matched.len() - 1 {
-        let Some(a) = matched[i].filter(|c| motor(c.segment, &surface_roads)) else { continue };
-        if matched[i + 1].is_some_and(|c| motor(c.segment, &surface_roads)) {
+        let Some(a) = matched[i].filter(|c| c.direction.unrestricted() && motor(c.segment, &surface_roads)) else { continue };
+        if matched[i + 1].is_some_and(|c| c.direction.unrestricted() && motor(c.segment, &surface_roads)) {
             continue;
         }
         let Some(prev) = matched[i - 1].filter(|c| c.segment.way == a.segment.way) else { continue };
-        let end = (i + 1..(i + 2 + (45.0 / route.step) as usize).min(matched.len() - 1)).find(|&j| matched[j].is_some_and(|c| motor(c.segment, &surface_roads)));
+        let end = (i + 1..(i + 2 + (45.0 / route.step) as usize).min(matched.len() - 1)).find(|&j| matched[j].is_some_and(|c| c.direction.unrestricted() && motor(c.segment, &surface_roads)));
         let Some(j) = end else { continue };
         let b = matched[j].unwrap();
         let Some(next) = matched[j + 1].filter(|c| c.segment.way == b.segment.way) else { continue };
         if matched[i + 1..j].iter().all(Option::is_some)
-            || matched[i + 1..j]
-                .iter()
-                .flatten()
-                .any(|c| c.segment.structure || surface_roads[c.segment.way].kind != RoadKind::Footway || surface_roads[c.segment.way].bicycle == Some(BicycleAccess::Allowed))
+            || matched[i + 1..j].iter().flatten().any(|c| c.segment.structure || surface_roads[c.segment.way].kind != RoadKind::Footway || c.direction.access == Some(BicycleAccess::Allowed))
         {
             continue;
         }
@@ -585,6 +629,62 @@ mod tests {
 
     fn road(line: &[(f64, f64)]) -> Road {
         Road { kind: RoadKind::Main, oneway: false, bicycle: None, line: line.iter().map(|&(x, z)| point(x, z)).collect() }
+    }
+
+    fn bicycle_way(tags: serde_json::Value, z: f64, role: &str) -> Vec<crate::world::MappedWay> {
+        crate::world::parse_ways(
+            &serde_json::json!({"elements":[
+                {"type":"relation","id":9,"tags":{"type":"route","route":"bicycle","network":"rcn"},
+                    "members":[{"type":"way","ref":12,"role":role},{"type":"node","ref":13,"role":""}]},
+                {"type":"way","id":12,"tags":tags,"geometry":[{"lat":-z/111000.,"lon":0.},{"lat":-z/111000.,"lon":220./111000.}]}
+            ]})
+            .to_string(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn bicycle_membership_breaks_ties_but_cannot_replace_reliable_gps_or_access() {
+        let path = |z| Road { kind: RoadKind::Footway, ..road(&[(0., z), (220., z)]) };
+        let mut scene = Scenery { roads: vec![path(0.), path(6.)], ways: bicycle_way(serde_json::json!({"highway":"footway"}), 6., "forward"), ..Default::default() };
+        let choose = |z, reverse, scene: &Scenery| {
+            let mut line = [(0., z), (220., z)];
+            if reverse {
+                line.reverse();
+            }
+            let (r, _) = match_road(&coast(&line), scene).unwrap();
+            -r.sample_at(120.).lat * 111000.
+        };
+        let cached: crate::world::MappedWay = serde_json::from_str(&serde_json::to_string(&scene.ways[0]).unwrap()).unwrap();
+        assert_eq!(cached.osm_id, Some(12));
+        assert_eq!(cached.cycling.unwrap().route, [true, false]);
+        assert!((choose(2.9, false, &scene) - 6.).abs() < 0.1);
+        assert!(choose(2.9, true, &scene).abs() < 0.1);
+        assert!(choose(0.2, false, &scene).abs() < 0.1);
+        scene.ways = bicycle_way(serde_json::json!({"highway":"footway","bicycle":"no"}), 6., "");
+        assert!(choose(3.1, false, &scene).abs() < 0.1);
+        scene.ways.clear();
+        assert!(choose(2.9, false, &scene).abs() < 0.1);
+    }
+
+    #[test]
+    fn contraflow_respects_osm_orientation_and_directional_restrictions() {
+        let matches = |tags, reverse_tile: bool| {
+            let mut street = Road { oneway: true, ..road(&[(0., 0.), (220., 0.)]) };
+            if reverse_tile {
+                street.line.reverse();
+            }
+            let scene = Scenery { roads: vec![street], ways: bicycle_way(tags, 0., ""), ..Default::default() };
+            [match_road(&coast(&[(0., 0.), (220., 0.)]), &scene).is_some(), match_road(&coast(&[(220., 0.), (0., 0.)]), &scene).is_some()]
+        };
+        assert_eq!(matches(serde_json::json!({"highway":"secondary"}), false), [true, false]);
+        assert_eq!(matches(serde_json::json!({"highway":"secondary","oneway:bicycle":"no"}), false), [true, true]);
+        assert_eq!(matches(serde_json::json!({"highway":"secondary","cycleway":"opposite_lane"}), false), [true, true]);
+        assert_eq!(matches(serde_json::json!({"highway":"secondary","oneway:bicycle":"-1"}), false), [false, true]);
+        assert_eq!(matches(serde_json::json!({"highway":"secondary","oneway:bicycle":"yes"}), true), [true, false]);
+        assert_eq!(matches(serde_json::json!({"highway":"secondary","oneway:bicycle":"no","bicycle:backward":"no"}), true), [true, false]);
+        assert_eq!(matches(serde_json::json!({"highway":"secondary","bicycle":"no","bicycle:backward":"yes"}), false), [false, true]);
+        assert_eq!(matches(serde_json::json!({"highway":"secondary","bicycle":"no","cycleway":"opposite"}), false), [false, false]);
     }
 
     #[test]
@@ -820,13 +920,13 @@ mod tests {
             ends: [(0.0, 0.0), (10.0, 0.0)],
             nodes: [(0.0, 0.0), (10.0, 0.0)],
             oneway: false,
-            access_penalty: 0.0,
+            cycling: [RideDirection { access: None, network: false, blocked: false }; 2],
             chainage: 0.0,
             loop_length: None,
             structure: false,
             approach: Some(7),
         };
-        let from = Candidate { segment: same_way, foot: (3.0, 0.0), chainage: 3.0, lateral: 0.0 };
+        let from = Candidate { segment: same_way, direction: same_way.cycling[0], foot: (3.0, 0.0), chainage: 3.0, lateral: 0.0 };
         let adjacent_arm = Candidate { foot: (4.0, 3.0), chainage: 83.0, ..from };
         assert!(transition(Some(from), Some(adjacent_arm), 5.0).is_infinite());
         let next = Candidate { foot: (8.0, 0.0), chainage: 8.0, ..from };

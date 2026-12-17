@@ -1062,9 +1062,10 @@ mod buildings {
     fn builds_a_query_along_the_route() {
         let route = build_route("flat", &straight(1000.0, |_| Some(100.0))).unwrap();
         let q = overpass_query(&route, 0, route.n, 350.0, 100.0);
-        assert!(q.starts_with("[out:json][timeout:25];(way[\"building\"](around:350,45.00000,7.00000,"));
+        assert!(q.starts_with("[out:json][timeout:25];(wr[\"building\"](around:350,45.00000,7.00000,"));
         assert!(q.ends_with("out geom;"));
-        // ~11 points at 100 m spacing plus the end point, used once for ways and once for relations.
+        assert!(q.contains(r#"wr["building:part"]"#));
+        // Each corridor is used once for buildings and once for their parts.
         assert_eq!(q.matches("7.00000").count(), 24);
     }
 
@@ -1072,7 +1073,89 @@ mod buildings {
     fn footprint(route: &Route, id: u64, height: f32, outline: &[(f64, f64)]) -> Footprint {
         let mut ring: Vec<[f64; 2]> = outline.iter().map(|(x, z)| route.to_lat_lon(*x, *z)).map(|(lat, lon)| [lat, lon]).collect();
         ring.push(ring[0]);
-        Footprint { id, height, ring, measured: false, levels: None }
+        Footprint { id, height, ring, ..Default::default() }
+    }
+
+    #[test]
+    fn joins_multipolygon_members_and_keeps_courtyards_open() {
+        let reply = r#"{"elements":[
+            {"id":5,"tags":{"building":"yes"},"members":[
+                {"ref":1,"role":"outer","geometry":[{"lat":0,"lon":0},{"lat":0,"lon":4},{"lat":4,"lon":4}]},
+                {"ref":2,"role":"outer","geometry":[{"lat":0,"lon":0},{"lat":4,"lon":0},{"lat":4,"lon":4}]},
+                {"ref":3,"role":"inner","geometry":[{"lat":1,"lon":1},{"lat":1,"lon":2},{"lat":2,"lon":2},{"lat":2,"lon":1},{"lat":1,"lon":1}]},
+                {"ref":4,"role":"inner","geometry":[{"lat":1,"lon":1},null,{"lat":2,"lon":2}]}]},
+            {"id":6,"tags":{"building:part":"yes","height":"13","min_height":"4","building:min_level":"1"},
+             "geometry":[{"lat":0,"lon":0},{"lat":0,"lon":1},{"lat":1,"lon":1},{"lat":0,"lon":0}]},
+            {"id":7,"tags":{"building:part":"yes","building:levels":"4","building:min_level":"2"},
+             "geometry":[{"lat":2,"lon":0},{"lat":2,"lon":1},{"lat":3,"lon":1},{"lat":2,"lon":0}]}
+        ]}"#;
+        let parsed = parse_overpass(reply).unwrap();
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].ring.len(), 5);
+        assert_eq!(parsed[0].holes.len(), 1);
+        assert!(parsed[1].part);
+        assert_eq!((parsed[1].min_height, parsed[2].min_height), (4., 6.));
+
+        let route = Arc::new(build_route("flat", &straight(1000., |_| Some(100.))).unwrap());
+        let rect = |x, z, w| footprint(&route, 9, 10., &[(x, z), (x + w, z), (x + w, z + w), (x, z + w)]);
+        let mut block = rect(30., 30., 40.);
+        block.holes.push(rect(40., 40., 20.).ring);
+        let world = World::new(route, None, 0.).with_buildings(&[block]);
+        assert!(world.buildings.covers(35., 35.));
+        assert!(!world.buildings.covers(50., 50.));
+        let mesh = world.buildings.mesh(0, 0);
+        let mut area = 0.;
+        let mut courtyard_wall = false;
+        for (tri, normal) in mesh.positions.chunks_exact(9).zip(mesh.normals.chunks_exact(9)) {
+            if normal[1] > 0.99 {
+                area += ((tri[3] - tri[0]) * (tri[8] - tri[2]) - (tri[6] - tri[0]) * (tri[5] - tri[2])).abs() / 2.;
+            }
+            if tri.chunks_exact(3).all(|p| p[0] == 40.) && normal[0] > 0.99 {
+                courtyard_wall = true;
+            }
+        }
+        assert!((area - 1200.).abs() < 0.01);
+        assert!(courtyard_wall);
+    }
+
+    #[test]
+    fn adjacent_wings_replace_the_parent_and_raised_parts_have_clearance() {
+        let route = Arc::new(build_route("flat", &straight(1000., |_| Some(100.))).unwrap());
+        let rect = |id, x0, x1, height| {
+            let mut f = footprint(&route, id, height, &[(x0, 20.), (x1, 20.), (x1, 40.), (x0, 40.)]);
+            f.part = id > 1;
+            f.measured = true;
+            f
+        };
+        let parent = rect(1, 30., 70., 70.);
+        let west = rect(2, 30., 50., 9.);
+        let east = rect(3, 50., 70., 18.);
+        let mut upper = rect(4, 80., 95., 15.);
+        upper.min_height = 6.;
+        upper.min_level = 2;
+        upper.levels = Some(5);
+        let partial = World::new(route.clone(), None, 0.).with_buildings(&[parent.clone(), west.clone()]);
+        assert!(partial.buildings.covers(60., 30.), "unmapped half remains");
+        let world = World::new(route, None, 0.).with_buildings(&[parent, west, east, upper]);
+        assert_eq!(world.buildings.count(), 3);
+        let mesh = world.buildings.mesh(0, 0);
+        let mut top = [f32::NEG_INFINITY; 3];
+        let mut base = f32::INFINITY;
+        for p in mesh.positions.chunks_exact(3) {
+            let i = if p[0] < 50. {
+                0
+            } else if p[0] < 80. {
+                1
+            } else {
+                2
+            };
+            top[i] = top[i].max(p[1]);
+            if i == 2 {
+                base = base.min(p[1]);
+            }
+        }
+        assert!((top[1] - top[0] - 9.).abs() < 0.01, "roof elevations {top:?}, base {base}");
+        assert!((top[2] - base - 9.).abs() < 0.01);
     }
 
     #[test]
@@ -1441,6 +1524,7 @@ mod scenery {
     fn world() -> (Arc<Route>, World) {
         let route = Arc::new(build_route("scenic", &straight(3000.0, |_| Some(100.0))).unwrap());
         let scenery = Scenery {
+            objects: Vec::new(),
             infrastructure: Vec::new(),
             tiles: Vec::new(),
             areas: vec![
@@ -1485,6 +1569,8 @@ mod scenery {
                     mtb: None,
                     hiking: None,
                     bicycle: None,
+                    osm_id: None,
+                    cycling: None,
                     cycle_lanes: None,
                     street: None,
                     line: geo(&route, &[(1.0, 0.0), (1.0, 300.0)]),
@@ -1496,6 +1582,8 @@ mod scenery {
                     mtb: None,
                     hiking: None,
                     bicycle: None,
+                    osm_id: None,
+                    cycling: None,
                     cycle_lanes: None,
                     street: None,
                     line: geo(&route, &[(-300.0, 900.0), (300.0, 900.0)]),
@@ -1507,6 +1595,8 @@ mod scenery {
                     mtb: None,
                     hiking: None,
                     bicycle: None,
+                    osm_id: None,
+                    cycling: None,
                     cycle_lanes: None,
                     street: None,
                     line: geo(&route, &[(0.0, 1500.0), (0.0, 1510.0)]),
@@ -1518,6 +1608,8 @@ mod scenery {
                     mtb: None,
                     hiking: None,
                     bicycle: None,
+                    osm_id: None,
+                    cycling: None,
                     cycle_lanes: None,
                     street: None,
                     line: geo(&route, &[(0.0, 2000.0), (0.0, 2400.0)]),
@@ -1623,6 +1715,8 @@ mod scenery {
             mtb,
             hiking: None,
             bicycle: None,
+            osm_id: None,
+            cycling: None,
             cycle_lanes: None,
             street: None,
             line: geo(&route, &[(1.0, from), (1.0, to)]),
@@ -1661,6 +1755,8 @@ mod scenery {
             mtb: None,
             hiking: Some(1),
             bicycle: None,
+            osm_id: None,
+            cycling: None,
             cycle_lanes: None,
             street: None,
             line: geo(&route, &[(1.0, 1000.0), (1.0, 2000.0)]),
@@ -1686,7 +1782,7 @@ mod scenery {
         let route = Arc::new(build_route("berm", &raw).unwrap());
         let trail = |mtb: Option<u8>, hiking: Option<u8>| Scenery {
             tiles: corridor_tiles(&route, 500.0).into_iter().map(|(x, y)| [x, y]).collect(),
-            ways: vec![MappedWay { highway: "path".into(), surface: None, width: None, mtb, hiking, bicycle: None, cycle_lanes: None, street: None, line: pts.clone() }],
+            ways: vec![MappedWay { osm_id: None, cycling: None, highway: "path".into(), surface: None, width: None, mtb, hiking, bicycle: None, cycle_lanes: None, street: None, line: pts.clone() }],
             way_tags: WAY_TAGS,
             ..Default::default()
         };
@@ -1739,6 +1835,8 @@ mod scenery {
                     mtb: Some(1),
                     hiking: None,
                     bicycle: None,
+                    osm_id: None,
+                    cycling: None,
                     cycle_lanes: None,
                     street: None,
                     line: geo(&route, &[(1.0, 0.0), (1.0, 3000.0)]),
@@ -1802,6 +1900,8 @@ mod scenery {
                     mtb: Some(1),
                     hiking: None,
                     bicycle: None,
+                    osm_id: None,
+                    cycling: None,
                     cycle_lanes: None,
                     street: None,
                     line: geo(&route, &[(0.0, 0.0), (0.0, 3000.0)]),
@@ -1964,6 +2064,8 @@ mod scenery {
             mtb: None,
             hiking: None,
             bicycle: None,
+            osm_id: None,
+            cycling: None,
             cycle_lanes: None,
             street: None,
             line: geo(&route, &[(0.0, 1500.0), (0.0, 2500.0)]),
@@ -2443,6 +2545,7 @@ mod scenery {
         let route = Arc::new(route);
         let lane = Road { kind: RoadKind::Minor, oneway: false, bicycle: None, line: geo(&route, &[(150.0, 1000.0), (150.0, 2000.0)]) };
         let scenery = Scenery {
+            objects: Vec::new(),
             infrastructure: Vec::new(),
             tiles: Vec::new(),
             areas: Vec::new(),
@@ -2538,6 +2641,8 @@ mod scenery {
             mtb: None,
             hiking: None,
             bicycle: None,
+            osm_id: None,
+            cycling: None,
             cycle_lanes: None,
             street: None,
             line: geo(&route, &[(0.0, 0.0), (0.0, 3000.0)]),

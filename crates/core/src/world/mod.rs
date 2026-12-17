@@ -2,6 +2,7 @@
 //! geometry — road ribbon, terrain chunks, the distant sheet — is computed here,
 //! off the render thread.
 
+mod appearance;
 mod barriers;
 mod berms;
 mod buildings;
@@ -12,6 +13,7 @@ mod height;
 mod landmarks;
 mod mesh;
 mod mvt;
+mod objects;
 mod pavement;
 mod profiles;
 mod quays;
@@ -24,6 +26,7 @@ mod trees;
 mod venue;
 mod water_clip;
 
+pub use appearance::Appearance;
 pub use barriers::{barrier_model, BANNER_COLOURS, FENCE as BARRIER_FENCE, LOOKS as BARRIER_LOOKS, SECTION_M as BARRIER_SECTION_M};
 pub use buildings::{overpass_query, parse_overpass, BuildingMesh, Buildings, Footprint};
 pub use dem::{align_dem, align_dem_with, reconcile_road_profile, Dem, TILE};
@@ -33,12 +36,13 @@ pub use height::{HeightField, Probe, BRIDGE, OPEN, TUNNEL};
 pub use landmarks::{landmarks, Landmark};
 pub use mesh::TriMesh;
 pub use mvt::{corridor_tiles, parse_building_tile, parse_tile, route_corridor, Label, MapTile, MAP_ZOOM};
+pub use objects::StreetObject;
 pub use road_match::match_road;
 pub use scenery::{route_structures, Area, AreaKind, Crossing, Deck, Overbridge, Road, RoadKind, Scene, Scenery, SceneryCounts, Waterway, WaterwayKind};
 pub use structures::Structures;
 pub use surface::{
-    highway_marked, highway_width, hiking_grade, is_trail, mtb_grade, parse_way_details, parse_ways, runs as surface_runs, smooth_widths, tagged_width, way_query, BicycleAccess, Infrastructure,
-    InfrastructureKind, MappedWay, Sidewalk, StreetDetail, Surface, Trail, WayDetails, FORD, PLAIN_ASPHALT, SINGLETRACK, SINGLETRACK_WIDTH, TIMBER, TRACK, UNMARKED, WAY_TAGS,
+    highway_marked, highway_width, hiking_grade, is_trail, mtb_grade, parse_way_details, parse_ways, runs as surface_runs, smooth_widths, tagged_width, way_query, BicycleAccess, CyclingDetail,
+    Infrastructure, InfrastructureKind, MappedWay, Sidewalk, StreetDetail, Surface, Trail, WayDetails, FORD, PLAIN_ASPHALT, SINGLETRACK, SINGLETRACK_WIDTH, TIMBER, TRACK, UNMARKED, WAY_TAGS,
 };
 pub use trees::{sprite_frame, tree_model, Climate as TreeClimate, BIRCH, BROADLEAF, BUSH, COLUMN, KINDS as TREE_KINDS, PINE, SPRITES_FROM, SPRITE_SPREAD, SPRUCE, TREE_FLOATS};
 pub use venue::Venue;
@@ -783,37 +787,47 @@ impl World {
             wet: &wet,
             trench: &trench,
             route: &beside_route,
+            left_traffic: self.left_traffic,
+            rider_near: &|p| {
+                scene.beside_route(&self.route, p).is_some_and(|k| {
+                    let offset = self.rider_offset(k.segment) * (1.0 - k.progress) + self.rider_offset(k.segment + 1) * k.progress;
+                    (p.0 - k.foot.0 + offset * k.heading.1).hypot(p.1 - k.foot.1 - offset * k.heading.0) < 1.6
+                })
+            },
             road_ride: self.road_ride,
             profile: &profile,
             on_apron: &|at| scene.at_tram_merge(at),
             covered_edge: &covered_edge,
         };
         let mut laid = TriMesh::default();
-        ground.lay_network(&mut laid, scene.roads_in(cx, cz), &scene.marked_crossings);
+        ground.lay_network(&mut laid, scene.roads_in(cx, cz), &scene.marked_crossings, &scene.road_marks);
         mesh.roads = laid;
 
         let streams = scene.strips.get(&(cx, cz)).map_or(&[][..], |v| v);
         let ways = scene.roads_in(cx, cz);
         // Where a tree would stand: `None` if the spot is on the road, in water, in a house, on a cliff or above the tree line.
-        let plant = |tx: f64, tz: f64| -> Option<f64> {
+        let object_ground = |(tx, tz): (f64, f64), surveyed: bool| -> Option<f64> {
             let (fx, fz) = ((tx - x0) / cell + m as f64, (tz - z0) / cell + m as f64);
             let k = (fz as usize).min(pad - 2) * pad + (fx as usize).min(pad - 2);
             let corners = [k, k + 1, k + pad, k + pad + 1];
             if corners.iter().any(|&c| wet[c]) || streams.iter().any(|s| scenery::to_segment((tx, tz), s.a, s.b) < s.half + 1.5) {
                 return None;
             }
-            if ways.clone().any(|s| !s.steel && scenery::to_segment((tx, tz), s.a, s.b) < s.half + 1.6) {
+            // Mapped positions were checked against precise road edges during indexing.
+            if !surveyed && (scene.objects.near((tx, tz), 3.5) || ways.clone().any(|s| !s.steel && scenery::to_segment((tx, tz), s.a, s.b) < s.half + 1.6)) {
                 return None;
             }
             // Over a tunnel the mesh is the floor of its trench; the trees belong on the land above.
             let (ty, d) = if corners.iter().any(|&c| trench[c]) { self.field.surface(tx, tz) } else { (on_mesh(&h, pad, fx, fz), on_mesh(&near, pad, fx, fz)) };
             let drop = corners.iter().map(|&c| h[c]).fold(f64::MIN, f64::max) - corners.iter().map(|&c| h[c]).fold(f64::MAX, f64::min);
-            (d >= 9.0 && ty <= self.tree_line && (drop <= 8.0 || corners.iter().any(|&c| trench[c])) && !self.buildings.covers(tx, tz) && !self.on_grounds(tx, tz)).then_some(ty)
+            ((surveyed || (d >= 9.0 && ty <= self.tree_line)) && (drop <= 8.0 || corners.iter().any(|&c| trench[c])) && !self.buildings.covers(tx, tz) && !self.on_grounds(tx, tz)).then_some(ty)
         };
         let mapped = scene.covers(&self.route, x0 + CHUNK / 2.0, z0 + CHUNK / 2.0);
 
         let climate = trees::Climate { lat: self.route.lat0.abs(), tree_line: self.tree_line };
         let mut planted: Vec<(u8, [f32; TREE_FLOATS])> = Vec::new();
+        scene.objects.render((cx, cz), |p| object_ground(p, true), &mut mesh.buildings, &mut planted);
+        let plant = |tx, tz| object_ground((tx, tz), false);
         // `seed` makes each tree's random numbers; `wood` says whether it stands among others.
         let mut grow = |tx: f64, tz: f64, ty: f64, wood: bool, seed: (i32, i32)| {
             let r = |salt: i32| hash2(seed.0.wrapping_mul(31).wrapping_add(salt), seed.1.wrapping_mul(17).wrapping_sub(salt.wrapping_mul(7)));
