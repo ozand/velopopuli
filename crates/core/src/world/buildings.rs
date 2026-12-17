@@ -15,11 +15,18 @@ use crate::gpx::Route;
 pub struct Footprint {
     pub id: u64,
     pub height: f32,
+    /// True only when a valid OSM height supplied the metric dimension.
+    #[serde(default)]
+    pub measured: bool,
+    /// Keep the mapped count even when the height is also known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub levels: Option<u16>,
     pub ring: Vec<[f64; 2]>,
 }
 
 #[derive(Deserialize)]
 struct Reply {
+    remark: Option<String>,
     elements: Vec<Element>,
 }
 
@@ -57,13 +64,17 @@ pub(super) fn leading_number(s: &str) -> Option<f32> {
     s[..end].parse().ok()
 }
 
-/// A measured height wins over the number of storeys, including in tile data.
-pub(super) fn mapped_height(height: Option<f32>, levels: Option<f32>) -> Option<f32> {
-    let valid = |v: &f32| v.is_finite() && *v > 0.0;
-    height.filter(valid).or_else(|| levels.filter(valid).map(|n| n * STOREY as f32 + 1.0)).map(|h| h.clamp(2.5, 150.0))
-}
-
 impl Footprint {
+    /// Resolve dimensions once for both Overpass and vector tiles. Ignore
+    /// malformed values, but allow tall buildings beyond the old 150 m cap.
+    pub(super) fn from_osm(id: u64, ring: Vec<[f64; 2]>, height: Option<f32>, levels: Option<f32>, kind: &str) -> Self {
+        let height = height.filter(|&h| h > 0.0 && h <= 1000.0);
+        let levels = levels.filter(|n| (1.0..=300.0).contains(n) && n.fract() == 0.0).map(|n| n as u16);
+        let mut item = Self { id, height: 0.0, measured: height.is_some(), levels, ring };
+        item.height = height.or_else(|| levels.map(|n| f32::from(n) * STOREY as f32 + 1.0)).unwrap_or_else(|| item.fallback_height(kind));
+        item
+    }
+
     /// Estimate an untagged outline once on import. The location seed also
     /// keeps a building stable when a tile is reissued in a different order.
     pub fn estimated_height(&self) -> f32 {
@@ -95,20 +106,16 @@ impl Footprint {
         let floors = low + (roll * f64::from(high - low + 1)) as i32;
         (f64::from(floors) * STOREY + 1.0) as f32
     }
-}
 
-fn height_from_tags(tags: &HashMap<String, String>, footprint: &Footprint) -> f32 {
-    let number = |name| tags.get(name).and_then(|v| leading_number(v));
-    if let Some(height) = mapped_height(number("height"), number("building:levels")) {
-        return height;
-    }
-    match tags.get("building").map(String::as_str).unwrap_or("yes") {
-        "garage" | "garages" | "shed" | "hut" | "cabin" | "carport" | "kiosk" | "greenhouse" | "static_caravan" => 3.0,
-        "house" | "detached" | "semidetached_house" | "bungalow" | "farm" | "terrace" | "chalet" => 6.5,
-        "barn" | "farm_auxiliary" | "retail" | "supermarket" | "industrial" | "warehouse" | "school" => 8.0,
-        "apartments" | "hotel" | "office" | "commercial" | "hospital" | "university" | "public" | "civic" => footprint.estimated_height().max(13.0),
-        "church" | "cathedral" | "chapel" | "mosque" | "temple" => 14.0,
-        _ => footprint.estimated_height(),
+    fn fallback_height(&self, kind: &str) -> f32 {
+        match kind {
+            "garage" | "garages" | "shed" | "hut" | "cabin" | "carport" | "kiosk" | "greenhouse" | "static_caravan" => 3.0,
+            "house" | "detached" | "semidetached_house" | "bungalow" | "farm" | "terrace" | "chalet" => 6.5,
+            "barn" | "farm_auxiliary" | "retail" | "supermarket" | "industrial" | "warehouse" | "school" => 8.0,
+            "apartments" | "hotel" | "office" | "commercial" | "hospital" | "university" | "public" | "civic" => self.estimated_height().max(13.0),
+            "church" | "cathedral" | "chapel" | "mosque" | "temple" => 14.0,
+            _ => self.estimated_height(),
+        }
     }
 }
 
@@ -122,6 +129,10 @@ fn closed_ring(geometry: &[Option<LatLon>]) -> Option<Vec<[f64; 2]>> {
 /// Extracts building footprints from an Overpass API reply produced with `out geom`.
 pub fn parse_overpass(json: &str) -> Result<Vec<Footprint>, String> {
     let reply: Reply = serde_json::from_str(json).map_err(|e| format!("Unexpected reply from the OpenStreetMap server: {e}"))?;
+    // Overpass can return a partial result with HTTP 200 on timeout.
+    if reply.remark.is_some_and(|text| !text.trim().is_empty()) {
+        return Err("Incomplete building data from Overpass".into());
+    }
     let mut out = Vec::new();
     for e in reply.elements {
         let underground = e.tags.get("location").is_some_and(|v| v == "underground") || e.tags.get("layer").is_some_and(|v| v.trim_start().starts_with('-'));
@@ -129,11 +140,9 @@ pub fn parse_overpass(json: &str) -> Result<Vec<Footprint>, String> {
         if underground || e.tags.get("building").is_some_and(|v| v == "roof" || v == "no") {
             continue;
         }
-        let building = |id, ring| {
-            let mut item = Footprint { id, height: 0.0, ring };
-            item.height = height_from_tags(&e.tags, &item);
-            item
-        };
+        let number = |name| e.tags.get(name).and_then(|v| leading_number(v));
+        let kind = e.tags.get("building").map_or("yes", String::as_str);
+        let building = |id, ring| Footprint::from_osm(id, ring, number("height"), number("building:levels"), kind);
         if let Some(ring) = closed_ring(&e.geometry) {
             out.push(building(e.id, ring));
         }
@@ -164,6 +173,8 @@ struct Building {
     /// Lowest and highest ground along each wall, including the terrain between corners.
     wall_ground: Vec<(f64, f64)>,
     height: f64,
+    levels: Option<u16>,
+    measured: bool,
     centre: (f64, f64),
     radius: f64,
     seed: i32,
@@ -243,10 +254,11 @@ fn chunk_of(x: f64, z: f64) -> (i32, i32) {
     ((x / CHUNK).floor() as i32, (z / CHUNK).floor() as i32)
 }
 
-fn facade_bottom(top: f64, grade: f64) -> f64 {
+fn facade_bottom(top: f64, grade: f64, pitch: f64, levels: Option<u16>) -> f64 {
     let above_ground = grade + SILL_CLEARANCE;
-    let storeys = ((top - above_ground) / STOREY + (1.0 - VISIBLE_STOREY)).floor().max(0.0);
-    (top - storeys * STOREY).max(above_ground).min(top)
+    let storeys = ((top - above_ground) / pitch + (1.0 - VISIBLE_STOREY)).floor().max(0.0);
+    let storeys = levels.map_or(storeys, |n| storeys.min(f64::from(n)));
+    (top - storeys * pitch).max(above_ground).min(top)
 }
 
 impl Buildings {
@@ -315,7 +327,17 @@ impl Buildings {
                     })
                 })
                 .collect();
-            let building = Building { ground: ground.iter().map(|g| g.0).collect(), wall_ground, ring, height: f.height as f64, centre, radius, seed: (f.id ^ (f.id >> 32)) as i32 };
+            let building = Building {
+                ground: ground.iter().map(|g| g.0).collect(),
+                wall_ground,
+                ring,
+                height: f.height as f64,
+                levels: f.levels,
+                measured: f.measured,
+                centre,
+                radius,
+                seed: (f.id ^ (f.id >> 32)) as i32,
+            };
             out.by_chunk.entry(chunk_of(centre.0, centre.1)).or_default().push(building);
             out.count += 1;
         }
@@ -392,7 +414,14 @@ impl Buildings {
             // On a slope the walls reach down past the lowest corner. The eaves sit a
             // building's height above the average ground, so the uphill side is dug in
             // (as real hillside buildings are) but always shows at least a low wall.
-            let top = (mean + b.height).max(highest + 2.5);
+            let top = (mean + b.height).max(highest + b.height.min(2.5));
+            // Keep the physical envelope when tags conflict (e.g. 12 floors in 9 m).
+            // Rows share one pitch for the entire building, even on a slope.
+            let levels = b.levels.filter(|&n| n > 0 && b.height >= 2.0 * f64::from(n));
+            let pitch = match levels {
+                Some(n) if b.measured => (b.height - SILL_CLEARANCE) / f64::from(n),
+                _ => STOREY,
+            };
             let linear = |c: [f64; 3], k: f64| c.map(|v| ((v * k).clamp(0.0, 1.0)).powf(2.2) as f32);
             // A slight per-building brightness shift keeps a terrace from reading as one slab.
             let shade = 0.92 + hash2(b.seed, 7) * 0.16;
@@ -415,7 +444,7 @@ impl Buildings {
                     (low.min(lo), high.max(hi))
                 });
                 let base = low - 1.5;
-                let window_base = facade_bottom(top, high);
+                let window_base = facade_bottom(top, high, pitch, levels);
                 // The ring has positive area in (x, z), which puts "outside" on this side of each edge.
                 let out = [c.1 - a.1, 0.0, a.0 - c.0];
                 let sill_shade = ((window_base - base) / (top - base)).clamp(0.0, 1.0);
@@ -426,14 +455,14 @@ impl Buildings {
                     // A whole number of window bays per wall. Floor rows stay horizontal and
                     // aligned at the corners, independently of the visible foundation height.
                     let bays = ((c.0 - a.0).hypot(c.1 - a.1) / BAY).round().max(1.0) as f32;
-                    let down = ((top - window_base) / STOREY) as f32;
+                    let down = ((top - window_base) / pitch) as f32;
                     mesh.triangle([at(a, window_base), at(c, window_base), at(c, top)], out, [wall_sill, wall_sill, wall_top], [[0.0, down], [bays, down], [bays, 0.0]]);
                     mesh.triangle([at(a, window_base), at(c, top), at(a, top)], out, [wall_sill, wall_top, wall_top], [[0.0, down], [bays, 0.0], [0.0, 0.0]]);
                 }
             }
 
             let up = [0.0, 1.0, 0.0];
-            if n == 4 && area < 450.0 {
+            if !b.measured && n == 4 && area < 450.0 {
                 // A simple house: pitched roof with the ridge along its longer side.
                 let long = |i: usize| (b.ring[(i + 1) % 4].0 - b.ring[i].0).hypot(b.ring[(i + 1) % 4].1 - b.ring[i].1);
                 let r = if long(0) >= long(1) { 0 } else { 1 };
@@ -467,20 +496,70 @@ mod height_tests {
 
     #[test]
     fn three_storeys_and_measured_height_take_precedence_over_the_industrial_default() {
-        let mut tags = HashMap::from([("building".to_string(), "industrial".to_string())]);
-        let footprint = Footprint { id: 42, height: 0.0, ring: Vec::new() };
-        assert_eq!(height_from_tags(&tags, &footprint), 8.0);
-        tags.insert("building:levels".into(), "3".into());
-        assert_eq!(height_from_tags(&tags, &footprint), 10.0);
-        tags.insert("height".into(), "12.5 m".into());
-        assert_eq!(height_from_tags(&tags, &footprint), 12.5);
+        let building = |height, levels| Footprint::from_osm(42, Vec::new(), height, levels, "industrial");
+        assert_eq!(building(None, None).height, 8.0);
+        assert_eq!(building(None, Some(3.)).height, 10.0);
+        let measured = building(Some(12.5), Some(3.));
+        assert_eq!((measured.height, measured.levels, measured.measured), (12.5, Some(3), true));
+        assert_eq!(building(Some(0.), Some(3.)).height, 10.0);
+        assert_eq!(building(None, Some(60.)).height, 181.0);
+        assert_eq!(building(Some(195.), None).height, 195.0);
+    }
+
+    #[test]
+    fn overpass_runtime_error_is_not_an_empty_stretch() {
+        assert!(parse_overpass(r#"{"remark":"runtime error: timeout","elements":[]}"#).is_err());
+        assert_eq!(parse_overpass(r#"{"remark":"","elements":[]}"#).unwrap(), Vec::new());
+    }
+
+    #[test]
+    fn mapped_dimensions_survive_cache_and_control_rows_on_flat_and_sloping_walls() {
+        let reply = r#"{"elements":[{"id":42,"tags":{"height":"12 m","building:levels":"2"},
+            "geometry":[{"lat":0,"lon":0},{"lat":0,"lon":1},{"lat":1,"lon":1},{"lat":0,"lon":0}]}]}"#;
+        let footprint = parse_overpass(reply).unwrap().pop().unwrap();
+        let cached: Footprint = serde_json::from_str(&serde_json::to_string(&footprint).unwrap()).unwrap();
+        assert_eq!((cached.height, cached.levels, cached.measured), (12., Some(2), true));
+        let old: Footprint = serde_json::from_str(r#"{"id":42,"height":18.5,"ring":[]}"#).unwrap();
+        assert_eq!((old.height, old.levels, old.measured), (18.5, None, false));
+
+        let mesh = |height: f32, levels, grade| {
+            let b = Building {
+                ring: vec![(0., 0.), (10., 0.), (10., 20.), (0., 20.)],
+                ground: vec![100.; 4],
+                wall_ground: vec![(100., 100.); 4],
+                height: height.into(),
+                measured: cached.measured,
+                levels,
+                centre: (5., 10.),
+                radius: 12.,
+                seed: 1,
+            };
+            let buildings = Buildings { by_chunk: HashMap::from([((0, 0), vec![b])]), count: 1 };
+            buildings.mesh_on(0, 0, |(x, _)| Some(100. + grade * x))
+        };
+        let row_count = |mesh: &BuildingMesh| mesh.uvs.chunks_exact(2).map(|uv| uv[1]).fold(0.0, f32::max);
+        let flat = mesh(cached.height, cached.levels, 0.);
+        assert_eq!(row_count(&flat), 2.);
+        assert_eq!(flat.positions.chunks_exact(3).map(|p| p[1]).fold(f32::NEG_INFINITY, f32::max), 112.);
+        let slope = mesh(cached.height, cached.levels, 0.4);
+        assert_eq!(row_count(&slope), 2.);
+        for (p, uv) in slope.positions.chunks_exact(3).zip(slope.uvs.chunks_exact(2)) {
+            if uv != PLAIN {
+                assert!(p[1] >= 100.15 + 0.4 * p[0]);
+                assert!(((112. - p[1]) / 5.925 - uv[1]).abs() < 1e-5);
+            }
+        }
+        // A 9 m building cannot fit 12 storeys. Use the same physical
+        // envelope and default spacing as a building with no storey tag.
+        assert_eq!(mesh(9., Some(12), 0.).uvs, mesh(9., None, 0.).uvs);
+        assert_eq!(row_count(&mesh(9., Some(12), 0.)).round(), 3.);
     }
 
     #[test]
     fn outline_estimates_vary_by_shape_and_are_stable_across_tile_order() {
         let building = |width: f64, depth: f64, east: f64| {
             let ring = [(0., 0.), (width, 0.), (width, depth), (0., depth), (0., 0.)].map(|(x, z)| [z / 111_195., (x + east) / 111_195.]).to_vec();
-            Footprint { id: 8, ring, height: 0. }
+            Footprint { id: 8, ring, height: 0., levels: None, measured: false }
         };
         let mut block = building(15., 100., 125.);
         let expected = block.estimated_height();
@@ -503,6 +582,8 @@ mod height_tests {
             ground: vec![100.0, 106.0, 106.0, 100.0],
             wall_ground: vec![(100.0, 107.0), (106.0, 106.0), (100.0, 106.0), (100.0, 100.0)],
             height: 12.0,
+            levels: None,
+            measured: false,
             centre: (20.0, 10.0),
             radius: 25.0,
             seed: 1,

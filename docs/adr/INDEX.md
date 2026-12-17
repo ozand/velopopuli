@@ -17,3 +17,4 @@
 | [ADR-013](ADR-013-continuous-profiled-pavement.md) Render a single profiled pavement network at mapped junctions | Proposed |
 | [ADR-014](ADR-014-mapped-bridge-and-bank-geometry.md) Associate bridge outlines and river edges with local street geometry | Accepted |
 | [ADR-015](ADR-015-recorded-road-side.md) Keep recorded roadside placement separate from map matching | Accepted |
+| [ADR-016](ADR-016-building-dimensions.md) Preserve OSM building dimensions across partial refreshes | Accepted |

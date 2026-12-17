@@ -1072,7 +1072,7 @@ mod buildings {
     fn footprint(route: &Route, id: u64, height: f32, outline: &[(f64, f64)]) -> Footprint {
         let mut ring: Vec<[f64; 2]> = outline.iter().map(|(x, z)| route.to_lat_lon(*x, *z)).map(|(lat, lon)| [lat, lon]).collect();
         ring.push(ring[0]);
-        Footprint { id, height, ring }
+        Footprint { id, height, ring, measured: false, levels: None }
     }
 
     #[test]
