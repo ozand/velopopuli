@@ -840,6 +840,7 @@ textarea {
 }
 .gap,
 .standings,
+.map-coverage,
 .ride-coordinates {
   background: rgba(20, 24, 18, 0.72);
   -webkit-backdrop-filter: blur(6px);
@@ -898,6 +899,21 @@ textarea {
   gap: 6px;
   padding: 4px 8px;
   text-shadow: none;
+}
+.map-coverage {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  text-shadow: none;
+  pointer-events: auto;
+}
+.map-coverage summary {
+  cursor: pointer;
+}
+.map-coverage > div {
+  display: flex;
+  justify-content: space-between;
+  margin-top: 5px;
+  color: #d7ddce;
 }
 .ride-coordinates input {
   border: 0;

@@ -193,8 +193,92 @@ pub struct Sidewalk {
     pub kerb: f64,
 }
 
+/// Left to right in each direction of travel, forward lanes first.
+/// A direction can use both turn arrows and a reserved bus lane.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub(super) struct LanePaint {
+    pub forward: u8,
+    pub backward: u8,
+    pub flags: [u8; 8],
+}
+
+impl LanePaint {
+    pub const LEFT: u8 = 1;
+    pub const THROUGH: u8 = 2;
+    pub const RIGHT: u8 = 4;
+    pub const BUS: u8 = 8;
+}
+
+fn at_grade<'a>(tag: &impl Fn(&str) -> Option<&'a str>) -> bool {
+    ["bridge", "tunnel"].iter().all(|key| tag(key).is_none_or(|value| value == "no")) && tag("layer").is_none_or(|v| v == "0")
+}
+
+fn lane_paint<'a>(tag: &impl Fn(&str) -> Option<&'a str>, total: u8, two_way: bool) -> Option<LanePaint> {
+    if !at_grade(tag) || tag("lane_markings") == Some("no") || tag("lanes:both_ways").is_some_and(|v| v != "0") {
+        return None;
+    }
+    let count = |key| tag(key).map(|s| s.trim().parse::<u8>().ok().filter(|n| *n <= total));
+    let (a, b) = (count("lanes:forward"), count("lanes:backward"));
+    let forward = if two_way {
+        match (a, b) {
+            (Some(Some(n)), _) => n,
+            (None, Some(Some(n))) => total - n,
+            (None, None) if total.is_multiple_of(2) => total / 2,
+            _ => return None,
+        }
+    } else if tag("oneway") == Some("-1") {
+        0
+    } else {
+        total
+    };
+    let backward = total - forward;
+    if (two_way && (forward == 0 || backward == 0)) || a.is_some_and(|n| n != Some(forward)) || b.is_some_and(|n| n != Some(backward)) {
+        return None;
+    }
+    let mut paint = LanePaint { forward, backward, flags: [0; 8] };
+    for (n, start, dir) in [(forward, 0, "forward"), (backward, forward, "backward")] {
+        if n == 0 {
+            continue;
+        }
+        let lanes = &mut paint.flags[start as usize..(start + n) as usize];
+        let value = |key: &str| tag(&format!("{key}:{dir}")).or_else(|| if two_way { None } else { tag(key) });
+        if let Some(turns) = value("turn:lanes").filter(|s| s.split('|').count() == lanes.len()) {
+            for (lane, turn) in lanes.iter_mut().zip(turns.split('|')) {
+                for part in turn.split(';') {
+                    *lane |= match part.trim() {
+                        "left" | "slight_left" | "sharp_left" | "merge_to_left" => LanePaint::LEFT,
+                        "through" => LanePaint::THROUGH,
+                        "right" | "slight_right" | "sharp_right" | "merge_to_right" => LanePaint::RIGHT,
+                        _ => 0,
+                    };
+                }
+            }
+        }
+        let designated = value("bus:lanes").or_else(|| value("psv:lanes"));
+        let reserved = value("lanes:bus").or_else(|| value("lanes:psv"));
+        if let Some(list) = designated {
+            let marked = list.split('|').filter(|v| v.trim() == "designated").count();
+            if list.split('|').count() == lanes.len() && reserved.is_none_or(|s| s.parse::<usize>().ok() == Some(marked)) {
+                for (lane, item) in lanes.iter_mut().zip(list.split('|')) {
+                    if item.trim() == "designated" {
+                        *lane |= LanePaint::BUS;
+                    }
+                }
+            }
+        } else if reserved.and_then(|s| s.parse::<u8>().ok()) == Some(n) {
+            // A count alone cannot identify the side of a partial bus lane.
+            for lane in lanes {
+                *lane |= LanePaint::BUS;
+            }
+        }
+    }
+    paint.flags.iter().any(|&v| v != 0).then_some(paint)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct StreetDetail {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) paint: Option<LanePaint>,
     /// A mapped surface crossing on a walking or cycle way.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub marked_crossing: bool,
@@ -216,9 +300,23 @@ impl StreetDetail {
     }
 }
 
+/// Direction pairs are forward and backward in the original OSM way order.
+/// A signed bicycle route is weak matching evidence, never permission to ride.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CyclingDetail {
+    pub route: [bool; 2],
+    pub access: [Option<BicycleAccess>; 2],
+    /// +1 or -1 for a required direction, 0 to permit contraflow, None to inherit traffic.
+    pub oneway: Option<i8>,
+}
+
 /// A mapped road near the route and what its tags say, as `[lat, lon]` points.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MappedWay {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub osm_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cycling: Option<CyclingDetail>,
     /// The `highway` value: "primary", "residential", "track"…
     pub highway: String,
     #[serde(default)]
@@ -244,7 +342,7 @@ pub struct MappedWay {
 
 /// Version of what `MappedWay` holds, and of the boundaries asked for with them; caches from
 /// older versions are fetched again.
-pub const WAY_TAGS: u32 = 12;
+pub const WAY_TAGS: u32 = 13;
 
 /// Usual carriageway width in metres for an OpenStreetMap `highway` class.
 pub fn highway_width(highway: &str) -> Option<f64> {
@@ -314,9 +412,21 @@ pub fn way_query(route: &Route, from: usize, to: usize, radius_m: f64, spacing_m
     let line = line.join(",");
     format!(
         concat!(
-            "[out:json][timeout:25];(way[\"highway\"](around:{radius:.0},{line});",
-            "way[\"highway\"~\"^((motorway|trunk|primary|secondary|tertiary)(_link)?|residential|unclassified)$\"]",
-            "[~\"^(lanes|lanes:forward|lanes:backward|width|est_width|lane_markings)$\"~\".+\"](around:{nearby:.0},{line});",
+            "[out:json][timeout:25];way[\"highway\"](around:{nearby:.0},{line})->.bikeWays;",
+            // Read only membership and role, never the geometry of a whole touring route.
+            "rel(bw.bikeWays)[\"type\"=\"route\"][\"route\"=\"bicycle\"];out body;",
+            "(way[\"highway\"](around:{radius:.0},{line});",
+            "way.bikeWays[~\"^(lanes|width|est_width|lane_markings|bicycle|oneway:bicycle|cycleway|turn:lanes|bus:lanes|psv:lanes)(:.*)?$\"~\".+\"];",
+            "way.bikeWays[\"crossing:island\"=\"yes\"];",
+            "way.bikeWays[\"highway\"=\"cycleway\"];",
+            "node[\"highway\"=\"crossing\"][\"crossing:island\"=\"yes\"](around:{nearby:.0},{line});",
+            "node[\"natural\"=\"tree\"](around:{nearby:.0},{line});",
+            "way[\"natural\"=\"tree_row\"](around:{nearby:.0},{line});",
+            "node[\"highway\"~\"^(street_lamp|bus_stop|stop|give_way|traffic_signals)$\"](around:{nearby:.0},{line});",
+            "node[\"traffic_sign\"](around:{nearby:.0},{line});",
+            "node[\"public_transport\"=\"platform\"](around:{nearby:.0},{line});",
+            "node[\"railway\"=\"tram_stop\"](around:{nearby:.0},{line});",
+            "node[\"amenity\"=\"shelter\"][\"shelter_type\"=\"public_transport\"](around:{nearby:.0},{line});",
             "node[\"highway\"=\"crossing\"][~\"^(crossing|crossing:markings)$\"~\"^(unmarked|no|none)$\"](around:{radius:.0},{line});",
             "way[\"man_made\"~\"^(bridge|embankment|quay)$\"](around:{nearby:.0},{line});",
             "way[\"bridge\"][\"bridge\"!=\"no\"](around:{nearby:.0},{line});",
@@ -334,23 +444,68 @@ pub fn way_query(route: &Route, from: usize, to: usize, radius_m: f64, spacing_m
 
 #[derive(Deserialize)]
 pub(super) struct Reply {
+    remark: Option<String>,
     pub elements: Vec<Element>,
 }
 
 impl Reply {
     pub(super) fn parse(json: &str) -> Result<Self, String> {
-        serde_json::from_str(json).map_err(|e| format!("Unexpected reply from the OpenStreetMap server: {e}"))
+        let reply: Self = serde_json::from_str(json).map_err(|e| format!("Unexpected reply from the OpenStreetMap server: {e}"))?;
+        if let Some(reason) = reply.remark.as_ref().filter(|text| !text.trim().is_empty()) {
+            return Err(reason.clone());
+        }
+        Ok(reply)
     }
 }
 
 #[derive(Deserialize)]
 pub(super) struct Element {
+    pub id: Option<u64>,
+    #[serde(default)]
+    members: Vec<RouteMember>,
     #[serde(default)]
     pub tags: std::collections::HashMap<String, String>,
     #[serde(default)]
     pub geometry: Vec<Point>,
     pub lat: Option<f64>,
     pub lon: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct RouteMember {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(rename = "ref")]
+    id: u64,
+    #[serde(default)]
+    role: String,
+}
+
+fn bicycle_routes(elements: &[Element]) -> std::collections::HashMap<u64, [bool; 2]> {
+    let mut routes = std::collections::HashMap::new();
+    for e in elements.iter().filter(|e| e.tags.get("route").is_some_and(|route| route == "bicycle")) {
+        for member in e.members.iter().filter(|m| m.kind == "way") {
+            let roles = routes.entry(member.id).or_insert([false; 2]);
+            roles[0] |= member.role != "backward";
+            roles[1] |= member.role != "forward";
+        }
+    }
+    routes
+}
+
+fn cycling_detail<'a>(tag: impl Fn(&str) -> Option<&'a str>, route: [bool; 2]) -> Option<CyclingDetail> {
+    let access = ["bicycle:forward", "bicycle:backward"].map(|key| tag(key).and_then(BicycleAccess::from_osm));
+    let opposite =
+        ["cycleway", "cycleway:left", "cycleway:right", "cycleway:both"].iter().any(|key| matches!(tag(key), Some("opposite" | "opposite_lane" | "opposite_track" | "opposite_share_busway")));
+    let oneway = match tag("oneway:bicycle") {
+        Some("no" | "0" | "false") => Some(0),
+        Some("yes" | "1" | "true") => Some(1),
+        Some("-1") => Some(-1),
+        _ if opposite => Some(0),
+        _ => None,
+    };
+    let detail = CyclingDetail { route, access, oneway };
+    (detail != CyclingDetail::default()).then_some(detail)
 }
 
 #[derive(Deserialize)]
@@ -394,6 +549,7 @@ fn street_detail<'a>(tag: impl Fn(&str) -> Option<&'a str>, highway: &str) -> Op
         let unmarked = matches!(tag("crossing"), Some("no" | "unmarked")) || matches!(tag("crossing:markings"), Some("no" | "none"));
         let structure = ["bridge", "tunnel"].iter().any(|key| tag(key).is_some_and(|value| value != "no")) || tag("layer").is_some_and(|v| v != "0");
         return (path && crossing && !unmarked && !structure).then_some(StreetDetail {
+            paint: None,
             marked_crossing: true,
             markings: None,
             two_way_two_lane: false,
@@ -443,6 +599,7 @@ fn street_detail<'a>(tag: impl Fn(&str) -> Option<&'a str>, highway: &str) -> Op
         sidewalk("sidewalk:right", "sidewalk:right:width", "sidewalk:right:kerb", matches!(tag("sidewalk"), Some("right" | "both"))),
     ];
     (traffic_lanes.is_some() || markings.is_some() || adjacent_lanes.is_some() || sidewalks.iter().any(Option::is_some)).then_some(StreetDetail {
+        paint: lane_count.and_then(|n| lane_paint(&tag, n, two_way)),
         marked_crossing: false,
         markings,
         two_way_two_lane,
@@ -459,6 +616,7 @@ pub fn parse_ways(json: &str) -> Result<Vec<MappedWay>, String> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InfrastructureKind {
+    CrossingIsland,
     Bridge,
     Span,
     Embankment,
@@ -477,6 +635,10 @@ pub struct Infrastructure {
 fn infrastructure(e: &Element) -> Option<Infrastructure> {
     use InfrastructureKind::*;
     let tag = |key: &str| e.tags.get(key).map(String::as_str);
+    if tag("crossing:island") == Some("yes") && at_grade(&tag) {
+        let line: Vec<_> = e.lat.zip(e.lon).map(|(lat, lon)| [lat, lon]).into_iter().chain(e.geometry.iter().map(|p| [p.lat, p.lon])).collect();
+        return (!line.is_empty()).then_some(Infrastructure { kind: CrossingIsland, layer: 0, line });
+    }
     let kind = match (tag("man_made"), tag("barrier")) {
         (Some("bridge"), _) => Bridge,
         (Some("embankment" | "quay"), _) => Embankment,
@@ -499,6 +661,7 @@ fn infrastructure(e: &Element) -> Option<Infrastructure> {
 
 #[derive(Default)]
 pub struct WayDetails {
+    pub objects: Vec<super::StreetObject>,
     pub infrastructure: Vec<Infrastructure>,
     pub roads: Vec<MappedWay>,
     pub boundaries: Vec<MappedBoundary>,
@@ -509,6 +672,7 @@ pub struct WayDetails {
 pub fn parse_way_details(json: &str) -> Result<WayDetails, String> {
     let mut details = WayDetails::default();
     let reply = Reply::parse(json)?;
+    let routes = bicycle_routes(&reply.elements);
     // A crossing node can explicitly override the default on its enclosing footway.
     let unmarked: Vec<_> = reply
         .elements
@@ -520,12 +684,13 @@ pub fn parse_way_details(json: &str) -> Result<WayDetails, String> {
         .filter_map(|e| e.lat.zip(e.lon).map(|(lat, lon)| [lat, lon]))
         .collect();
     for element in reply.elements {
-        if let Some(mut way) = mapped_way(&element) {
+        if let Some(mut way) = mapped_way(&element, element.id.and_then(|id| routes.get(&id).copied()).unwrap_or_default()) {
             if way.street.is_some_and(|s| s.marked_crossing) && way.line.iter().any(|p| unmarked.contains(p)) {
                 way.street = None;
             }
             details.roads.push(way);
         }
+        details.objects.extend(super::objects::parse(&element));
         details.infrastructure.extend(infrastructure(&element));
         details.boundaries.extend(mapped_boundary(&element));
         details.fords.extend(mapped_ford(&element));
@@ -533,13 +698,15 @@ pub fn parse_way_details(json: &str) -> Result<WayDetails, String> {
     Ok(details)
 }
 
-fn mapped_way(e: &Element) -> Option<MappedWay> {
+fn mapped_way(e: &Element, route: [bool; 2]) -> Option<MappedWay> {
     if e.geometry.len() < 2 {
         return None;
     }
     let tag = |k: &str| e.tags.get(k).map(String::as_str);
     let highway = tag("highway")?;
     Some(MappedWay {
+        osm_id: e.id,
+        cycling: cycling_detail(tag, route),
         highway: highway.to_string(),
         surface: tag("surface").and_then(Surface::from_osm),
         width: tagged_width(tag("width").or(tag("est_width")), tag("lanes"))
@@ -637,7 +804,13 @@ mod tests {
         let route = demo_route();
         let query = way_query(&route, 0, route.n, 15.0, 25.0);
         assert!(query.contains(r#"way["highway"](around:15,"#));
-        assert!(query.contains(r#"way["highway"~"^((motorway|trunk|primary|secondary|tertiary)(_link)?|residential|unclassified)$"][~"^(lanes|lanes:forward|lanes:backward|width|est_width|lane_markings)$"~".+"](around:65,"#));
+        assert!(query.contains(r#"way["highway"](around:65,"#));
+        assert!(query.contains("way.bikeWays[~"));
+        assert!(query.contains(r#"rel(bw.bikeWays)["type"="route"]["route"="bicycle"];out body;"#));
+        for tag in ["turn:lanes", "crossing:island", "tree_row", "street_lamp", "traffic_sign", "public_transport"] {
+            assert!(query.contains(tag), "{tag}");
+        }
+        assert!(parse_way_details(r#"{"elements":[],"remark":"runtime error: timeout"}"#).is_err());
         assert!(query.contains(r#"nw["ford"]["ford"!="no"](around:15,"#));
         assert!(query.contains(r#"way["barrier"~"^(hedge|hedge_bank|wall|fence)$"](around:120,"#));
     }

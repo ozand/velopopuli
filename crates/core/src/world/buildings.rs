@@ -7,11 +7,14 @@ use serde::{Deserialize, Serialize};
 
 use super::height::{hash2, HeightField};
 pub use super::mesh::TriMesh as BuildingMesh;
-use super::CHUNK;
+use super::{Appearance, CHUNK};
 use crate::gpx::Route;
 
+mod courtyards;
+use courtyards::{courtyard_roof, horizontal_face, member_rings};
+
 /// A building outline as mapped: a closed ring of `[lat, lon]` and a height in metres.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Footprint {
     pub id: u64,
     pub height: f32,
@@ -22,6 +25,16 @@ pub struct Footprint {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub levels: Option<u16>,
     pub ring: Vec<[f64; 2]>,
+    #[serde(default, skip_serializing_if = "Appearance::is_empty")]
+    pub appearance: Appearance,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub holes: Vec<Vec<[f64; 2]>>,
+    #[serde(default)]
+    pub part: bool,
+    #[serde(default)]
+    pub min_height: f32,
+    #[serde(default)]
+    pub min_level: u16,
 }
 
 #[derive(Deserialize)]
@@ -45,6 +58,8 @@ struct Element {
 
 #[derive(Deserialize)]
 struct Member {
+    #[serde(rename = "ref")]
+    way: Option<u64>,
     #[serde(default)]
     role: String,
     #[serde(default)]
@@ -70,7 +85,7 @@ impl Footprint {
     pub(super) fn from_osm(id: u64, ring: Vec<[f64; 2]>, height: Option<f32>, levels: Option<f32>, kind: &str) -> Self {
         let height = height.filter(|&h| h > 0.0 && h <= 1000.0);
         let levels = levels.filter(|n| (1.0..=300.0).contains(n) && n.fract() == 0.0).map(|n| n as u16);
-        let mut item = Self { id, height: 0.0, measured: height.is_some(), levels, ring };
+        let mut item = Self { id, height: 0.0, measured: height.is_some(), levels, ring, ..Self::default() };
         item.height = height.or_else(|| levels.map(|n| f32::from(n) * STOREY as f32 + 1.0)).unwrap_or_else(|| item.fallback_height(kind));
         item
     }
@@ -134,25 +149,52 @@ pub fn parse_overpass(json: &str) -> Result<Vec<Footprint>, String> {
         return Err("Incomplete building data from Overpass".into());
     }
     let mut out = Vec::new();
+    let mut relation_outlines = std::collections::HashSet::new();
     for e in reply.elements {
         let underground = e.tags.get("location").is_some_and(|v| v == "underground") || e.tags.get("layer").is_some_and(|v| v.trim_start().starts_with('-'));
-        // "roof" is a canopy with no walls (petrol station forecourts, shelters).
-        if underground || e.tags.get("building").is_some_and(|v| v == "roof" || v == "no") {
+        let part = e.tags.get("building:part").is_some_and(|v| v != "no");
+        let kind = e.tags.get(if part { "building:part" } else { "building" }).map_or("yes", String::as_str);
+        if underground || matches!(kind, "roof" | "no") || (!part && !e.tags.contains_key("building") && e.tags.contains_key("building:part")) {
             continue;
         }
         let number = |name| e.tags.get(name).and_then(|v| leading_number(v));
-        let kind = e.tags.get("building").map_or("yes", String::as_str);
-        let building = |id, ring| Footprint::from_osm(id, ring, number("height"), number("building:levels"), kind);
+        let building = |id, ring| {
+            let mut f = Footprint::from_osm(id, ring, number("height"), number("building:levels"), kind);
+            f.part = part;
+            f.appearance = Appearance::from_tags(&e.tags);
+            f.min_level = number("building:min_level").filter(|n| n.fract() == 0. && *n < 300.).unwrap_or(0.) as u16;
+            let base = number("min_height").unwrap_or(f32::from(f.min_level) * STOREY as f32);
+            // OSM heights and levels include the clearance beneath the occupied floors.
+            if base > 0. && base < 1000. {
+                if !f.measured && f.levels.is_none() {
+                    f.height += base;
+                }
+                if base < f.height {
+                    f.min_height = base;
+                }
+            }
+            f
+        };
         if let Some(ring) = closed_ring(&e.geometry) {
             out.push(building(e.id, ring));
         }
-        // Multipolygons: each closed outer ring becomes a block; courtyards are ignored.
-        for (k, m) in e.members.iter().enumerate().filter(|(_, m)| m.role == "outer") {
-            if let Some(ring) = closed_ring(&m.geometry) {
-                out.push(building(e.id.wrapping_mul(31).wrapping_add(k as u64), ring));
+        let holes = member_rings(&e.members, "inner");
+        for (k, ring) in member_rings(&e.members, "outer") {
+            // Keep the high bit for relation volumes so they cannot collide with way IDs.
+            let mut f = building((1 << 63) | (e.id << 20) | k as u64, ring);
+            let outer: Vec<_> = f.ring.iter().map(|p| (p[0], p[1])).collect();
+            for (_, hole) in &holes {
+                if hole.iter().all(|p| inside(&outer, p[0], p[1])) {
+                    f.holes.push(hole.clone());
+                }
             }
+            if let Some(id) = e.members[k].way {
+                relation_outlines.insert(id);
+            }
+            out.push(f);
         }
     }
+    out.retain(|f| f.part || !relation_outlines.contains(&f.id));
     Ok(out)
 }
 
@@ -162,10 +204,17 @@ pub fn overpass_query(route: &Route, from: usize, to: usize, radius_m: f64, spac
     let mut line: Vec<String> = (from..to).step_by(stride).map(|i| format!("{:.5},{:.5}", route.lat[i], route.lon[i])).collect();
     line.push(format!("{:.5},{:.5}", route.lat[to - 1], route.lon[to - 1]));
     let line = line.join(",");
-    format!("[out:json][timeout:25];(way[\"building\"](around:{radius_m:.0},{line});relation[\"building\"](around:{radius_m:.0},{line}););out geom;")
+    format!("[out:json][timeout:25];(wr[\"building\"](around:{radius_m:.0},{line});wr[\"building:part\"](around:{radius_m:.0},{line}););out geom;")
 }
 
+#[derive(Default)]
 struct Building {
+    appearance: Appearance,
+    holes: Vec<Vec<(f64, f64)>>,
+    min_height: f64,
+    min_level: u16,
+    part: bool,
+    shared_grade: Option<f64>,
     /// Outline in local metres (x, z), without a repeated closing point, wound so the area is positive.
     ring: Vec<(f64, f64)>,
     /// Terrain height under each outline vertex.
@@ -261,6 +310,30 @@ fn facade_bottom(top: f64, grade: f64, pitch: f64, levels: Option<u16>) -> f64 {
     (top - storeys * pitch).max(above_ground).min(top)
 }
 
+impl Building {
+    fn grade(&self) -> f64 {
+        self.shared_grade.unwrap_or_else(|| self.ground.iter().sum::<f64>() / self.ground.len() as f64)
+    }
+
+    fn contains(&self, x: f64, z: f64) -> bool {
+        inside(&self.ring, x, z) && !self.holes.iter().any(|hole| inside(hole, x, z))
+    }
+
+    fn window_rows(&self, wall_height: f64) -> (Option<u16>, f64) {
+        let occupied = wall_height - self.min_height;
+        let levels = self.levels.and_then(|total| total.checked_sub(self.min_level)).filter(|&n| n > 0 && occupied >= 2. * f64::from(n));
+        let pitch = match levels {
+            Some(n) if self.measured => (occupied - SILL_CLEARANCE) / f64::from(n),
+            _ => STOREY,
+        };
+        (levels, pitch)
+    }
+
+    fn area(&self) -> f64 {
+        signed_area(&self.ring) + self.holes.iter().map(|hole| signed_area(hole)).sum::<f64>()
+    }
+}
+
 impl Buildings {
     /// Places footprints in the route's local frame, dropping any that are
     /// implausible or that would stand on the road.
@@ -272,7 +345,10 @@ impl Buildings {
             None => true,
         };
         let mut out = Buildings::default();
-        for f in footprints {
+        // Place valid parts first. Only suppress a parent once ground-level
+        // parts account for its footprint, even if they came from different requests.
+        let mut parts = HashMap::<_, Vec<usize>>::new();
+        for f in footprints.iter().filter(|f| f.part).chain(footprints.iter().filter(|f| !f.part)) {
             let mut ring: Vec<(f64, f64)> = f.ring.iter().map(|p| route.to_local(p[0], p[1])).collect();
             if ring.len() > 1 && ring.first() == ring.last() {
                 ring.pop();
@@ -301,6 +377,23 @@ impl Buildings {
             if area < 0.0 {
                 ring.reverse();
             }
+            let mut holes = Vec::new();
+            for h in &f.holes {
+                let mut hole: Vec<_> = h.iter().map(|p| route.to_local(p[0], p[1])).collect();
+                hole.dedup();
+                if hole.len() < 4 || hole.first() != hole.last() {
+                    continue;
+                }
+                hole.pop();
+                let area = signed_area(&hole);
+                if area.abs() < 1. || !hole.iter().all(|&(x, z)| inside(&ring, x, z)) {
+                    continue;
+                }
+                if area > 0. {
+                    hole.reverse();
+                }
+                holes.push(hole);
+            }
             let n = ring.len();
             let centre = (ring.iter().map(|p| p.0).sum::<f64>() / n as f64, ring.iter().map(|p| p.1).sum::<f64>() / n as f64);
             let ground: Vec<(f64, f64)> = ring.iter().map(|p| field.surface(p.0, p.1)).collect();
@@ -309,7 +402,8 @@ impl Buildings {
                 let (a, b) = (ring[i], ring[(i + 1) % n]);
                 clear((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0)
             });
-            if ground.iter().any(|g| g.1 < ROAD_CLEARANCE) || !ring.iter().all(|p| clear(p.0, p.1)) || !mid_clear || !clear(centre.0, centre.1) {
+            let centre_blocked = inside(&ring, centre.0, centre.1) && !holes.iter().any(|h| inside(h, centre.0, centre.1)) && !clear(centre.0, centre.1);
+            if f.min_height < 4.5 && (ground.iter().any(|g| g.1 < ROAD_CLEARANCE) || !ring.iter().all(|p| clear(p.0, p.1)) || !mid_clear || centre_blocked) {
                 continue;
             }
             let radius = ring.iter().map(|p| (p.0 - centre.0).hypot(p.1 - centre.1)).fold(0.0, f64::max);
@@ -331,6 +425,12 @@ impl Buildings {
                 ground: ground.iter().map(|g| g.0).collect(),
                 wall_ground,
                 ring,
+                appearance: f.appearance,
+                holes,
+                min_height: f64::from(f.min_height),
+                min_level: f.min_level,
+                part: f.part,
+                shared_grade: None,
                 height: f.height as f64,
                 levels: f.levels,
                 measured: f.measured,
@@ -338,7 +438,47 @@ impl Buildings {
                 radius,
                 seed: (f.id ^ (f.id >> 32)) as i32,
             };
-            out.by_chunk.entry(chunk_of(centre.0, centre.1)).or_default().push(building);
+            let key = chunk_of(centre.0, centre.1);
+            if building.part {
+                parts.entry(key).or_default().push(out.by_chunk.get(&key).map_or(0, Vec::len));
+            } else if !parts.is_empty() {
+                let (x0, z0) = chunk_of(centre.0 - radius, centre.1 - radius);
+                let (x1, z1) = chunk_of(centre.0 + radius, centre.1 + radius);
+                let mut covered = 0.;
+                let mut grade = building.grade();
+                let mut wings = Vec::new();
+                for x in x0..=x1 {
+                    for z in z0..=z1 {
+                        let Some(indices) = parts.get(&(x, z)) else { continue };
+                        for &i in indices {
+                            let part = &out.by_chunk[&(x, z)][i];
+                            if (part.centre.0 - centre.0).hypot(part.centre.1 - centre.1) > radius + 1. {
+                                continue;
+                            }
+                            let enclosed = part.ring.iter().all(|&p| building.contains(p.0, p.1) || (0..n).any(|j| super::scenery::to_segment(p, building.ring[j], building.ring[(j + 1) % n]) < 0.8));
+                            if enclosed {
+                                wings.push(((x, z), i));
+                                if part.min_height == 0. {
+                                    covered += part.area();
+                                }
+                                // All sections of a building share one reference elevation.
+                                // Preserve a visible wall on the uphill side of a low wing.
+                                let highest = part.ground.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                                grade = grade.max(highest + part.height.min(2.5) - part.height);
+                            }
+                        }
+                    }
+                }
+                if covered >= 0.95 * building.area() {
+                    for (cell, idx) in wings {
+                        let wing = &mut out.by_chunk.get_mut(&cell).unwrap()[idx];
+                        wing.shared_grade = Some(grade);
+                        wing.appearance.retain(&building.appearance);
+                    }
+                    continue;
+                }
+            }
+            out.by_chunk.entry(key).or_default().push(building);
             out.count += 1;
         }
         out
@@ -356,7 +496,7 @@ impl Buildings {
             .flat_map(|ix| (cz - 1..=cz + 1).map(move |iz| (ix, iz)))
             .filter_map(|key| self.by_chunk.get(&key))
             .flatten()
-            .any(|b| (x - b.centre.0).hypot(z - b.centre.1) <= b.radius + 1.5 && inside(&b.ring, x, z))
+            .any(|b| (x - b.centre.0).hypot(z - b.centre.1) <= b.radius + 1.5 && b.contains(x, z))
     }
 
     /// True if a building stands within about `reach` metres of the point.
@@ -383,14 +523,11 @@ impl Buildings {
                     if (at.0 - b.centre.0).hypot(at.1 - b.centre.1) > b.radius + closest {
                         continue;
                     }
-                    let d = if inside(&b.ring, at.0, at.1) {
-                        0.0
-                    } else {
-                        (0..b.ring.len()).map(|i| super::scenery::to_segment(at, b.ring[i], b.ring[(i + 1) % b.ring.len()])).fold(f64::INFINITY, f64::min)
-                    };
+                    let d =
+                        if b.contains(at.0, at.1) { 0.0 } else { (0..b.ring.len()).map(|i| super::scenery::to_segment(at, b.ring[i], b.ring[(i + 1) % b.ring.len()])).fold(f64::INFINITY, f64::min) };
                     if d < closest {
                         closest = d;
-                        grade = b.ground.iter().sum::<f64>() / b.ground.len() as f64;
+                        grade = b.grade();
                     }
                 }
             }
@@ -410,76 +547,66 @@ impl Buildings {
         for b in list {
             let n = b.ring.len();
             let highest = b.ground.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-            let mean = b.ground.iter().sum::<f64>() / n as f64;
-            // On a slope the walls reach down past the lowest corner. The eaves sit a
-            // building's height above the average ground, so the uphill side is dug in
-            // (as real hillside buildings are) but always shows at least a low wall.
-            let top = (mean + b.height).max(highest + b.height.min(2.5));
-            // Keep the physical envelope when tags conflict (e.g. 12 floors in 9 m).
-            // Rows share one pitch for the entire building, even on a slope.
-            let levels = b.levels.filter(|&n| n > 0 && b.height >= 2.0 * f64::from(n));
-            let pitch = match levels {
-                Some(n) if b.measured => (b.height - SILL_CLEARANCE) / f64::from(n),
-                _ => STOREY,
-            };
+            let mean = b.grade();
+            // OSM height includes the roof, building:levels excludes it.
+            // Keep space for valid mapped storeys even on a steep site.
+            let area = signed_area(&b.ring);
+            let envelope = (mean + b.height).max(highest + b.height.min(2.5));
+            let floors = b.levels.unwrap_or(1).saturating_sub(b.min_level).max(1);
+            let max_rise = if b.measured { (b.height - b.min_height - 2. * f64::from(floors)).min(envelope - highest - 2.) } else { 150. };
+            let pitched = if b.holes.is_empty() { super::appearance::Roof::plan(b.appearance, &b.ring, !b.measured && n == 4 && area < 450., max_rise) } else { None };
+            let rise = if b.measured { pitched.as_ref().map_or(0., |r| r.rise) } else { 0. };
+            let top = envelope - rise;
+            let (levels, pitch) = b.window_rows(b.height - rise);
             let linear = |c: [f64; 3], k: f64| c.map(|v| ((v * k).clamp(0.0, 1.0)).powf(2.2) as f32);
             // A slight per-building brightness shift keeps a terrace from reading as one slab.
             let shade = 0.92 + hash2(b.seed, 7) * 0.16;
-            let wall = WALLS[(hash2(b.seed, 1) * WALLS.len() as f64) as usize % WALLS.len()];
-            let area = signed_area(&b.ring);
+            let wall = b.appearance.wall_colour(WALLS[(hash2(b.seed, 1) * WALLS.len() as f64) as usize % WALLS.len()]);
             let roof = if area > 600.0 { ROOFS[3] } else { ROOFS[(hash2(b.seed, 2) * 3.0) as usize % 3] };
             // Darker at the foot, lighter at the eaves: cheap depth without textures.
-            let (wall_top, wall_base, roof) = (linear(wall, shade), linear(wall, shade * 0.8), linear(roof, shade));
+            let (wall_top, wall_base, roof) = (linear(wall, shade), linear(wall, shade * 0.8), linear(b.appearance.roof_colour(roof), shade));
 
             let at = |p: (f64, f64), y: f64| [p.0, y, p.1];
-            for i in 0..n {
-                let (a, c) = (b.ring[i], b.ring[(i + 1) % n]);
-                // Near roads the final lattice has been cut or filled since the
-                // footprint was loaded. Keep the sill above its rendered wall grade.
-                let steps = ((c.0 - a.0).hypot(c.1 - a.1) / (WALL_GROUND_SPACING * 0.5)).ceil().max(1.0) as usize;
-                let (low, high) = (0..=steps).fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), j| {
-                    let t = j as f64 / steps as f64;
-                    let p = (a.0 + (c.0 - a.0) * t, a.1 + (c.1 - a.1) * t);
-                    let (lo, hi) = terrain(p).map_or(b.wall_ground[i], |y| (y, y));
-                    (low.min(lo), high.max(hi))
-                });
-                let base = low - 1.5;
-                let window_base = facade_bottom(top, high, pitch, levels);
-                // The ring has positive area in (x, z), which puts "outside" on this side of each edge.
-                let out = [c.1 - a.1, 0.0, a.0 - c.0];
-                let sill_shade = ((window_base - base) / (top - base)).clamp(0.0, 1.0);
-                let wall_sill = linear(wall, shade * (0.8 + 0.2 * sill_shade));
-                mesh.triangle([at(a, base), at(c, base), at(c, window_base)], out, [wall_base, wall_base, wall_sill], [PLAIN; 3]);
-                mesh.triangle([at(a, base), at(c, window_base), at(a, window_base)], out, [wall_base, wall_sill, wall_sill], [PLAIN; 3]);
-                if window_base < top {
-                    // A whole number of window bays per wall. Floor rows stay horizontal and
-                    // aligned at the corners, independently of the visible foundation height.
-                    let bays = ((c.0 - a.0).hypot(c.1 - a.1) / BAY).round().max(1.0) as f32;
-                    let down = ((top - window_base) / pitch) as f32;
-                    mesh.triangle([at(a, window_base), at(c, window_base), at(c, top)], out, [wall_sill, wall_sill, wall_top], [[0.0, down], [bays, down], [bays, 0.0]]);
-                    mesh.triangle([at(a, window_base), at(c, top), at(a, top)], out, [wall_sill, wall_top, wall_top], [[0.0, down], [bays, 0.0], [0.0, 0.0]]);
+            if b.min_height > 0. {
+                horizontal_face(&mut mesh, b, mean + b.min_height, wall_base, -1.);
+            }
+            for (ring_idx, ring) in std::iter::once(&b.ring).chain(&b.holes).enumerate() {
+                for i in 0..ring.len() {
+                    let (a, c) = (ring[i], ring[(i + 1) % ring.len()]);
+                    // Near roads the final lattice has been cut or filled since the
+                    // footprint was loaded. Keep the sill above its rendered wall grade.
+                    let steps = ((c.0 - a.0).hypot(c.1 - a.1) / (WALL_GROUND_SPACING * 0.5)).ceil().max(1.0) as usize;
+                    let (low, high) = (0..=steps).fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), j| {
+                        let t = j as f64 / steps as f64;
+                        let p = (a.0 + (c.0 - a.0) * t, a.1 + (c.1 - a.1) * t);
+                        let fallback = if ring_idx == 0 { b.wall_ground[i] } else { (mean, mean) };
+                        let (lo, hi) = terrain(p).map_or(fallback, |y| (y, y));
+                        (low.min(lo), high.max(hi))
+                    });
+                    let base = if b.min_height > 0. { mean + b.min_height } else { low - 1.5 };
+                    let window_base = facade_bottom(top, high.max(base), pitch, levels);
+                    // The ring has positive area in (x, z), which puts "outside" on this side of each edge.
+                    let out = [c.1 - a.1, 0.0, a.0 - c.0];
+                    let sill_shade = ((window_base - base) / (top - base)).clamp(0.0, 1.0);
+                    let wall_sill = linear(wall, shade * (0.8 + 0.2 * sill_shade));
+                    mesh.triangle([at(a, base), at(c, base), at(c, window_base)], out, [wall_base, wall_base, wall_sill], [PLAIN; 3]);
+                    mesh.triangle([at(a, base), at(c, window_base), at(a, window_base)], out, [wall_base, wall_sill, wall_sill], [PLAIN; 3]);
+                    if window_base < top {
+                        // A whole number of window bays per wall. Floor rows stay horizontal and
+                        // aligned at the corners, independently of the visible foundation height.
+                        let bays = ((c.0 - a.0).hypot(c.1 - a.1) / BAY).round().max(1.0) as f32;
+                        let down = ((top - window_base) / pitch) as f32;
+                        mesh.triangle([at(a, window_base), at(c, window_base), at(c, top)], out, [wall_sill, wall_sill, wall_top], [[0.0, down], [bays, down], [bays, 0.0]]);
+                        mesh.triangle([at(a, window_base), at(c, top), at(a, top)], out, [wall_sill, wall_top, wall_top], [[0.0, down], [bays, 0.0], [0.0, 0.0]]);
+                    }
                 }
             }
 
             let up = [0.0, 1.0, 0.0];
-            if !b.measured && n == 4 && area < 450.0 {
-                // A simple house: pitched roof with the ridge along its longer side.
-                let long = |i: usize| (b.ring[(i + 1) % 4].0 - b.ring[i].0).hypot(b.ring[(i + 1) % 4].1 - b.ring[i].1);
-                let r = if long(0) >= long(1) { 0 } else { 1 };
-                let q = |i: usize| b.ring[(i + r) % 4];
-                let mid = |a: (f64, f64), c: (f64, f64)| ((a.0 + c.0) / 2.0, (a.1 + c.1) / 2.0);
-                let ridge = top + (long(r + 1) * 0.32).min(3.2);
-                let (m1, m2) = (at(mid(q(1), q(2)), ridge), at(mid(q(3), q(0)), ridge));
-                let eave = |i: usize| at(q(i), top);
-                for (a, c, ra, rc) in [(eave(0), eave(1), m2, m1), (eave(2), eave(3), m1, m2)] {
-                    mesh.triangle([a, c, rc], up, [roof; 3], [PLAIN; 3]);
-                    mesh.triangle([a, rc, ra], up, [roof; 3], [PLAIN; 3]);
-                }
-                // The triangular gable ends, in the wall colour.
-                for (i, m) in [(1, m1), (3, m2)] {
-                    let (a, c) = (q(i), q((i + 1) % 4));
-                    mesh.triangle([at(a, top), at(c, top), m], [c.1 - a.1, 0.0, a.0 - c.0], [wall_top; 3], [PLAIN; 3]);
-                }
+            if !b.holes.is_empty() {
+                courtyard_roof(&mut mesh, b, top, roof);
+            } else if let Some(pitched) = pitched {
+                pitched.draw(&mut mesh, &b.ring, top, roof, wall_top);
             } else {
                 for tri in triangulate(&b.ring) {
                     mesh.triangle(tri.map(|k| at(b.ring[k], top)), up, [roof; 3], [PLAIN; 3]);
@@ -533,6 +660,7 @@ mod height_tests {
                 centre: (5., 10.),
                 radius: 12.,
                 seed: 1,
+                ..Default::default()
             };
             let buildings = Buildings { by_chunk: HashMap::from([((0, 0), vec![b])]), count: 1 };
             buildings.mesh_on(0, 0, |(x, _)| Some(100. + grade * x))
@@ -559,7 +687,7 @@ mod height_tests {
     fn outline_estimates_vary_by_shape_and_are_stable_across_tile_order() {
         let building = |width: f64, depth: f64, east: f64| {
             let ring = [(0., 0.), (width, 0.), (width, depth), (0., depth), (0., 0.)].map(|(x, z)| [z / 111_195., (x + east) / 111_195.]).to_vec();
-            Footprint { id: 8, ring, height: 0., levels: None, measured: false }
+            Footprint { id: 8, ring, ..Default::default() }
         };
         let mut block = building(15., 100., 125.);
         let expected = block.estimated_height();
@@ -587,6 +715,7 @@ mod height_tests {
             centre: (20.0, 10.0),
             radius: 25.0,
             seed: 1,
+            ..Default::default()
         };
         let buildings = Buildings { by_chunk: HashMap::from([((0, 0), vec![b])]), count: 1 };
         assert_eq!(buildings.graded_ground((8.0, 8.0), 101.0), 103.0);

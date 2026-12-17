@@ -517,6 +517,8 @@ export interface RideInit {
   realTerrain: boolean
   /** How many OpenStreetMap buildings were placed along the route. */
   buildings: number
+  /** Overpass stretches completed and outlines with mapped height or levels. Null means disabled. */
+  mapCoverage: { planned: number; buildings: number | null; ways: number | null; tagged: number; footprints: number }
   /** What other OpenStreetMap scenery the route has. */
   scenery: { forests: number; waters: number; bridges: number; tunnels: number; overbridges: number; roads: number; roadBridges: number }
   /** Stretches of the route in a tunnel or under cover, as `[from, to]` in metres. */

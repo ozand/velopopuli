@@ -128,6 +128,7 @@ pub struct RideInit {
     buildings: usize,
     /// What other OpenStreetMap scenery the route has.
     scenery: SceneryCounts,
+    map_coverage: mapdata::MapCoverage,
     /// Stretches of the route in a tunnel or under cover, as `[from, to]` in metres.
     covered: Vec<[f64; 2]>,
     layout: WorldLayout,
@@ -277,6 +278,9 @@ impl Session {
             let _ = app.emit("ride:loading", "Downloading terrain and map data for this area…");
         }
         // Terrain tiles and map data come from different servers; fetch them side by side.
+        // A reversed or out-and-back ride shares the original map cache. Its
+        // pending offsets always refer to the forward GPX, even across restarts.
+        let map_route = (!forward && (want_buildings || want_scenery)).then(|| load_route(store, route_id)).transpose()?;
         let (dem, map) = tokio::join!(
             async {
                 if want_dem {
@@ -285,7 +289,7 @@ impl Session {
                     None
                 }
             },
-            mapdata::load(http, store, route_id, &route, want_buildings, want_scenery)
+            mapdata::load(http, store, route_id, map_route.as_ref().unwrap_or(&route), want_buildings, want_scenery)
         );
         // A route with no elevation of its own takes it from the terrain — except on bridges and in tunnels.
         let matched = if road_course { map.scenery.as_ref().and_then(|s| match_road(&route, s)) } else { None };
@@ -435,6 +439,7 @@ impl Session {
             real_terrain,
             buildings: world.buildings.count(),
             scenery: world.scene.counts,
+            map_coverage: map.coverage,
             covered: world.scene.covered.clone(),
             layout: LAYOUT,
             rivals: engine.rivals.clone(),

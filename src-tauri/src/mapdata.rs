@@ -8,7 +8,7 @@
 //!    but served by volunteer-run machines that are often overloaded.
 //! 2. The same vector tiles — mostly outlines, sometimes with heights or storeys.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use futures::future::select_ok;
@@ -47,8 +47,8 @@ const MAX_BUILDINGS: usize = 80_000;
 /// The map changes slowly; refresh a route's buildings twice a year. Outline-only
 /// data is retried sooner, in the hope of getting the detailed version next time.
 const MAX_AGE_MS: u64 = 180 * 86_400_000;
-const BUILDING_RETRY_MS: u64 = 60 * 60 * 1000;
-const FORMAT: u32 = 4;
+const DETAIL_RETRY_MS: u64 = 60 * 60 * 1000;
+const FORMAT: u32 = 5;
 const SCENERY_FORMAT: u32 = 7;
 
 #[derive(Default, Serialize, Deserialize)]
@@ -67,8 +67,8 @@ struct Cached {
 
 impl Cached {
     fn upgrade(mut self) -> Option<Self> {
-        if matches!(self.format, 2 | 3) {
-            if !self.detailed {
+        if matches!(self.format, 2..=4) {
+            if self.format < 4 && !self.detailed {
                 self.tile_count = self.footprints.len();
                 if self.format == 2 {
                     for f in &mut self.footprints {
@@ -76,20 +76,21 @@ impl Cached {
                     }
                 }
             }
-            // Older caches cannot reconstruct the original storeys. Keep them
-            // usable offline, but request the tags on the next online load.
+            // Keep the old source flag to protect measurements offline. The
+            // previous schema did not fetch the current set of tags and parts.
             self.fetched_at = 0;
+            self.pending.clear();
             self.format = FORMAT;
         }
         (self.format == FORMAT && self.tile_count <= self.footprints.len()).then_some(self)
     }
 
-    fn refresh(mut self, batch: BuildingBatch, tiles: Option<Vec<Footprint>>, now: u64) -> Self {
+    fn refresh(mut self, batch: StretchBatch<Vec<Footprint>>, tiles: Option<Vec<Footprint>>, now: u64) -> Self {
         let old_tiles = self.footprints.split_off(self.footprints.len() - self.tile_count);
         let mut known: HashMap<_, _> = self.footprints.into_iter().map(|f| (f.id, f)).collect();
         let complete = batch.pending.is_empty();
         let mut mapped = Vec::new();
-        for mut f in batch.found {
+        for mut f in batch.found.into_iter().flatten() {
             if let Some(old) = known.remove(&f.id) {
                 retain_dimensions(&mut f, &old);
                 if !old.measured && old.levels.is_none() && !f.measured && f.levels.is_none() && self.detailed {
@@ -117,6 +118,7 @@ fn retain_dimensions(f: &mut Footprint, other: &Footprint) {
         f.measured = other.measured;
     }
     f.levels = f.levels.or(other.levels);
+    f.appearance.retain(&other.appearance);
 }
 
 // Tile IDs identify a feature's position in a tile, not its OSM way.
@@ -163,14 +165,18 @@ fn merge_tiles(mapped: &mut Vec<Footprint>, tiles: Vec<Footprint>, fill: bool) {
             }
         }
         if let Some(k) = best {
-            retain_dimensions(&mut mapped[k], &tile);
+            // The tile may be a parent with the same outline as its upper storeys.
+            // Its total height and colour do not describe the individual part.
+            if !mapped[k].part {
+                retain_dimensions(&mut mapped[k], &tile);
+            }
         } else if fill && mapped.len() < MAX_BUILDINGS {
             mapped.push(tile);
         }
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 struct CachedScenery {
     format: u32,
     fetched_at: u64,
@@ -180,16 +186,50 @@ struct CachedScenery {
     surfaces_tried_at: u64,
     #[serde(default)]
     surfaces_tried_version: u32,
+    #[serde(default)]
+    surfaces_pending: Vec<usize>,
 }
 
-/// How long to wait before asking Overpass for a route's road tags again after it failed.
-const SURFACE_RETRY_MS: u64 = 86_400_000;
+/// Completed queries are distinct from height metadata. Even a complete
+/// reply may contain only outlines, or no buildings at all.
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MapCoverage {
+    planned: usize,
+    buildings: Option<usize>,
+    ways: Option<usize>,
+    tagged: usize,
+    footprints: usize,
+}
+
+impl MapCoverage {
+    fn new(planned: usize, buildings: Option<&Cached>, scenery: Option<&CachedScenery>) -> Self {
+        let completed = |complete: bool, pending: &[usize]| {
+            if complete {
+                planned
+            } else if pending.is_empty() {
+                0
+            } else {
+                planned.saturating_sub(pending.len())
+            }
+        };
+        let footprints = buildings.map_or(&[][..], |b| b.footprints.as_slice());
+        Self {
+            planned,
+            buildings: buildings.map(|b| completed(b.detailed && b.fetched_at != 0, &b.pending)),
+            ways: scenery.map(|s| completed(s.scenery.way_tags == WAY_TAGS, if s.surfaces_tried_version == WAY_TAGS { &s.surfaces_pending } else { &[] })),
+            tagged: footprints.iter().filter(|b| b.measured || b.levels.is_some()).count(),
+            footprints: footprints.len(),
+        }
+    }
+}
 
 /// What the map holds for a route. Either part is empty if it wasn't wanted or couldn't be had.
 #[derive(Default)]
 pub struct MapData {
     pub footprints: Vec<Footprint>,
     pub scenery: Option<Scenery>,
+    pub coverage: MapCoverage,
 }
 
 async fn overpass_text(http: &reqwest::Client, endpoint: &'static str, query: &str) -> Result<(String, &'static str), String> {
@@ -210,78 +250,43 @@ pub async fn overpass_first(http: &reqwest::Client, query: &str, wait: Duration)
     Ok(text)
 }
 
-async fn overpass_request(http: &reqwest::Client, endpoint: &'static str, query: &str) -> Result<(Vec<Footprint>, &'static str), String> {
-    let (text, endpoint) = overpass_text(http, endpoint, query).await?;
-    Ok((parse_overpass(&text)?, endpoint))
-}
-
-async fn way_request(http: &reqwest::Client, endpoint: &'static str, query: &str) -> Result<(WayDetails, &'static str), String> {
-    let (text, endpoint) = overpass_text(http, endpoint, query).await?;
-    Ok((parse_way_details(&text)?, endpoint))
-}
-
-/// Road tags, nearby carriageway detail and bounds from Overpass, supplementing the vector tiles.
-async fn ways_from_overpass(http: &reqwest::Client, route: &Route) -> Result<WayDetails, String> {
-    if std::env::var_os("VP_SKIP_OVERPASS").is_some() {
-        return Err("skipped by VP_SKIP_OVERPASS".into());
-    }
-    let per_stretch = ((STRETCH_M / route.step) as usize).max(1);
-    let stretches: Vec<String> = (0..route.n).step_by(per_stretch).map(|from| way_query(route, from, (from + per_stretch).min(route.n), SURFACE_RADIUS_M, SURFACE_SPACING_M)).collect();
-    let race = select_ok(OVERPASS.map(|endpoint| Box::pin(way_request(http, endpoint, &stretches[0]))));
-    let ((mut all, server), _) = tokio::time::timeout(OVERPASS_FIRST_ANSWER, race).await.map_err(|_| "no Overpass server answered in time".to_string())??;
-    let rest = async {
-        for query in &stretches[1..] {
-            let next = way_request(http, server, query).await?.0;
-            all.roads.extend(next.roads);
-            all.boundaries.extend(next.boundaries);
-            for item in next.infrastructure {
-                if !all.infrastructure.contains(&item) {
-                    all.infrastructure.push(item);
-                }
-            }
-            all.fords.extend(next.fords);
-        }
-        Ok::<_, String>(all)
-    };
-    tokio::time::timeout(OVERPASS_BUDGET, rest).await.map_err(|_| "Overpass took too long".to_string())?
-}
-
-struct BuildingBatch {
-    found: Vec<Footprint>,
+struct StretchBatch<T> {
+    found: Vec<T>,
     pending: Vec<usize>,
     started_from_scratch: bool,
 }
 
-impl BuildingBatch {
-    fn new(n: usize, step: usize, cached: Option<&Cached>) -> Self {
-        let pending = cached.map(|c| c.pending.as_slice()).unwrap_or_default();
-        let started_from_scratch = pending.is_empty() || pending.iter().any(|&i| i >= n);
+impl<T> StretchBatch<T> {
+    fn new(n: usize, step: usize, pending: &[usize]) -> Self {
+        let started_from_scratch = pending.is_empty() || pending.iter().any(|&i| i >= n || i % step != 0);
         let pending = if started_from_scratch { (0..n).step_by(step).collect() } else { pending.to_vec() };
         Self { found: Vec::new(), pending, started_from_scratch }
     }
 
-    fn accept(&mut self, buildings: Vec<Footprint>) {
-        self.found.extend(buildings);
+    fn accept(&mut self, data: T) {
+        self.found.push(data);
         self.pending.remove(0);
     }
 }
 
-async fn from_overpass(http: &reqwest::Client, route: &Route, cached: Option<&Cached>) -> BuildingBatch {
-    let step = ((STRETCH_M / route.step) as usize).max(1);
-    let mut batch = BuildingBatch::new(route.n, step, cached);
-    let query = |from: usize| overpass_query(route, from, (from + step).min(route.n), RADIUS_M, SPACING_M);
+async fn fetch_stretches<T>(http: &reqwest::Client, n: usize, step: usize, pending: &[usize], query: impl Fn(usize, usize) -> String, parse: fn(&str) -> Result<T, String>) -> StretchBatch<T> {
+    let mut batch = StretchBatch::new(n, step, pending);
     if std::env::var_os("VP_SKIP_OVERPASS").is_some() || batch.pending.is_empty() {
         return batch;
     }
-    let first = query(batch.pending[0]);
-    let race = select_ok(OVERPASS.map(|endpoint| Box::pin(overpass_request(http, endpoint, &first))));
+    let request = |endpoint, text: String| async move {
+        let (body, server) = overpass_text(http, endpoint, &text).await?;
+        Ok::<_, String>((parse(&body)?, server))
+    };
+    let first = query(batch.pending[0], (batch.pending[0] + step).min(n));
+    let race = select_ok(OVERPASS.map(|endpoint| Box::pin(request(endpoint, first.clone()))));
     // Keep progress outside the timed future so cancellation cannot discard good replies.
     let requests = async {
-        let Ok(Ok(((buildings, server), _))) = tokio::time::timeout(OVERPASS_FIRST_ANSWER, race).await else { return };
-        batch.accept(buildings);
+        let Ok(Ok(((data, server), _))) = tokio::time::timeout(OVERPASS_FIRST_ANSWER, race).await else { return };
+        batch.accept(data);
         while let Some(&from) = batch.pending.first() {
-            let Ok((buildings, _)) = overpass_request(http, server, &query(from)).await else { break };
-            batch.accept(buildings);
+            let Ok((data, _)) = request(server, query(from, (from + step).min(n))).await else { break };
+            batch.accept(data);
         }
     };
     let _ = tokio::time::timeout(OVERPASS_BUDGET, requests).await;
@@ -329,20 +334,64 @@ fn fresh<T>(cached: &Option<T>, fetched_at: impl Fn(&T) -> u64, max_age: impl Fn
 }
 
 fn road_tags_stale(cached: &CachedScenery, now: u64) -> bool {
-    let due = cached.scenery.way_tags != WAY_TAGS || now.saturating_sub(cached.fetched_at) >= MAX_AGE_MS;
-    let can_retry = cached.surfaces_tried_version != WAY_TAGS || now.saturating_sub(cached.surfaces_tried_at) >= SURFACE_RETRY_MS;
+    let due = cached.scenery.way_tags != WAY_TAGS || !cached.surfaces_pending.is_empty() || now.saturating_sub(cached.surfaces_tried_at) >= MAX_AGE_MS;
+    let can_retry = cached.surfaces_tried_version != WAY_TAGS || now.saturating_sub(cached.surfaces_tried_at) >= DETAIL_RETRY_MS;
     due && can_retry
 }
 
-fn scenery_with_cached_details(cached: Option<CachedScenery>) -> Scenery {
-    cached.map_or_else(Scenery::default, |entry| Scenery {
-        ways: entry.scenery.ways,
-        boundaries: entry.scenery.boundaries,
-        infrastructure: entry.scenery.infrastructure,
-        mapped_fords: entry.scenery.mapped_fords,
-        way_tags: entry.scenery.way_tags,
-        ..Scenery::default()
-    })
+fn scenery_with_cached_details(old: Scenery) -> Scenery {
+    Scenery { objects: old.objects, ways: old.ways, boundaries: old.boundaries, infrastructure: old.infrastructure, mapped_fords: old.mapped_fords, way_tags: old.way_tags, ..Scenery::default() }
+}
+
+impl CachedScenery {
+    fn accept_ways(&mut self, batch: StretchBatch<WayDetails>, now: u64) {
+        self.surfaces_tried_at = now;
+        self.surfaces_tried_version = WAY_TAGS;
+        self.surfaces_pending = batch.pending;
+        let s = &mut self.scenery;
+        let complete = self.surfaces_pending.is_empty();
+        s.way_tags = if complete { WAY_TAGS } else { 0 };
+        if batch.found.is_empty() {
+            return;
+        }
+        // Prefer fresh tags where stretches overlap. Keep older data in
+        // unanswered areas and when only the vector tile service succeeds.
+        let mut merged = WayDetails::default();
+        for part in batch.found {
+            merged.roads.extend(part.roads);
+            merged.boundaries.extend(part.boundaries);
+            merged.infrastructure.extend(part.infrastructure);
+            merged.fords.extend(part.fords);
+            merged.objects.extend(part.objects);
+        }
+        if !batch.started_from_scratch || !complete {
+            merged.roads.append(&mut s.ways);
+            merged.boundaries.append(&mut s.boundaries);
+            merged.infrastructure.append(&mut s.infrastructure);
+            merged.fords.append(&mut s.mapped_fords);
+            merged.objects.append(&mut s.objects);
+        }
+        let line_key = |points: &[[f64; 2]]| points.iter().map(|p| p.map(f64::to_bits)).collect::<Vec<_>>();
+        let mut ids = HashSet::new();
+        let mut lines = HashSet::new();
+        merged.roads.retain(|way| {
+            let unique_line = lines.insert(line_key(&way.line));
+            way.osm_id.map_or(unique_line, |id| ids.insert(id))
+        });
+        lines.clear();
+        merged.boundaries.retain(|b| lines.insert(line_key(&b.line)));
+        let mut objects = HashSet::new();
+        merged.objects.retain(|o| objects.insert(o.key()));
+        let mut infrastructure = HashSet::new();
+        merged.infrastructure.retain(|i| infrastructure.insert((i.kind as u8, i.layer, line_key(&i.line))));
+        let mut fords = HashSet::new();
+        merged.fords.retain(|f| fords.insert(f.map(f64::to_bits)));
+        s.ways = merged.roads;
+        s.boundaries = merged.boundaries;
+        s.infrastructure = merged.infrastructure;
+        s.mapped_fords = merged.fords;
+        s.objects = merged.objects;
+    }
 }
 
 /// Buildings and scenery for a route: from the cache where present and fresh, otherwise
@@ -352,20 +401,20 @@ pub async fn load(http: &reqwest::Client, store: &Store, route_id: &str, route: 
     let cached = if want_buildings { store.get::<Cached>(&buildings_name).and_then(Cached::upgrade) } else { None };
     let cached_scenery: Option<CachedScenery> = if want_scenery { store.get(&scenery_name).filter(|c: &CachedScenery| matches!(c.format, 4 | 5 | 6 | SCENERY_FORMAT)) } else { None };
     let need_buildings =
-        want_buildings && !(cached.is_some() && std::env::var_os("VP_SKIP_OVERPASS").is_some()) && !fresh(&cached, |c| c.fetched_at, |c| if c.detailed { MAX_AGE_MS } else { BUILDING_RETRY_MS });
+        want_buildings && !(cached.is_some() && std::env::var_os("VP_SKIP_OVERPASS").is_some()) && !fresh(&cached, |c| c.fetched_at, |c| if c.detailed { MAX_AGE_MS } else { DETAIL_RETRY_MS });
     let need_scenery = want_scenery && !fresh(&cached_scenery, |c| if c.format == SCENERY_FORMAT { c.fetched_at } else { 0 }, |_| MAX_AGE_MS);
     // Road tags come from Overpass, which is often down: asked again on later rides until it answers.
-    let need_surfaces = want_scenery && cached_scenery.as_ref().is_none_or(|c| road_tags_stale(c, now_ms()));
-    let surfaces_tried_at = if need_surfaces { now_ms() } else { cached_scenery.as_ref().map_or(0, |c| c.surfaces_tried_at) };
-    let surfaces_tried_version = if need_surfaces { WAY_TAGS } else { cached_scenery.as_ref().map_or(0, |c| c.surfaces_tried_version) };
-    let mut fetched_at = cached_scenery.as_ref().map_or(0, |c| c.fetched_at);
-    let mut scenery_format = cached_scenery.as_ref().map_or(SCENERY_FORMAT, |c| c.format);
+    let need_surfaces = want_scenery && std::env::var_os("VP_SKIP_OVERPASS").is_none() && cached_scenery.as_ref().is_none_or(|c| road_tags_stale(c, now_ms()));
+    let step = ((STRETCH_M / route.step) as usize).max(1);
+    let planned = route.n.div_ceil(step);
+    let building_pending = cached.as_ref().map_or(&[][..], |c| c.pending.as_slice());
+    let way_pending = cached_scenery.as_ref().filter(|c| c.surfaces_tried_version == WAY_TAGS).map_or(&[][..], |c| c.surfaces_pending.as_slice());
 
     // The sources are different servers; ask them all at once.
     let (overpass, tiles, surfaces) = tokio::join!(
         async {
             if need_buildings {
-                Some(from_overpass(http, route, cached.as_ref()).await)
+                Some(fetch_stretches(http, route.n, step, building_pending, |a, b| overpass_query(route, a, b, RADIUS_M, SPACING_M), parse_overpass).await)
             } else {
                 None
             }
@@ -379,7 +428,7 @@ pub async fn load(http: &reqwest::Client, store: &Store, route_id: &str, route: 
         },
         async {
             if need_surfaces {
-                Some(ways_from_overpass(http, route).await)
+                Some(fetch_stretches(http, route.n, step, way_pending, |a, b| way_query(route, a, b, SURFACE_RADIUS_M, SURFACE_SPACING_M), parse_way_details).await)
             } else {
                 None
             }
@@ -387,11 +436,13 @@ pub async fn load(http: &reqwest::Client, store: &Store, route_id: &str, route: 
     );
 
     let mut tile_buildings: Option<Vec<Footprint>> = None;
-    let mut scenery = match tiles {
+    let mut scene = cached_scenery.unwrap_or_default();
+    let mut changed = false;
+    match tiles {
         Some(Ok(mut tiles)) => {
-            let mut scenery = scenery_with_cached_details(cached_scenery);
-            fetched_at = now_ms();
-            scenery_format = SCENERY_FORMAT;
+            let mut scenery = scenery_with_cached_details(std::mem::take(&mut scene.scenery));
+            scene.fetched_at = now_ms();
+            scene.format = SCENERY_FORMAT;
             let mut footprints = Vec::new();
             let (near_roads, near_paths) = (route_corridor(route, ROADS_RADIUS_M), route_corridor(route, PATHS_RADIUS_M));
             for ((x, y), tile) in &mut tiles {
@@ -415,45 +466,27 @@ pub async fn load(http: &reqwest::Client, store: &Store, route_id: &str, route: 
                 scenery.crossings.len(),
                 scenery.tiles.len()
             );
-            let entry = CachedScenery { format: scenery_format, fetched_at, scenery, surfaces_tried_at, surfaces_tried_version };
-            if let Err(e) = store.set(&scenery_name, &entry) {
-                crate::diag::event("map", format!("caching scenery failed: {e}"));
-            }
-            Some(entry.scenery)
+            scene.scenery = scenery;
+            changed = true;
         }
-        Some(Err(why)) => {
-            crate::diag::event("map", format!("scenery unavailable: {why}"));
-            cached_scenery.map(|c| c.scenery)
+        Some(Err(why)) => crate::diag::event("map", format!("scenery unavailable: {why}")),
+        None => {}
+    }
+    if let Some(batch) = surfaces {
+        scene.accept_ways(batch, now_ms());
+        // A usable way reply can outlive a tile outage. A zero timestamp keeps
+        // the tile layer eligible for download on the next ride.
+        if scene.format == 0 {
+            scene.format = SCENERY_FORMAT;
         }
-        None => cached_scenery.map(|c| c.scenery),
-    };
-    let save = |s: &Scenery| {
-        let entry = CachedScenery { format: scenery_format, fetched_at, scenery: s.clone(), surfaces_tried_at, surfaces_tried_version };
-        if let Err(e) = store.set(&scenery_name, &entry) {
+        changed = true;
+    }
+    if changed {
+        if let Err(e) = store.set(&scenery_name, &scene) {
             crate::diag::event("map", format!("caching scenery failed: {e}"));
         }
-    };
-    match (surfaces, scenery.as_mut()) {
-        (Some(Ok(ways)), Some(s)) => {
-            crate::diag::event("map", format!("road tags: {} mapped ways, {} field boundaries, {} fords", ways.roads.len(), ways.boundaries.len(), ways.fords.len()));
-            s.ways = ways.roads;
-            s.boundaries = ways.boundaries;
-            s.infrastructure = ways.infrastructure;
-            s.mapped_fords = ways.fords;
-            s.way_tags = WAY_TAGS;
-            save(s);
-        }
-        (Some(Err(why)), s) => {
-            crate::diag::event("map", format!("road tags unavailable, guessing surface and width from road kinds: {why}"));
-            // Remember the attempt, so the next ride doesn't wait on Overpass again today.
-            if let Some(s) = s {
-                save(s);
-            }
-        }
-        _ => {}
     }
-
-    let footprints = if let Some(batch) = overpass {
+    let buildings = if let Some(batch) = overpass {
         let needs_tiles = cached.as_ref().is_none_or(|c| c.tile_count == 0) && (tile_buildings.is_some() || (!batch.pending.is_empty() && !cached.as_ref().is_some_and(|c| c.detailed)));
         let fallback = if needs_tiles {
             let tiles = match tile_buildings {
@@ -467,17 +500,23 @@ pub async fn load(http: &reqwest::Client, store: &Store, route_id: &str, route: 
         };
         let entry = cached.unwrap_or_default().refresh(batch, fallback, now_ms());
         eprintln!("Buildings: {} footprints, {} tile outlines, {} stretches pending", entry.footprints.len(), entry.tile_count, entry.pending.len());
-        if !entry.footprints.is_empty() || entry.detailed {
-            if let Err(e) = store.set(&buildings_name, &entry) {
-                crate::diag::event("map", format!("caching buildings failed: {e}"));
-            }
+        if let Err(e) = store.set(&buildings_name, &entry) {
+            crate::diag::event("map", format!("caching buildings failed: {e}"));
         }
-        entry.footprints
+        entry
     } else {
-        cached.map(|c| c.footprints).unwrap_or_default()
+        cached.unwrap_or_default()
     };
-
-    MapData { footprints, scenery }
+    let coverage = MapCoverage::new(planned, want_buildings.then_some(&buildings), want_scenery.then_some(&scene));
+    let scenery = (want_scenery
+        && (scene.fetched_at != 0
+            || !scene.scenery.ways.is_empty()
+            || !scene.scenery.objects.is_empty()
+            || !scene.scenery.infrastructure.is_empty()
+            || !scene.scenery.boundaries.is_empty()
+            || !scene.scenery.mapped_fords.is_empty()))
+    .then_some(scene.scenery);
+    MapData { footprints: buildings.footprints, scenery, coverage }
 }
 
 #[cfg(test)]
@@ -485,13 +524,13 @@ mod tests {
     use super::*;
 
     fn house(id: u64, lon: f64, height: f32, levels: Option<u16>, measured: bool) -> Footprint {
-        Footprint { id, height, levels, measured, ring: vec![[45., lon], [45.0002, lon], [45.0002, lon + 0.00015], [45., lon + 0.00015], [45., lon]] }
+        Footprint { id, height, levels, measured, ring: vec![[45., lon], [45.0002, lon], [45.0002, lon + 0.00015], [45., lon + 0.00015], [45., lon]], ..Default::default() }
     }
 
     #[test]
     fn partial_building_cache_recovers_only_missing_stretches() {
         let first = house(1, 7., 12., Some(2), true);
-        let mut batch = BuildingBatch::new(30, 10, None);
+        let mut batch = StretchBatch::new(30, 10, &[]);
         batch.accept(vec![first.clone()]);
         // The second request failed. The tile has a different ID and quantised coordinates.
         let tiles = vec![house(500, 7.000005, 7., None, false), house(501, 7.001, 4., None, false), house(502, 7.002, 18., Some(5), true)];
@@ -501,11 +540,11 @@ mod tests {
         assert_eq!(partial.footprints[0], first);
         let bytes = serde_json::to_vec(&partial).unwrap();
         let partial = serde_json::from_slice::<Cached>(&bytes).unwrap().upgrade().unwrap();
-        let failed = BuildingBatch::new(30, 10, Some(&partial));
+        let failed = StretchBatch::new(30, 10, &partial.pending);
         let offline = partial.refresh(failed, None, 200);
         assert_eq!(offline.footprints.len(), 3);
         assert_eq!(offline.footprints[0], first);
-        let mut retry = BuildingBatch::new(30, 10, Some(&offline));
+        let mut retry = StretchBatch::new(30, 10, &offline.pending);
         assert_eq!(retry.pending, [10, 20]);
         retry.accept(vec![house(1, 7., 4., None, false), house(2, 7.001, 49., Some(16), false)]);
         retry.accept(vec![house(3, 7.002, 7., None, false)]);
@@ -545,6 +584,9 @@ mod tests {
         assert_eq!(old.fetched_at, 0);
         assert_eq!(old.footprints[0].height, 18.5);
         assert_eq!(old.footprints[0].levels, None);
+        let mut batch = StretchBatch::new(1, 1, &[]);
+        batch.accept(vec![house(2, 7., 7., None, false)]);
+        assert_eq!(old.refresh(batch, None, 200).footprints[0].height, 18.5);
     }
 
     #[test]
@@ -555,7 +597,7 @@ mod tests {
             fetched_at: 4,
             pending: vec![],
             tile_count: 0,
-            footprints: vec![Footprint { id: 1, levels: None, measured: false, height: 18.5, ring: vec![[0., 0.], [0.001, 0.], [0.001, 0.00015], [0., 0.00015], [0., 0.]] }],
+            footprints: vec![Footprint { id: 1, levels: None, measured: false, height: 18.5, ring: vec![[0., 0.], [0.001, 0.], [0.001, 0.00015], [0., 0.00015], [0., 0.]], ..Default::default() }],
         };
         let old = entry(2, false).upgrade().unwrap();
         assert_eq!(old.format, FORMAT);
@@ -565,14 +607,88 @@ mod tests {
     }
 
     #[test]
+    fn v4_keeps_old_dimensions_offline_and_refreshes_new_building_metadata() {
+        let v4 = Cached { format: 4, fetched_at: 100, detailed: true, footprints: vec![house(1, 7., 12., Some(2), true)], ..Default::default() };
+        let old = v4.upgrade().unwrap();
+        assert_eq!(old.format, FORMAT);
+        assert_eq!(old.fetched_at, 0);
+        assert_eq!(MapCoverage::new(1, Some(&old), None).buildings, Some(0));
+        let mut batch = StretchBatch::new(10, 10, &old.pending);
+        batch.accept(parse_overpass(r#"{"elements":[{"id":1,"tags":{"building":"house","building:colour":"red"},"geometry":[{"lat":45,"lon":7},{"lat":45.0002,"lon":7},{"lat":45.0002,"lon":7.00015},{"lat":45,"lon":7}]}]}"#).unwrap());
+        let new = old.refresh(batch, None, 200);
+        let f = &new.footprints[0];
+        assert!(!f.appearance.is_empty());
+        assert_eq!((f.height, f.levels, f.measured), (12., Some(2), true));
+        let mut missing = house(1, 7., 7., None, false);
+        retain_dimensions(&mut missing, f);
+        assert_eq!(missing.appearance, f.appearance);
+        assert_eq!(MapCoverage::new(1, Some(&new), None).buildings, Some(1));
+    }
+
+    #[test]
+    fn coverage_separates_completed_queries_from_tag_availability() {
+        let mut buildings = Cached { pending: vec![10, 20], footprints: vec![house(42, 7., 10., None, false), house(43, 7.001, 12., Some(2), true)], ..Default::default() };
+        let coverage = MapCoverage::new(3, Some(&buildings), None);
+        assert_eq!((coverage.buildings, coverage.ways, coverage.tagged, coverage.footprints), (Some(1), None, 1, 2));
+        buildings.pending.clear();
+        buildings.detailed = true;
+        buildings.fetched_at = 100;
+        let coverage = MapCoverage::new(3, Some(&buildings), Some(&CachedScenery::default()));
+        assert_eq!((coverage.buildings, coverage.ways, coverage.tagged, coverage.footprints), (Some(3), Some(0), 1, 2));
+    }
+
+    #[test]
+    fn way_batches_survive_offline_load_and_deduplicate_overlapping_stretches() {
+        let response = || {
+            parse_way_details(
+                r#"{"elements":[
+           {"type":"way","id":9,"tags":{"highway":"residential"},"geometry":[{"lat":45,"lon":7},{"lat":45.001,"lon":7}]},
+           {"type":"node","id":21,"lat":45.0,"lon":7.0,"tags":{"natural":"tree"}},
+           {"type":"node","id":22,"lat":45.0,"lon":7.0,"tags":{"highway":"street_lamp"}}
+        ]}"#,
+            )
+            .unwrap()
+        };
+        let mut cache = CachedScenery::default();
+        let mut batch = StretchBatch::new(25, 10, &[]);
+        batch.accept(response());
+        cache.accept_ways(batch, 100);
+        assert_eq!(cache.surfaces_pending, [10, 20]);
+        assert!(!road_tags_stale(&cache, 101));
+        assert!(road_tags_stale(&cache, 100 + DETAIL_RETRY_MS));
+        let mut cache: CachedScenery = serde_json::from_slice(&serde_json::to_vec(&cache).unwrap()).unwrap();
+        let offline = StretchBatch::new(25, 10, &cache.surfaces_pending);
+        cache.accept_ways(offline, 200);
+        assert_eq!(cache.scenery.ways.len(), 1);
+        assert_eq!(cache.scenery.objects.len(), 2);
+        assert_eq!(MapCoverage::new(3, None, Some(&cache)).ways, Some(1));
+        let mut retry = StretchBatch::new(25, 10, &cache.surfaces_pending);
+        assert_eq!(retry.pending, [10, 20]);
+        retry.accept(response());
+        retry.accept(WayDetails::default());
+        cache.accept_ways(retry, 300);
+        assert_eq!(cache.scenery.ways.len(), 1);
+        assert_eq!(cache.scenery.objects.len(), 2);
+        assert_eq!(cache.scenery.way_tags, WAY_TAGS);
+        assert_eq!(MapCoverage::new(3, None, Some(&cache)).ways, Some(3));
+        assert!(!road_tags_stale(&cache, 300 + DETAIL_RETRY_MS));
+    }
+
+    #[test]
     fn road_tag_schema_upgrade_retries_once_before_cooldown() {
         let now = MAX_AGE_MS * 2;
-        let mut cached =
-            CachedScenery { format: 5, fetched_at: now, surfaces_tried_at: now - 1, surfaces_tried_version: WAY_TAGS - 1, scenery: Scenery { way_tags: WAY_TAGS - 1, ..Default::default() } };
+        let mut cached = CachedScenery {
+            surfaces_pending: vec![],
+            format: 5,
+            fetched_at: now,
+            surfaces_tried_at: now - 1,
+            surfaces_tried_version: WAY_TAGS - 1,
+            scenery: Scenery { way_tags: WAY_TAGS - 1, ..Default::default() },
+        };
         assert!(road_tags_stale(&cached, now));
         cached.surfaces_tried_version = WAY_TAGS;
         assert!(!road_tags_stale(&cached, now));
-        assert!(road_tags_stale(&cached, now + SURFACE_RETRY_MS));
+        assert!(road_tags_stale(&cached, now + DETAIL_RETRY_MS));
         cached.scenery.way_tags = WAY_TAGS;
         assert!(!road_tags_stale(&cached, now));
     }
@@ -582,13 +698,14 @@ mod tests {
         let ford = [45.0, 7.0];
         let wall = velopopuli_core::world::Infrastructure { kind: velopopuli_core::world::InfrastructureKind::RetainingWall, layer: 0, line: vec![[45., 7.], [45.001, 7.]] };
         let cached = CachedScenery {
+            surfaces_pending: vec![],
             format: SCENERY_FORMAT,
             fetched_at: 0,
             surfaces_tried_at: 0,
             surfaces_tried_version: 0,
             scenery: Scenery { infrastructure: vec![wall.clone()], mapped_fords: vec![ford], way_tags: WAY_TAGS, tiles: vec![[1, 2]], ..Default::default() },
         };
-        let refreshed = scenery_with_cached_details(Some(cached));
+        let refreshed = scenery_with_cached_details(cached.scenery);
         assert_eq!(refreshed.mapped_fords, vec![ford]);
         assert_eq!(refreshed.infrastructure, vec![wall]);
         assert_eq!(refreshed.way_tags, WAY_TAGS);

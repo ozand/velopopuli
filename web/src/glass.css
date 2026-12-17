@@ -320,6 +320,7 @@
 /* Ride screen: the same glass, lighter (it sits over the moving 3D world, where blur costs frames). */
 :where([data-theme='glass']) .tile,
 :where([data-theme='glass']) .standings,
+:where([data-theme='glass']) .map-coverage,
 :where([data-theme='glass']) .ride-coordinates,
 :where([data-theme='glass']) .banner,
 :where([data-theme='glass']) .hud.workout-panel,

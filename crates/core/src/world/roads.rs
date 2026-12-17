@@ -2,6 +2,9 @@
 //! the chunk and water boundaries. Profiled pavement uses its own grade within
 //! those boundaries, with a supporting edge wherever terrain falls away.
 
+mod markings;
+pub(super) use markings::RoadMarks;
+
 use super::height::smoothstep;
 use super::mesh::TriMesh;
 use super::scenery::{Kerb, RoadStrip};
@@ -64,6 +67,8 @@ pub(super) struct Ground<'a> {
     pub on_apron: &'a dyn Fn((f64, f64)) -> bool,
     pub covered_edge: &'a dyn Fn(&RoadStrip, (f64, f64)) -> bool,
     pub road_ride: bool,
+    pub left_traffic: bool,
+    pub rider_near: &'a dyn Fn((f64, f64)) -> bool,
 }
 
 /// Keeps the part of a polygon where `inside` is not negative (Sutherland–Hodgman, one edge).
@@ -156,7 +161,7 @@ fn outside_streets(polygon: Vec<Point>, streets: &[Street<'_>], applies: impl Fn
 }
 
 impl Ground<'_> {
-    pub(super) fn lay_network<'a>(&self, mesh: &mut TriMesh, strips: impl Iterator<Item = &'a RoadStrip> + Clone, crossings: &[Vec<(f64, f64)>]) {
+    pub(super) fn lay_network<'a>(&self, mesh: &mut TriMesh, strips: impl Iterator<Item = &'a RoadStrip> + Clone, crossings: &[Vec<(f64, f64)>], marks: &RoadMarks) {
         use super::RoadKind;
         let streets: Vec<_> = strips
             .clone()
@@ -181,6 +186,7 @@ impl Ground<'_> {
                 self.lay(mesh, strip, &streets);
             }
         }
+        marks.draw(self, mesh, &streets);
         // Keep stripes on the carriageway mesh, after the road texture. A
         // standalone footway or a bridge has no surface street to paint here.
         for line in crossings {
@@ -653,6 +659,8 @@ mod tests {
             on_apron: &|_| false,
             covered_edge: &|_, (x, _)| x < 6.0,
             road_ride: true,
+            left_traffic: false,
+            rider_near: &|_| false,
         };
         let mut mesh = TriMesh::default();
         ground.lay(&mut mesh, &strip, &[]);
@@ -682,7 +690,7 @@ mod tests {
             ..strip
         };
         let mut unmarked = TriMesh::default();
-        ground.lay_network(&mut unmarked, [&path, &strip].into_iter(), &[]);
+        ground.lay_network(&mut unmarked, [&path, &strip].into_iter(), &[], &RoadMarks::default());
         let path_vertices = unmarked.positions.len() - mesh.positions.len();
         assert!(path_vertices > 0);
         for triangle in unmarked.positions[..path_vertices].chunks_exact(9) {
@@ -690,7 +698,7 @@ mod tests {
         }
 
         let mut marked = TriMesh::default();
-        ground.lay_network(&mut marked, [&path, &strip].into_iter(), &[vec![path.a, (6.0, 15.0), path.b]]);
+        ground.lay_network(&mut marked, [&path, &strip].into_iter(), &[vec![path.a, (6.0, 15.0), path.b]], &RoadMarks::default());
         let paint = &marked.positions[unmarked.positions.len()..];
         assert!(!paint.is_empty());
         for point in paint.chunks_exact(3) {

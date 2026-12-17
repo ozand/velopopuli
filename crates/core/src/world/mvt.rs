@@ -368,7 +368,7 @@ pub fn parse_tile(bytes: &[u8], zoom: u32, tx: u32, ty: u32) -> Option<MapTile> 
         for (index, f) in layer.features.iter().enumerate() {
             match (layer.name, f.kind) {
                 ("buildings", POLYGON) => {
-                    let number = |name| match layer.attr(f, name) {
+                    let number = |name: &str| match layer.attr(f, name) {
                         Value::Signed(n) => Some(n as f32),
                         Value::Decimal(n) => Some(n as f32),
                         Value::Text(value) => leading_number(value),
@@ -376,10 +376,23 @@ pub fn parse_tile(bytes: &[u8], zoom: u32, tx: u32, ty: u32) -> Option<MapTile> 
                     };
                     let height = number("height");
                     let levels = number("building:levels").or_else(|| number("levels"));
+                    let appearance = super::Appearance::read(|key| layer.text(f, key), number);
+                    let mut outer: Option<usize> = None;
                     for (k, ring) in rings(f.geometry)?.into_iter().enumerate() {
                         // Outer rings have positive area in tile coordinates; negative ones are courtyards.
                         let area = ring_area(&ring);
-                        if ring.len() < 3 || area <= 0.0 {
+                        if area < 0.0 {
+                            // MVT interior rings follow their exterior. A discarded
+                            // exterior in a neighbouring tile must not donate holes.
+                            if let Some(i) = outer {
+                                let mut hole: Vec<_> = float(&ring).into_iter().map(to_lat_lon).collect();
+                                hole.push(hole[0]);
+                                found.footprints[i].holes.push(hole);
+                            }
+                            continue;
+                        }
+                        outer = None;
+                        if ring.len() < 3 || area == 0.0 {
                             continue;
                         }
                         // Tiles overlap at their edges, so a building near a border shows up in both.
@@ -392,7 +405,10 @@ pub fn parse_tile(bytes: &[u8], zoom: u32, tx: u32, ty: u32) -> Option<MapTile> 
                         let id = ((tx as u64) << 40) ^ ((ty as u64) << 20) ^ ((index as u64) << 4) ^ k as u64;
                         let mut outline: Vec<[f64; 2]> = float(&ring).into_iter().map(to_lat_lon).collect();
                         outline.push(outline[0]);
-                        found.footprints.push(Footprint::from_osm(id, outline, height, levels, "yes"));
+                        let mut footprint = Footprint::from_osm(id, outline, height, levels, layer.text(f, "building"));
+                        footprint.appearance = appearance;
+                        outer = Some(found.footprints.len());
+                        found.footprints.push(footprint);
                     }
                 }
                 ("land" | "water_polygons", POLYGON) => {
@@ -530,16 +546,32 @@ mod tests {
     }
 
     #[test]
+    fn tile_interiors_belong_to_their_own_outer_ring() {
+        let mut layer = Vec::new();
+        nested(&mut layer, 1, b"buildings");
+        let mut feature = vec![3 << 3, POLYGON as u8];
+        nested(&mut feature, 4, &[9, 20, 20, 26, 40, 0, 0, 40, 39, 0, 15, 9, 10, 29, 26, 0, 20, 20, 0, 0, 19, 15]);
+        nested(&mut layer, 2, &feature);
+        let mut tile = Vec::new();
+        nested(&mut tile, 3, &layer);
+        let buildings = parse_building_tile(&tile, MAP_ZOOM, 9904, 5112).unwrap();
+        assert_eq!(buildings.len(), 1);
+        assert_eq!(buildings[0].holes[0].len(), 5);
+    }
+
+    #[test]
     fn tile_height_and_levels_override_outline_estimates() {
         let mut layer = Vec::new();
         nested(&mut layer, 1, b"buildings");
         nested(&mut layer, 3, b"height");
         nested(&mut layer, 3, b"building:levels");
+        nested(&mut layer, 3, b"roof:colour");
         let mut metres = vec![(2 << 3) | 5];
         metres.extend(43.5_f32.to_le_bytes());
         nested(&mut layer, 4, &metres);
         nested(&mut layer, 4, &[5 << 3, 8]);
-        for tags in [&[0, 0, 1, 1][..], &[1, 1]] {
+        nested(&mut layer, 4, b"\x0a\x04#f00");
+        for tags in [&[0, 0, 1, 1, 2, 2][..], &[1, 1]] {
             let mut feature = vec![3 << 3, POLYGON as u8];
             nested(&mut feature, 2, tags);
             nested(&mut feature, 4, &[9, 20, 20, 26, 40, 0, 0, 40, 39, 0, 15]);
@@ -548,6 +580,7 @@ mod tests {
         let mut tile = Vec::new();
         nested(&mut tile, 3, &layer);
         let buildings = parse_building_tile(&tile, MAP_ZOOM, 9904, 5112).unwrap();
+        assert_eq!(buildings[0].appearance.roof_colour([0.; 3]), [1., 0., 0.]);
         assert_eq!(buildings.iter().map(|b| (b.height, b.levels, b.measured)).collect::<Vec<_>>(), [(43.5, Some(8), true), (25., Some(8), false)]);
     }
 

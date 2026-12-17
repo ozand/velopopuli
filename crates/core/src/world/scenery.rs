@@ -154,6 +154,8 @@ impl Crossing {
 /// The map data for a route's surroundings, as cached.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Scenery {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub objects: Vec<super::StreetObject>,
     /// The vector tiles (x, y at `MAP_ZOOM`) this was read from; outside them nothing is known.
     pub tiles: Vec<[u32; 2]>,
     pub areas: Vec<Area>,
@@ -372,12 +374,14 @@ pub struct SceneryCounts {
 /// Scenery placed in a route's local frame.
 #[derive(Default)]
 pub struct Scene {
+    pub(super) objects: super::objects::Objects,
     pub(super) quays: super::quays::Quays,
     road_ride: bool,
     pub(super) forest: Mask,
     pub(super) water: Mask,
     pub(super) strips: HashMap<(i32, i32), Vec<Strip>>,
     road_strips: Vec<RoadStrip>,
+    pub(super) road_marks: super::roads::RoadMarks,
     pub(super) marked_crossings: Vec<Vec<(f64, f64)>>,
     pub(super) profile_junctions: Vec<(f64, f64)>,
     pub(super) profile_lines: Vec<Vec<(f64, f64)>>,
@@ -1232,6 +1236,7 @@ impl Scene {
         let mut scene = Scene { road_ride, tiles: scenery.tiles.iter().map(|t| (t[0], t[1])).collect(), ..Default::default() };
 
         if road_ride {
+            scene.road_marks = super::roads::RoadMarks::new(route, scenery);
             scene.marked_crossings = scenery.ways.iter().filter(|way| way.street.is_some_and(|s| s.marked_crossing)).map(|way| local(&way.line)).collect();
         }
         for area in &scenery.areas {
@@ -1486,6 +1491,7 @@ impl Scene {
             }
         }
         scene.counts.boundaries = scenery.boundaries.len();
+        scene.objects = super::objects::Objects::prepare(&scene, route, &scenery.objects);
         scene
     }
 
