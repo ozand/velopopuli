@@ -188,6 +188,7 @@ pub struct RideProgress {
     pub ascent: f64,
     pub descent: f64,
     pub finished: bool,
+    pub used_simulated_input: bool,
     pub samples: Vec<FitSample>,
     pub climb_times: BTreeMap<usize, f64>,
     climbs_done: BTreeSet<usize>,
@@ -231,6 +232,8 @@ pub struct RideEngine {
     pedalling_for: f64,
     pub user_paused: bool,
     pub finished: bool,
+    /// True once this ride has used any telemetry from a simulated device.
+    pub used_simulated_input: bool,
     pub power: f64,
     pub cadence: Option<f64>,
     pub hr: Option<f64>,
@@ -348,6 +351,7 @@ impl RideEngine {
             pedalling_for: 0.0,
             user_paused: false,
             finished: false,
+            used_simulated_input: false,
             power: 0.0,
             cadence: None,
             hr: None,
@@ -712,6 +716,7 @@ impl RideEngine {
             ascent: self.ascent,
             descent: self.descent,
             finished: self.finished,
+            used_simulated_input: self.used_simulated_input,
             samples: self.samples.clone(),
             climb_times: self.climb_times.clone(),
             climbs_done: self.climbs_done.clone(),
@@ -739,6 +744,7 @@ impl RideEngine {
         self.ascent = p.ascent;
         self.descent = p.descent;
         self.finished = p.finished;
+        self.used_simulated_input = p.used_simulated_input;
         self.pos = self.route.sample_at(self.distance);
         let climbs = self.route.climbs.len();
         self.climb_times = p.climb_times.into_iter().filter(|(i, _)| *i < climbs).collect();

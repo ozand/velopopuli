@@ -574,7 +574,7 @@ impl Session {
     }
 
     /// Ends the ride: writes the FIT file and updates bests, profile and history.
-    /// Returns `None` (and saves nothing) for rides too short to keep.
+    /// Returns `None` (and saves nothing) for demo rides or rides too short to keep.
     pub fn finish(&self, store: &Store) -> Result<Option<RideSummary>, String> {
         self.halt();
         let engine = self.engine.lock().unwrap();
@@ -587,9 +587,9 @@ impl Session {
 }
 
 /// Ends a ride: writes the FIT file and updates bests, profile and history.
-/// Returns `None` (and saves nothing) for rides too short to keep.
+/// Returns `None` (and saves nothing) for demo rides or rides too short to keep.
 pub fn save_ride(store: &Store, engine: &RideEngine, settings: &Settings, route_id: &str, group: bool, imported_ghosts: &[String]) -> Result<Option<RideSummary>, String> {
-    if engine.samples.len() < MIN_SAMPLES {
+    if engine.used_simulated_input || engine.samples.len() < MIN_SAMPLES {
         return Ok(None);
     }
     let session = engine.session(now_ms(), Local::now().offset().fix().local_minus_utc() as i64);
@@ -748,7 +748,9 @@ fn run(
         let mut engine = engine.lock().unwrap();
         engine.freewheel = trainer.freewheel;
         let was_freewheeling = engine.freewheeling;
+        let elapsed = engine.elapsed;
         engine.tick(dt, RideInput { power: tel.power, cadence: tel.cadence, hr: tel.hr }, now_ms());
+        engine.used_simulated_input |= tel.simulated && engine.elapsed > elapsed;
         // The resistance eases off as soon as the rider stops pedalling, and comes back in steps.
         let share = engine.resistance_share();
         let easing = engine.freewheeling != was_freewheeling || (engine.moving && share > 0.0 && share < 1.0);

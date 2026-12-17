@@ -143,6 +143,17 @@ mod tests {
         assert!(std::path::Path::new(&summary.file_path).exists(), "the FIT file is written");
         assert!(!summary.completed);
 
+        // A demo can be enabled in the middle of any route and carried on later.
+        engine.lock().unwrap().used_simulated_input = true;
+        ride(2, &mut clock);
+        save(&store, &request, &engine, &mut saved);
+        fresh.resume(load(&store).unwrap().progress);
+        let demo_dir = dir.join("demo-only");
+        let demo_store = Store::new(demo_dir.clone());
+        let saved_demo = crate::session::save_ride(&demo_store, &fresh, &Settings::default(), "demo", false, &[]).unwrap();
+        assert!(saved_demo.is_none());
+        assert!(!demo_dir.exists(), "demo save never writes history, profile, records or FIT");
+
         clear(&store);
         assert!(info(&store).is_none());
         std::fs::remove_dir_all(dir).ok();

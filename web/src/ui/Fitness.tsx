@@ -63,10 +63,18 @@ function LoadChart({ data }: { data: FitnessOverview }): React.JSX.Element {
   )
 }
 
-export function Fitness(): React.JSX.Element | null {
+export function Fitness({ revision }: { revision: number }): React.JSX.Element | null {
   const { settings, update } = useSettings()
   const [data, setData] = useState<FitnessOverview | null>(null)
-  useEffect(() => void api.fitness().then(setData), [])
+  useEffect(() => {
+    let active = true
+    void api.fitness().then((overview) => {
+      if (active) setData(overview)
+    })
+    return () => {
+      active = false
+    }
+  }, [revision])
   if (!data) return null
   const u = settings.units
   const g = data.goal

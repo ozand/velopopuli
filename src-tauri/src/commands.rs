@@ -18,7 +18,7 @@ use crate::connectors::{self, ConnectorInfo, ConnectorStatus, Ctx, RideSearch, U
 use crate::devices::DevicesSnapshot;
 use crate::library::{self, GhostMeta, WorkoutMeta};
 use crate::session::{load_route, local_day, RideInit, RideRequest, Session, DEMO_ROUTE_ID};
-use crate::{checkpoint, geo, group, now_ms, photos, secrets, session, smart, AppState};
+use crate::{checkpoint, geo, group, history, now_ms, photos, secrets, session, smart, AppState};
 use velopopuli_core::fitness::{estimate_ftp, training_load, FtpEstimate, LoadDay, CURVE_DURATIONS};
 use velopopuli_core::gamify::{streaks, Streaks};
 use velopopuli_core::segments::{place_segment, Segment, SegmentSource};
@@ -32,12 +32,14 @@ fn blocking_err(e: tauri::Error) -> String {
 // ── Storage ────────────────────────────────────────────────────────────────
 
 #[tauri::command]
-pub fn kv_get(state: State<AppState>, name: String) -> Option<Value> {
-    state.store.get(&name)
+pub fn kv_get(state: State<AppState>, name: String) -> Res<Option<Value>> {
+    let _lock = matches!(name.as_str(), "profile" | "rides").then(|| history::lock(&state.store)).transpose()?;
+    Ok(state.store.get(&name))
 }
 
 #[tauri::command]
 pub fn kv_set(state: State<AppState>, name: String, value: Value) -> Res<()> {
+    let _lock = matches!(name.as_str(), "profile" | "rides").then(|| history::lock(&state.store)).transpose()?;
     if name == "settings" {
         crate::diag::set_detailed(value.get("diagnostics").and_then(Value::as_bool).unwrap_or(true));
     }
@@ -432,15 +434,21 @@ pub fn ride_update_settings(state: State<AppState>, settings: Settings) {
     }
 }
 
-/// Ends the ride and saves it. Resolves to `null` if it was too short to keep.
+/// Ends the ride and saves it. Resolves to `null` for a demo or a short ride.
 #[tauri::command]
 pub async fn ride_finish(app: AppHandle, state: State<'_, AppState>) -> Res<Option<RideSummary>> {
     if let Some(n) = state.native.lock().unwrap().take() {
         n.stop();
     }
     leave_overlay(&app, &state);
+    let _lock = history::lock(&state.store)?;
     let Some(session) = state.session.lock().unwrap().take() else { return Ok(None) };
     session.finish(&state.store)
+}
+
+#[tauri::command]
+pub fn ride_delete(state: State<AppState>, id: String) -> Res<history::History> {
+    history::delete(&state.store, &id)
 }
 
 /// A ride cut short by the app quitting, if there is one to carry on or save.
@@ -457,6 +465,7 @@ pub async fn ride_checkpoint_save(app: AppHandle, state: State<'_, AppState>) ->
     let mut engine = prepared.engine;
     engine.resume(saved.progress);
     let group = saved.request.group_room.as_deref().is_some_and(|r| !r.trim().is_empty());
+    let _lock = history::lock(&state.store)?;
     let summary = session::save_ride(&state.store, &engine, &prepared.settings, &prepared.ride_key, group, &prepared.imported_ghosts)?;
     checkpoint::clear(&state.store);
     Ok(summary)
@@ -697,8 +706,8 @@ pub async fn connector_upload(state: State<'_, AppState>, id: String, ride_id: S
     let record = connectors::get(&id)?.upload(&ctx, &UploadRequest { file, name, description }).await?;
     // The upload above can take a while and runs for several connectors at once; only the
     // read-change-write of the ride list is serialised.
-    let _guard = state.rides_lock.lock().unwrap();
-    let mut rides: Vec<RideSummary> = state.store.get("rides").unwrap_or_default();
+    let _lock = history::lock(&state.store)?;
+    let mut rides: Vec<RideSummary> = state.store.read("rides")?.unwrap_or_default();
     rides.iter_mut().for_each(RideSummary::migrate_uploads);
     if let Some(ride) = rides.iter_mut().find(|r| r.id == ride_id) {
         ride.uploads.insert(id, record.clone());
@@ -861,8 +870,11 @@ pub struct FitnessOverview {
 }
 
 #[tauri::command]
-pub fn fitness_overview(state: State<AppState>) -> FitnessOverview {
-    let rides: Vec<RideSummary> = state.store.get("rides").unwrap_or_default();
+pub fn fitness_overview(state: State<AppState>) -> Res<FitnessOverview> {
+    let rides: Vec<RideSummary> = {
+        let _lock = history::lock(&state.store)?;
+        state.store.read("rides")?.unwrap_or_default()
+    };
     let settings: Settings = state.store.get("settings").unwrap_or_default();
     let today = local_day(now_ms());
     let best = |filter: &dyn Fn(&RideSummary) -> bool| -> Vec<f64> {
@@ -897,7 +909,7 @@ pub fn fitness_overview(state: State<AppState>) -> FitnessOverview {
             WeekTotal { day: start, km, tss: t, hours: h }
         })
         .collect();
-    FitnessOverview {
+    Ok(FitnessOverview {
         durations: CURVE_DURATIONS.to_vec(),
         curve_all,
         curve_recent,
@@ -914,7 +926,7 @@ pub fn fitness_overview(state: State<AppState>) -> FitnessOverview {
             per_week_km: if days_left > 0 { left_km / (days_left as f64 / 7.0).max(1.0) } else { 0.0 },
         },
         weeks,
-    }
+    })
 }
 
 // ── Group rides ────────────────────────────────────────────────────────────

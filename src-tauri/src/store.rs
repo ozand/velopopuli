@@ -27,8 +27,15 @@ impl Store {
     }
 
     pub fn get<T: DeserializeOwned>(&self, name: &str) -> Option<T> {
-        let text = fs::read_to_string(self.file(name).ok()?).ok()?;
-        serde_json::from_str(&text).ok()
+        self.read(name).ok().flatten()
+    }
+
+    pub fn read<T: DeserializeOwned>(&self, name: &str) -> Result<Option<T>, String> {
+        match fs::read(self.file(name)?) {
+            Ok(data) => serde_json::from_slice(&data).map(Some).map_err(|e| format!("Could not read {name}: {e}")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("Could not read {name}: {e}")),
+        }
     }
 
     pub fn set<T: Serialize>(&self, name: &str, value: &T) -> Result<(), String> {

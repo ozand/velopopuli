@@ -246,17 +246,53 @@ mod hub {
         hub.report("pm", Readings { power: Some(215.0), ..Default::default() }, 1000);
         hub.report("strap", Readings { hr: Some(150.0), ..Default::default() }, 1000);
         hub.report("unknown", Readings { power: Some(999.0), ..Default::default() }, 1000);
-        assert_eq!(hub.telemetry(false, 1500), Telemetry { power: 215.0, cadence: Some(80.0), hr: Some(150.0), has_power: true });
+        assert_eq!(hub.telemetry(false, 1500), Telemetry { power: 215.0, cadence: Some(80.0), hr: Some(150.0), has_power: true, simulated: false });
         // The power meter goes quiet; the trainer keeps reporting.
         hub.report("trainer", Readings { power: Some(190.0), cadence: Some(82.0), ..Default::default() }, 6000);
-        assert_eq!(hub.telemetry(false, 6500), Telemetry { power: 190.0, cadence: Some(82.0), hr: None, has_power: true });
+        assert_eq!(hub.telemetry(false, 6500), Telemetry { power: 190.0, cadence: Some(82.0), hr: None, has_power: true, simulated: false });
         assert_eq!(hub.snapshot(6500)[0].readings.power, Some(190.0));
         assert_eq!(hub.snapshot(6500)[1].readings.power, None);
         assert_eq!(hub.trainer(), Some("trainer"));
         assert!(hub.set_status("trainer", DeviceStatus::Searching));
         assert_eq!(hub.trainer(), None);
         hub.remove("trainer");
-        assert_eq!(hub.telemetry(false, 6500), Telemetry { power: 0.0, cadence: None, hr: None, has_power: false });
+        assert_eq!(hub.telemetry(false, 6500), Telemetry::default());
+    }
+
+    #[test]
+    fn reports_simulation_only_for_selected_readings() {
+        let mut hub = Hub::default();
+        hub.add(DeviceInfo { transport: Transport::Sim, ..dev("demo", DeviceKind::Trainer) });
+        hub.add(dev("trainer", DeviceKind::Trainer));
+        hub.add(dev("strap", DeviceKind::Hr));
+        hub.report("demo", Readings { power: Some(190.0), cadence: Some(80.0), hr: Some(120.0), ..Default::default() }, 1000);
+        assert!(hub.telemetry(false, 1100).simulated);
+        hub.report("strap", Readings { hr: Some(150.0), ..Default::default() }, 1000);
+        let demo_with_strap = hub.telemetry(false, 1100);
+        assert_eq!(demo_with_strap.hr, Some(150.0));
+        assert!(demo_with_strap.simulated);
+        hub.report("trainer", Readings { power: Some(200.0), ..Default::default() }, 1000);
+        hub.remove("strap");
+        assert_eq!(hub.telemetry(false, 1100), Telemetry { power: 200.0, cadence: None, hr: None, has_power: true, simulated: false });
+        hub.report("trainer", Readings { cadence: Some(90.0), hr: Some(150.0), ..Default::default() }, 1000);
+        assert_eq!(hub.telemetry(false, 1100), Telemetry { power: 200.0, cadence: Some(90.0), hr: Some(150.0), has_power: true, simulated: false });
+        hub.remove("trainer");
+        assert!(hub.telemetry(false, 1100).simulated);
+        assert_eq!(hub.telemetry(false, 5100), Telemetry::default());
+    }
+
+    #[test]
+    fn prefers_real_virtual_power_to_simulated_reported_power() {
+        let mut hub = Hub::default();
+        hub.add(DeviceInfo { transport: Transport::Sim, ..dev("demo", DeviceKind::Trainer) });
+        hub.add(dev("spd", DeviceKind::Speed));
+        hub.report("demo", Readings { power: Some(190.0), cadence: Some(80.0), hr: Some(120.0), ..Default::default() }, 0);
+        hub.report("spd", Readings { wheel_speed: Some(8.9408), ..Default::default() }, 0);
+        let estimated = hub.telemetry(true, 100);
+        assert_eq!(estimated.power, virtual_power(8.9408));
+        assert_eq!((estimated.cadence, estimated.hr), (None, None));
+        assert!(!estimated.simulated);
+        assert!(hub.telemetry(false, 100).simulated);
     }
 
     #[test]

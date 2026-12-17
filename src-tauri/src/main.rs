@@ -15,6 +15,7 @@ mod devices;
 mod diag;
 mod geo;
 mod group;
+mod history;
 mod issues;
 mod library;
 mod mapdata;
@@ -59,9 +60,6 @@ pub struct AppState {
     /// The ordinary window, while the ride is shown as a floating overlay.
     pub overlay: Mutex<Option<overlay::Normal>>,
     pub http: reqwest::Client,
-    /// Held while the ride list is read, changed and written back by an upload, so two connectors
-    /// finishing at once don't overwrite each other's record.
-    pub rides_lock: Mutex<()>,
 }
 
 impl AppState {
@@ -82,6 +80,7 @@ fn main() {
             };
             diag::init(&data_dir);
             let store = Store::new(data_dir);
+            drop(history::lock(&store).map_err(std::io::Error::other)?);
             diag::set_detailed(store.get::<velopopuli_core::types::Settings>("settings").unwrap_or_default().diagnostics);
             let default_hook = std::panic::take_hook();
             std::panic::set_hook(Box::new(move |info| {
@@ -99,7 +98,6 @@ fn main() {
                 native: Mutex::new(None),
                 overlay: Mutex::new(None),
                 http,
-                rides_lock: Mutex::new(()),
             });
             // Some older macOS web views keep WebGL 2 switched off (#93); the 3D view needs it.
             if let Some(window) = app.get_webview_window("main") {
@@ -200,6 +198,7 @@ fn main() {
             commands::native_pause,
             commands::overlay_set,
             commands::ride_finish,
+            commands::ride_delete,
             commands::ride_abort,
             commands::connectors_list,
             commands::connector_status,
