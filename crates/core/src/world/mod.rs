@@ -195,7 +195,8 @@ impl World {
         let mut scene = Scene::for_course(&route, scenery, road_ride);
         let tree_line = (3600.0 - route.lat0.abs() * 38.0).max(600.0);
         let field = HeightField::with_kinds(route.clone(), dem, dem_offset, scene.kinds.clone());
-        let road_profiles = std::mem::take(&mut scene.profile_lines).into_iter().map(|line| profiles::corridor_profile(&line, |x, z| field.roadbed_ground(x, z))).collect();
+        let road_profiles =
+            std::mem::take(&mut scene.profile_lines).into_iter().map(|line| profiles::corridor_profile(&line, profiles::NEARBY_PROFILE_RADIUS, |x, z| field.roadbed_ground(x, z))).collect();
         Self { route, field, buildings: Buildings::default(), scene, tree_line, road_ride, road_profiles, left_traffic: false, venue: None }.with_buildings(footprints)
     }
 

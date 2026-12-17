@@ -1,7 +1,8 @@
 //! Representative ground and a longitudinal grade for roads laid across terrain.
 
 const SAMPLE_STEP: f64 = 5.0;
-const LONGITUDINAL_RADIUS: f64 = 35.0;
+pub(super) const RIDDEN_PROFILE_RADIUS: f64 = 35.0;
+pub(super) const NEARBY_PROFILE_RADIUS: f64 = 70.0;
 // A few metres of anomalous elevation in a DEM cell should not carry the same
 // weight as the ground sampled along the rest of the road.
 const RESIDUAL_LIMIT: f64 = 1.25;
@@ -30,12 +31,12 @@ pub(super) fn corridor_height(point: Point, direction: Point, ground: &impl Fn(f
 
 /// Fit grade against distance, with an optional previous fit for downweighting
 /// samples that sit well above or below the surrounding profile.
-fn fit(samples: &[f64], center: usize, step: f64, previous: Option<(f64, f64)>) -> Option<(f64, f64)> {
+fn fit(samples: &[f64], center: usize, step: f64, radius: f64, previous: Option<(f64, f64)>) -> Option<(f64, f64)> {
     let mut weight = 0.0;
     let (mut x, mut y, mut xx, mut xy) = (0.0, 0.0, 0.0, 0.0);
     for (i, &height) in samples.iter().enumerate() {
         let distance = (i as f64 - center as f64) * step;
-        let mut w = (1.0 - distance.abs() / LONGITUDINAL_RADIUS).max(0.0);
+        let mut w = (1.0 - distance.abs() / radius).max(0.0);
         if !height.is_finite() || w == 0.0 {
             continue;
         }
@@ -61,7 +62,7 @@ fn fit(samples: &[f64], center: usize, step: f64, previous: Option<(f64, f64)>) 
 /// original vertices. Uniform probes stop a cluster of closely spaced vertices
 /// from outweighing an equally long, sparsely mapped stretch. A one-sided linear
 /// fit preserves grade up to the ends, where the road approaches a junction.
-pub(super) fn corridor_profile(points: &[Point], ground: impl Fn(f64, f64) -> f64) -> Vec<f64> {
+pub(super) fn corridor_profile(points: &[Point], radius: f64, ground: impl Fn(f64, f64) -> f64) -> Vec<f64> {
     let Some(&first) = points.first() else {
         return Vec::new();
     };
@@ -100,7 +101,7 @@ pub(super) fn corridor_profile(points: &[Point], ground: impl Fn(f64, f64) -> f6
         })
         .collect();
 
-    let reach = (LONGITUDINAL_RADIUS / step).ceil() as usize;
+    let reach = (radius / step).ceil() as usize;
     let fitted: Vec<_> = samples
         .iter()
         .enumerate()
@@ -108,9 +109,9 @@ pub(super) fn corridor_profile(points: &[Point], ground: impl Fn(f64, f64) -> f6
             let from = i.saturating_sub(reach);
             let local = &samples[from..(i + reach + 1).min(samples.len())];
             let center = i - from;
-            let mut line = fit(local, center, step, None);
+            let mut line = fit(local, center, step, radius, None);
             for _ in 0..2 {
-                line = fit(local, center, step, line);
+                line = fit(local, center, step, radius, line);
             }
             line.map_or(height, |(height, _)| height)
         })
@@ -140,7 +141,7 @@ mod tests {
     #[test]
     fn keeps_a_steady_grade_at_irregular_points_and_both_ends() {
         let points = [(0.0, 0.0), (0.0, 0.0), (3.4, 0.0), (5.0, 0.0), (38.0, 0.0), (110.0, 0.0), (110.0, 0.0)];
-        let profile = corridor_profile(&points, |x, z| 80.0 + 0.025 * x + 0.1 * z);
+        let profile = corridor_profile(&points, RIDDEN_PROFILE_RADIUS, |x, z| 80.0 + 0.025 * x + 0.1 * z);
         assert_eq!(profile.len(), points.len());
         for ((x, _), height) in points.into_iter().zip(profile) {
             assert!((height - (80.0 + 0.025 * x)).abs() < 1e-8);
@@ -150,7 +151,7 @@ mod tests {
     #[test]
     fn rejects_a_centerline_artifact_and_a_narrow_cross_corridor_bump() {
         let points: Vec<_> = (0..=30).map(|i| (f64::from(i * 5), 0.0)).collect();
-        let profile = corridor_profile(&points, |x, z| {
+        let profile = corridor_profile(&points, RIDDEN_PROFILE_RADIUS, |x, z| {
             if (x - 30.0).abs() < 3.0 && z.abs() < 1.0 {
                 112.0
             } else if (x - 75.0).abs() < 3.0 {
@@ -165,11 +166,24 @@ mod tests {
 
     #[test]
     fn handles_a_point_and_a_very_short_stretch() {
-        assert!(corridor_profile(&[], |_, _| 20.0).is_empty());
-        assert_eq!(corridor_profile(&[(4.0, 6.0); 3], |_, _| 20.0), [20.0; 3]);
-        let result = corridor_profile(&[(0.0, 0.0), (0.2, 0.0), (1.0, 0.0)], |x, _| 15.0 + 0.1 * x);
+        assert!(corridor_profile(&[], RIDDEN_PROFILE_RADIUS, |_, _| 20.0).is_empty());
+        assert_eq!(corridor_profile(&[(4.0, 6.0); 3], RIDDEN_PROFILE_RADIUS, |_, _| 20.0), [20.0; 3]);
+        let result = corridor_profile(&[(0.0, 0.0), (0.2, 0.0), (1.0, 0.0)], RIDDEN_PROFILE_RADIUS, |x, _| 15.0 + 0.1 * x);
         for (height, expected) in result.into_iter().zip([15.0, 15.02, 15.1]) {
             assert!((height - expected).abs() < 1e-8);
         }
+    }
+
+    #[test]
+    fn longer_profile_removes_repeating_waves_without_flattening_the_grade() {
+        let points: Vec<_> = (0..=80).map(|i| (f64::from(i) * 5.0, 0.0)).collect();
+        let grade = |x: f64| 100.0 + x * 0.015;
+        let ground = |x: f64, _: f64| grade(x) + 2.0 * (x * std::f64::consts::TAU / 64.0).sin();
+        let narrow = corridor_profile(&points, RIDDEN_PROFILE_RADIUS, ground);
+        let wide = corridor_profile(&points, NEARBY_PROFILE_RADIUS, ground);
+        let error = |profile: &[f64]| (20..60).map(|i| (profile[i] - grade(points[i].0)).abs()).sum::<f64>() / 40.0;
+        assert!(error(&wide) < error(&narrow) * 0.4);
+        assert!(error(&wide) < 0.25);
+        assert!(((wide[60] - wide[20]) - 3.0).abs() < 0.3);
     }
 }

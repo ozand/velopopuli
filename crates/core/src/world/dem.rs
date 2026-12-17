@@ -150,7 +150,7 @@ pub fn align_dem_with(route: &mut Route, dem: &Dem, structures: &[u8]) -> f64 {
 /// Corrects short errors in recorded open-road elevations using the smoother terrain trend.
 pub fn reconcile_road_profile(route: &mut Route, dem: &Dem, offset: f64, supported: &[bool], structures: &[u8]) {
     let points: Vec<_> = route.x.iter().copied().zip(route.z.iter().copied()).collect();
-    let terrain: Vec<_> = super::profiles::corridor_profile(&points, |x, z| dem.height_at(route, x, z) + offset).into_iter().map(|h| h as f32).collect();
+    let terrain: Vec<_> = super::profiles::corridor_profile(&points, super::profiles::RIDDEN_PROFILE_RADIUS, |x, z| dem.height_at(route, x, z) + offset).into_iter().map(|h| h as f32).collect();
     if terrain.iter().any(|e| !e.is_finite()) {
         return;
     }
