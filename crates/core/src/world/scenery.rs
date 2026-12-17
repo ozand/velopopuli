@@ -744,7 +744,7 @@ struct TaggedRoadPiece {
 }
 
 #[derive(Default)]
-struct NearbyRoadDetails {
+pub(super) struct NearbyRoadDetails {
     tags: HashMap<(i32, i32), Vec<TaggedRoadPiece>>,
     centres: HashMap<(i32, i32), Vec<TaggedRoadPiece>>,
 }
@@ -757,12 +757,12 @@ impl NearbyRoadDetails {
         (((a.0 + b.0) / (2.0 * Self::CELL)).floor() as i32, ((a.1 + b.1) / (2.0 * Self::CELL)).floor() as i32)
     }
 
-    fn new(route: &Route, ways: &[super::MappedWay], roads: &[Road]) -> Self {
+    pub(super) fn new(route: &Route, ways: &[super::MappedWay], roads: &[Road]) -> Self {
         let mut details = Self::default();
         for way in ways {
             let lanes = way.street.and_then(|street| street.adjacent_lanes);
             let Some(kind) = super::mvt::road_kind(&way.highway, false, false) else { continue };
-            if kind.is_path() || kind.is_rail() || (way.width.is_none() && lanes.is_none()) {
+            if (kind.is_path() && kind != RoadKind::Footway) || kind.is_rail() || (way.width.is_none() && lanes.is_none()) {
                 continue;
             }
             let line: Vec<_> = way.line.iter().map(|p| route.to_local(p[0], p[1])).collect();
@@ -777,7 +777,7 @@ impl NearbyRoadDetails {
             }
         }
         if !details.tags.is_empty() {
-            for road in roads.iter().filter(|road| !road.kind.is_path() && !road.kind.is_rail()) {
+            for road in roads.iter().filter(|road| road.kind == RoadKind::Footway || (!road.kind.is_path() && !road.kind.is_rail())) {
                 let line: Vec<_> = road.line.iter().map(|p| route.to_local(p[0], p[1])).collect();
                 for piece in resample(&line, 12.0).windows(2) {
                     let [a, b] = [piece[0], piece[1]];
@@ -789,6 +789,10 @@ impl NearbyRoadDetails {
             }
         }
         details
+    }
+
+    pub(super) fn mapped_width(&self, kind: RoadKind, [a, b]: [(f64, f64); 2]) -> Option<f64> {
+        self.find(kind, a, b).and_then(|d| d.width)
     }
 
     fn find(&self, kind: RoadKind, a: (f64, f64), b: (f64, f64)) -> Option<CarriagewayDetail> {

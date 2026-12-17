@@ -47,6 +47,8 @@ pub struct Route {
     pub has_elevation: bool,
     /// True for a loop: the last sample is back where the first one is.
     pub closed: bool,
+    /// Signed metres to the right of a matched one-way street, for display only.
+    pub(crate) roadside_offsets: Vec<f64>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -406,17 +408,21 @@ pub fn build_route(name: &str, raw: &[RawPoint]) -> Result<Route, String> {
 }
 
 pub fn build_route_with_step(name: &str, raw: &[RawPoint], step: f64) -> Result<Route, String> {
-    resample_route(name, raw, step, true)
+    resample_route(name, raw, step, None)
 }
 
 /// The imported track has already been smoothed before matching. A second
 /// corner-cutting pass would move shared OSM junctions off the pavement.
-pub(crate) fn resample_route(name: &str, raw: &[RawPoint], step: f64, smooth_corners: bool) -> Result<Route, String> {
+pub(crate) fn resample_route(name: &str, raw: &[RawPoint], step: f64, matched_offsets: Option<&[f64]>) -> Result<Route, String> {
     // Drop stationary duplicates so every segment has a direction.
     let mut pts: Vec<RawPoint> = Vec::with_capacity(raw.len());
-    for p in raw {
+    let mut offsets = Vec::new();
+    for (i, p) in raw.iter().enumerate() {
         if pts.last().is_none_or(|last| haversine(last.lat, last.lon, p.lat, p.lon) > 0.5) {
             pts.push(*p);
+            if let Some(values) = matched_offsets {
+                offsets.push(values[i]);
+            }
         }
     }
     if pts.len() < 2 {
@@ -426,7 +432,7 @@ pub(crate) fn resample_route(name: &str, raw: &[RawPoint], step: f64, smooth_cor
     if first_cum[pts.len() - 1] < 100.0 {
         return Err("This route is shorter than 100 m.".into());
     }
-    let pts = if smooth_corners { round_corners(&pts, &first_cum, step) } else { pts };
+    let pts = if matched_offsets.is_none() { round_corners(&pts, &first_cum, step) } else { pts };
     let cum = cumulative(&pts);
     let raw_total = cum[pts.len() - 1];
 
@@ -478,10 +484,14 @@ pub(crate) fn resample_route(name: &str, raw: &[RawPoint], step: f64, smooth_cor
         climbs: Vec::new(),
         has_elevation,
         closed: false,
+        roadside_offsets: Vec::new(),
     };
     for (j, t) in walk(&cum, n, step) {
         let lat = pts[j].lat + (pts[j + 1].lat - pts[j].lat) * t;
         let lon = pts[j].lon + (pts[j + 1].lon - pts[j].lon) * t;
+        if matched_offsets.is_some() {
+            route.roadside_offsets.push(offsets[j] + (offsets[j + 1] - offsets[j]) * t);
+        }
         route.lat.push(lat);
         route.lon.push(lon);
         route.x.push((lon - lon0) * cos_lat * M_PER_DEG);

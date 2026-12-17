@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use crate::gpx::build_route_with_step;
 use crate::gpx::{resample_route, RawPoint, Route};
 
-use super::scenery::{nearest_on_segment, resample, RoadKind, Scenery};
+use super::scenery::{nearest_on_segment, resample, NearbyRoadDetails, RoadKind, Scenery};
 use super::BicycleAccess;
 
 type Point = (f64, f64);
@@ -33,6 +33,7 @@ struct Candidate {
     segment: Segment,
     foot: Point,
     chainage: f64,
+    lateral: f64,
 }
 
 struct Choice {
@@ -184,11 +185,67 @@ fn corner(incoming: &[Point], outgoing: &[Point]) -> Option<Vec<Point>> {
     None
 }
 
+/// A track along the outer lane may lie closer to the sidewalk centre.
+/// Break this tie near an eligible street, leaving the sequence
+/// matcher to decide whether the whole stretch supports a change of way.
+fn prefer_carriageway(p: Point, candidates: &mut [(Candidate, f64)], roads: &[&super::Road], details: &NearbyRoadDetails) {
+    let Some(&(walk, walk_cost)) = candidates.iter().filter(|(c, _)| !c.segment.structure && roads[c.segment.way].kind == RoadKind::Footway).min_by(|a, b| a.1.total_cmp(&b.1)) else { return };
+    let walk_half = details.mapped_width(RoadKind::Footway, walk.segment.ends).unwrap_or_else(|| RoadKind::Footway.width()) / 2.0;
+    let outside = distance(p, walk.foot) - walk_half;
+    if outside <= 0.0
+        || roads[walk.segment.way].bicycle == Some(BicycleAccess::Allowed)
+        || candidates.iter().any(|(c, cost)| !c.segment.structure && roads[c.segment.way].kind == RoadKind::Cycleway && *cost <= walk_cost)
+    {
+        return;
+    }
+    let Some((road, cost)) = candidates.iter_mut().filter(|(c, _)| motor(c.segment, roads)).min_by(|a, b| a.1.total_cmp(&b.1)) else { return };
+    let [a, b] = road.segment.ends;
+    let [u, v] = walk.segment.ends;
+    let dot = (b.0 - a.0) * (v.0 - u.0) + (b.1 - a.1) * (v.1 - u.1);
+    if dot.abs() < 0.95 * distance(a, b) * distance(u, v) {
+        return;
+    }
+    let kind = roads[road.segment.way].kind;
+    let width = details.mapped_width(kind, road.segment.ends);
+    let half = match width {
+        Some(width) => width / 2.0,
+        // A tile has no lane count. On a divided arterial, a parallel
+        // sidewalk bounds the possible street width on the rider's side.
+        // Keep this estimate local to matching, never to road rendering.
+        None if road.segment.oneway && matches!(kind, RoadKind::Main | RoadKind::Major) && outside > 1.0 => {
+            let separation = distance(road.foot, walk.foot);
+            let between = distance(p, road.foot) + distance(p, walk.foot) <= separation + 0.3;
+            if !between {
+                return;
+            }
+            // Cap the estimate at the half-width of four ordinary lanes.
+            (separation - 2.0 * walk_half).clamp(kind.width() / 2.0, 6.75)
+        }
+        None => kind.width() / 2.0,
+    };
+    // Allow a curb-side measurement to miss the edge by at most half a
+    // footway. A path with better surface support wins outside this band.
+    let miss = (distance(p, road.foot) - half).max(0.0);
+    if miss <= walk_half.min(0.9) && miss < outside {
+        // Increase confidence with the distance outside the sidewalk. Bound
+        // the advantage so a single noisy observation cannot force a switch.
+        *cost = cost.min(walk_cost - (outside - miss).min(2.0));
+        if road.segment.oneway {
+            // Keep the measured side inside the rendered street, allowing
+            // room for the bike at the curb even with only coarse tile data.
+            let limit = (width.unwrap_or_else(|| kind.width()) / 2.0 - 1.0).max(0.0);
+            let across = ((p.0 - a.0) * (b.1 - a.1) - (p.1 - a.1) * (b.0 - a.0)) / distance(a, b);
+            road.lateral = (-across).clamp(-limit, limit);
+        }
+    }
+}
+
 /// Keeps the GPX wherever there is no supported way. None means the input route can be reused.
 pub fn match_road(route: &Route, scenery: &Scenery) -> Option<(Route, Vec<bool>)> {
     let point = |i| (route.x[i], route.z[i]);
     let mut index: HashMap<(i32, i32), Vec<Segment>> = HashMap::new();
     let busways = restricted_busways(route, scenery);
+    let details = NearbyRoadDetails::new(route, &scenery.ways, &scenery.roads);
     let surface_roads: Vec<_> = scenery.roads.iter().filter(|r| !r.kind.is_rail()).collect();
     let roads = surface_roads.iter().map(|r| {
         let check_busway = r.kind == RoadKind::Minor && !matches!(r.bicycle, Some(BicycleAccess::Allowed | BicycleAccess::Limited));
@@ -242,11 +299,12 @@ pub fn match_road(route: &Route, scenery: &Scenery) -> Option<(Route, Vec<bool>)
                     let d = distance(p, foot);
                     if d <= REACH {
                         let chainage = segment.chainage + distance(a, foot);
-                        candidates.push((Candidate { segment, foot, chainage }, d + 2.0 * (1.0 - alignment) + segment.access_penalty));
+                        candidates.push((Candidate { segment, foot, chainage, lateral: 0.0 }, d + 2.0 * (1.0 - alignment) + segment.access_penalty));
                     }
                 }
             }
         }
+        prefer_carriageway(p, &mut candidates, &surface_roads, &details);
         let row: Vec<_> = std::iter::once((None, UNMATCHED))
             .chain(candidates.into_iter().map(|(c, cost)| (Some(c), cost)))
             .map(|(candidate, emission)| {
@@ -306,6 +364,7 @@ pub fn match_road(route: &Route, scenery: &Scenery) -> Option<(Route, Vec<bool>)
     let mut points = Vec::with_capacity(route.n);
     let mut resume = 0;
     let mut supported_turns = Vec::new();
+    let mut offsets = Vec::with_capacity(route.n);
     for (i, candidate) in matched.iter().enumerate() {
         if i < resume {
             continue;
@@ -320,6 +379,7 @@ pub fn match_road(route: &Route, scenery: &Scenery) -> Option<(Route, Vec<bool>)
                 }
                 let (lat, lon) = route.to_lat_lon(x, z);
                 let ele = route.ele[i] as f64 + (route.ele[*j] - route.ele[i]) as f64 * along / length.max(1e-6);
+                offsets.push(0.0);
                 points.push(RawPoint { lat, lon, ele: route.has_elevation.then_some(ele) });
             }
             resume = j + 1;
@@ -333,6 +393,10 @@ pub fn match_road(route: &Route, scenery: &Scenery) -> Option<(Route, Vec<bool>)
                 .map_or(1.0, |offset| offset as f64 / 3.0);
             (base.0 + (c.foot.0 - base.0) * blend, base.1 + (c.foot.1 - base.1) * blend)
         });
+        // Taper at transitions and keep the visual shift off adjacent ways.
+        let window = &matched[i.saturating_sub(2)..(i + 3).min(matched.len())];
+        let lateral = candidate.map_or(0.0, |c| window.iter().flatten().filter(|other| other.segment.way == c.segment.way).map(|other| other.lateral).sum::<f64>() / window.len() as f64);
+        offsets.push(lateral);
         let (lat, lon) = route.to_lat_lon(x, z);
         points.push(RawPoint { lat, lon, ele: route.has_elevation.then(|| route.ele[i] as f64) });
     }
@@ -340,8 +404,9 @@ pub fn match_road(route: &Route, scenery: &Scenery) -> Option<(Route, Vec<bool>)
         let last = points.len() - 1;
         points[last].lat = points[0].lat;
         points[last].lon = points[0].lon;
+        offsets[last] = offsets[0];
     }
-    let rebuilt = resample_route(&route.name, &points, route.step, false).ok()?;
+    let rebuilt = resample_route(&route.name, &points, route.step, Some(&offsets)).ok()?;
     // Matching/profile alignment only needs a local coverage mask within the modest snap distance.
     let mut support: HashMap<(i32, i32), Vec<Point>> = HashMap::new();
     for (i, m) in matched.iter().enumerate() {
@@ -389,6 +454,77 @@ mod tests {
 
     fn road(line: &[(f64, f64)]) -> Road {
         Road { kind: RoadKind::Main, oneway: false, bicycle: None, line: line.iter().map(|&(x, z)| point(x, z)).collect() }
+    }
+
+    #[test]
+    fn resolves_parallel_footways_using_the_recorded_corridor() {
+        let street = road(&[(0., 0.), (250., 0.)]);
+        let sidewalk = Road { kind: RoadKind::Footway, ..road(&[(0., 10.), (250., 10.)]) };
+        let tags = serde_json::json!({"elements":[{
+            "tags":{"highway":"secondary","width":"13.5"},
+            "geometry":[{"lat":0.0,"lon":0.0},{"lat":0.0,"lon":250.0/111000.0}]
+        }]});
+        let scene = Scenery { roads: vec![street.clone(), sidewalk.clone()], ways: crate::world::parse_ways(&tags.to_string()).unwrap(), ..Default::default() };
+        let lateral = |z, scene: &Scenery| {
+            let raw = coast(&[(0., z), (250., z)]);
+            let (matched, _) = match_road(&raw, scene).unwrap();
+            matched.sample_at(120.).lat * -111000.
+        };
+        // The near curb is 6.75 m from the road centre. The sidewalk is closer
+        // by centreline distance, yet this track is on the motor pavement.
+        assert!(lateral(6.4, &scene).abs() < 0.1);
+        assert!((lateral(9.8, &scene) - 10.).abs() < 0.1);
+        let mut tiles = scene.clone();
+        tiles.ways.clear();
+        tiles.roads[0].oneway = true;
+        assert!(lateral(6.4, &tiles).abs() < 0.1);
+        let mut wide = scene.clone();
+        wide.roads[0].oneway = true;
+        assert!(lateral(6.4, &wide).abs() < 0.1);
+        assert!((lateral(9.8, &tiles) - 10.).abs() < 0.1);
+        let mut narrow = tiles.clone();
+        narrow.ways = crate::world::parse_ways(&tags.to_string().replace("13.5", "6.0")).unwrap();
+        assert!((lateral(6.4, &narrow) - 10.).abs() < 0.1);
+        let mut shared = scene.clone();
+        shared.roads[1].bicycle = Some(BicycleAccess::Allowed);
+        assert!((lateral(6.4, &shared) - 10.).abs() < 0.1);
+        let mut broad_walk = scene.clone();
+        broad_walk.roads[1].line = vec![point(0., 8.5), point(250., 8.5)];
+        let mut tagged_walk = broad_walk.ways[0].clone();
+        tagged_walk.highway = "footway".into();
+        tagged_walk.width = Some(3.0);
+        tagged_walk.line = broad_walk.roads[1].line.clone();
+        broad_walk.ways.push(tagged_walk);
+        assert!((lateral(7.1, &broad_walk) - 8.5).abs() < 0.1);
+        let mut restricted = scene.clone();
+        restricted.roads[0].bicycle = Some(BicycleAccess::UseSidepath);
+        assert!((lateral(6.4, &restricted) - 10.).abs() < 0.1);
+        let mut opposite = scene.clone();
+        opposite.roads[0].oneway = true;
+        opposite.roads[0].line.reverse();
+        assert!((lateral(6.4, &opposite) - 10.).abs() < 0.1);
+        let mut bike = scene.clone();
+        bike.roads[1].kind = RoadKind::Cycleway;
+        assert!((lateral(6.4, &bike) - 10.).abs() < 0.1);
+        let mut reversed = scene.clone();
+        reversed.roads.reverse();
+        assert!(lateral(6.4, &reversed).abs() < 0.1);
+    }
+
+    #[test]
+    fn one_way_offset_follows_the_recording_without_moving_the_road() {
+        for side in [-1., 1.] {
+            let raw = coast(&[(0., 6.4 * side), (250., 6.4 * side)]);
+            let street = Road { oneway: true, ..road(&[(0., 0.), (250., 0.)]) };
+            let sidewalk = Road { kind: RoadKind::Footway, ..road(&[(0., 10. * side), (250., 10. * side)]) };
+            let scene = Scenery { roads: vec![street, sidewalk], ..Default::default() };
+            let (matched, _) = match_road(&raw, &scene).unwrap();
+            assert!(matched.sample_at(120.).lat.abs() < 1e-7);
+            let world = World::with_map_course(Arc::new(matched), None, 0., Some(&scene), &[], true);
+            let offset = world.rider_offset(24);
+            assert!(offset * side > 2.0 && offset.abs() < 3.0);
+            assert_eq!(world.with_left_traffic(true).rider_offset(24), offset);
+        }
     }
 
     #[test]
@@ -479,7 +615,7 @@ mod tests {
     #[test]
     fn a_single_hairpin_way_cannot_jump_between_its_arms() {
         let same_way = Segment { way: 7, ends: [(0.0, 0.0), (10.0, 0.0)], nodes: [(0.0, 0.0), (10.0, 0.0)], oneway: false, access_penalty: 0.0, chainage: 0.0, loop_length: None, structure: false };
-        let from = Candidate { segment: same_way, foot: (3.0, 0.0), chainage: 3.0 };
+        let from = Candidate { segment: same_way, foot: (3.0, 0.0), chainage: 3.0, lateral: 0.0 };
         let adjacent_arm = Candidate { foot: (4.0, 3.0), chainage: 83.0, ..from };
         assert!(transition(Some(from), Some(adjacent_arm), 5.0).is_infinite());
         let next = Candidate { foot: (8.0, 0.0), chainage: 8.0, ..from };
