@@ -361,6 +361,7 @@ pub struct Scene {
     pub(super) water: Mask,
     pub(super) strips: HashMap<(i32, i32), Vec<Strip>>,
     road_strips: Vec<RoadStrip>,
+    pub(super) profile_junctions: Vec<(f64, f64)>,
     pub(super) profile_lines: Vec<Vec<(f64, f64)>>,
     /// Per chunk, the road strips that reach into it, in painting order.
     road_index: HashMap<(i32, i32), Vec<u32>>,
@@ -1182,6 +1183,20 @@ impl Scene {
         // The rest of the road network. The route's own road is in the map too, and is left out.
         let beside = Beside::new(route);
         let ways: Vec<_> = scenery.roads.iter().filter(|r| r.line.len() >= 2).map(|r| (r.kind, r.oneway, local(&r.line))).collect();
+        if road_ride {
+            // Chaining can put an intersection in the interior of both resulting lines.
+            let mut nodes = HashMap::new();
+            for (index, (kind, _, line)) in ways.iter().enumerate() {
+                if super::pavement::profile_kind(*kind) {
+                    for &point in line {
+                        let (first, shared, _) = nodes.entry(node(point)).or_insert((index, false, point));
+                        *shared |= *first != index;
+                    }
+                }
+            }
+            scene.profile_junctions = nodes.into_values().filter_map(|(_, shared, point)| shared.then_some(point)).collect();
+            scene.profile_junctions.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+        }
         let (roads, loose) = chains(ways);
         scene.counts.roads = roads.len();
         let nearby = if road_ride { NearbyRoadDetails::new(route, &scenery.ways, &scenery.roads) } else { NearbyRoadDetails::default() };

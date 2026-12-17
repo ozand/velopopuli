@@ -215,7 +215,8 @@ impl World {
         let tree_line = (3600.0 - route.lat0.abs() * 38.0).max(600.0);
         let mut field = HeightField::with_kinds(route.clone(), dem, dem_offset, scene.kinds.clone());
         field.settle_roads(road_ride);
-        let junction_points: Vec<_> = scene.profile_lines.iter().flat_map(|line| line.first().into_iter().chain(line.last()).copied()).collect();
+        let mut junction_points = std::mem::take(&mut scene.profile_junctions);
+        junction_points.extend(scene.profile_lines.iter().flat_map(|line| line.first().into_iter().chain(line.last()).copied()));
         let road_profiles =
             std::mem::take(&mut scene.profile_lines).into_iter().map(|line| profiles::corridor_profile(&line, profiles::NEARBY_PROFILE_RADIUS, |x, z| field.roadbed_ground(x, z))).collect();
         let mut world = Self {
@@ -450,8 +451,8 @@ impl World {
                 level[k] = around(k).filter(|&n| wet[n]).map(|n| settled[n]).fold(f64::INFINITY, f64::min).min(h[k] - 0.3);
             }
         }
-        // Other roads and railways are level across, cut into hillsides and carried on
-        // embankments, like the route; close to the route its own cross-section wins.
+        // Let the visible pavement grade shape its shoulders. A visible fallback
+        // ribbon still protects its own cross-section.
         let banked: Vec<&scenery::RoadStrip> = scene.roads_in(cx, cz).filter(|s| (s.kind.banked() || s.profile_segment.is_some()) && !s.steel && !s.casing && !s.cap).collect();
         if !banked.is_empty() {
             for j in 0..pad {
@@ -463,7 +464,11 @@ impl World {
                     let at = (x0 + (i as f64 - m as f64) * cell, z0 + (j as f64 - m as f64) * cell);
                     let weight = if self.road_ride {
                         let fallback = ((near[k] - self.route.step * 0.5).max(0.0), surface::MAX_WIDTH * 0.5);
-                        let (distance, edge) = scene.beside_route(&self.route, at).map_or(fallback, |kerb| (kerb.d, kerb.half));
+                        let (distance, edge) = match scene.beside_route(&self.route, at) {
+                            Some(kerb) if self.road_follows_map(kerb.segment) => (f64::INFINITY, 0.0),
+                            Some(kerb) => (kerb.d, kerb.half),
+                            None => fallback,
+                        };
                         // A shared terrain vertex can feed a triangle up to one cell diagonal
                         // away. Do not lift or lower an incident triangle beneath the tarmac.
                         let protected = edge + cell * std::f64::consts::SQRT_2;
@@ -482,21 +487,7 @@ impl World {
                         .min_by(|a, b| a.2.total_cmp(&b.2));
                     if let Some((s, q, d)) = nearest {
                         let central_ground = self.field.probe(q.0, q.1, 0.0);
-                        let level = s.profile_segment.map_or(central_ground.ground, |(line, i)| {
-                            let road = &self.road_profiles[line];
-                            let (tx, tz) = (s.b.0 - s.a.0, s.b.1 - s.a.1);
-                            let length = tx.hypot(tz).max(1e-9);
-                            let t = ((q.0 - s.a.0).hypot(q.1 - s.a.1) / length).clamp(0.0, 1.0);
-                            let altitude = road[i] + (road[i + 1] - road[i]) * t;
-                            // Parallel roads keep their own grade. Only a road entering the
-                            // ridden pavement gets pulled into its same-level junction.
-                            if let Some(kerb) = scene.beside_route(&self.route, q).filter(|k| (tx * k.heading.0 + tz * k.heading.1).abs() < 0.85 * length) {
-                                let blend = smoothstep(kerb.half, kerb.half + 12.0, kerb.d);
-                                central_ground.ground + (altitude - central_ground.ground) * blend
-                            } else {
-                                altitude
-                            }
-                        });
+                        let level = self.road_top(s, q).map_or(central_ground.ground, |pavement| pavement - 0.20);
                         h[k] += (height::bank(d, level, h[k], &height::Bank::side(s.half)) - h[k]) * weight;
                     }
                 }
@@ -1023,6 +1014,25 @@ mod ground_profile_tests {
             .collect();
         assert!(strip.len() > 20);
         assert!(strip.iter().all(|p| (p[1] - 102.05).abs() < 0.06));
+    }
+
+    #[test]
+    fn mapped_ridden_ground_meets_pavement_even_if_the_gpx_height_differs() {
+        let start = RawPoint { lat: 45.0, lon: 7.0, ele: Some(100.0) };
+        let end = RawPoint { lat: 45.006, lon: 7.0, ele: Some(100.0) };
+        let route = Arc::new(build_route("mapped road", &[start, end]).unwrap());
+        let geo = |x, z| {
+            let (lat, lon) = route.to_lat_lon(x, z);
+            [lat, lon]
+        };
+        let scenery = Scenery { roads: vec![Road { kind: RoadKind::Main, oneway: false, bicycle: None, line: vec![geo(0.0, -180.0), geo(0.0, 180.0)] }], ..Default::default() };
+        let mut world = World::with_map_course(route, None, 0.0, Some(&scenery), &[], true);
+        world.road_profiles[0].fill(104.0);
+        let mesh = world.chunk(0, 0);
+        for x in [0, 1] {
+            let height = mesh.positions[(6 * (CELLS + 1) + x) * 3 + 1];
+            assert!((height - 103.85).abs() < 0.05, "roadbed height: {height}");
+        }
     }
 
     #[test]

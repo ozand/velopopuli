@@ -325,6 +325,21 @@ mod tests {
     }
 
     #[test]
+    fn chains_retain_the_shared_node_of_a_four_way_junction() {
+        let at = (0.0, 0.0);
+        let route = route(&[(-120.0, 0.0), (120.0, 0.0)]);
+        let roads = [(-180.0, 0.0), (180.0, 0.0), (0.0, -180.0), (0.0, 180.0)].into_iter().map(|end| way(RoadKind::Main, &[at, end])).collect();
+        let scenery = Scenery { roads, ..Default::default() };
+        let [lat, lon] = point(at.0, at.1);
+        let at = route.to_local(lat, lon);
+        let world = World::with_map_course(route, None, 0.0, Some(&scenery), &[], true);
+
+        assert_eq!(world.road_profiles.len(), 2);
+        let junction = world.junctions.0.get(&cell(at, JUNCTION_CELL)).unwrap().iter().find(|j| (at.0 - j.at.0).hypot(at.1 - j.at.1) < 0.01).unwrap();
+        assert_eq!(junction.lines.len(), 2);
+    }
+
+    #[test]
     fn missing_dem_does_not_invent_hills_beside_a_level_road_ride() {
         let route = route(&[(-150.0, 0.0), (150.0, 0.0)]);
         let world = World::with_map_course(route, None, 0.0, None, &[], true);
