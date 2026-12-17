@@ -8,6 +8,7 @@ import { WorkoutShape } from './Workouts'
 import { World } from '../world/scene'
 import { look, timeFromHour, weatherFromCode } from '../world/weather'
 import { MiniMap } from './MiniMap'
+import { RideCoordinates } from './RideCoordinates'
 import { OverlayPanel } from './OverlayPanel'
 import { KeyboardHelp } from './KeyboardHelp'
 import { generalShortcuts, rideKeyAction, rideShortcuts } from './shortcuts'
@@ -566,6 +567,7 @@ export function Ride({ request, onExit, onDevices, onFinish }: Props): React.JSX
               </div>
             )}
             <MiniMap route={route} lat={hud.lat} lon={hud.lon} />
+            <RideCoordinates lat={hud.lat} lon={hud.lon} />
             {settings.look.photos && routeId !== 'demo' && <StreetPhoto distance={hud.distance} />}
           </div>
 

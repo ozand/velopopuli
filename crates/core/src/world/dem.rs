@@ -149,7 +149,8 @@ pub fn align_dem_with(route: &mut Route, dem: &Dem, structures: &[u8]) -> f64 {
 
 /// Corrects short errors in recorded open-road elevations using the smoother terrain trend.
 pub fn reconcile_road_profile(route: &mut Route, dem: &Dem, offset: f64, supported: &[bool], structures: &[u8]) {
-    let terrain: Vec<f32> = (0..route.n).map(|i| (dem.height_at(route, route.x[i], route.z[i]) + offset) as f32).collect();
+    let points: Vec<_> = route.x.iter().copied().zip(route.z.iter().copied()).collect();
+    let terrain: Vec<_> = super::profiles::corridor_profile(&points, |x, z| dem.height_at(route, x, z) + offset).into_iter().map(|h| h as f32).collect();
     if terrain.iter().any(|e| !e.is_finite()) {
         return;
     }
@@ -159,20 +160,21 @@ pub fn reconcile_road_profile(route: &mut Route, dem: &Dem, offset: f64, support
 
 fn reconcile_profile(recorded: &[f32], terrain: &[f32], supported: &[bool], structures: &[u8], step: f64, closed: bool) -> Vec<f32> {
     let smooth = |values: &[f32], radius_m: f64| crate::gpx::box_smooth(values, (radius_m / step).ceil() as usize, closed);
-    let terrain = smooth(terrain, 30.0);
-    let difference: Vec<_> = recorded.iter().zip(&terrain).map(|(a, b)| a - b).collect();
-    // Preserve sustained differences from a coarse DEM, such as a cut into a hillside.
+    let difference: Vec<_> = recorded.iter().zip(terrain).map(|(a, b)| a - b).collect();
+    // Retain a modest sustained offset for normal grading and cuttings. A larger
+    // discrepancy on a confirmed open road is usually GPS or terrain mismatch.
     let baseline = smooth(&difference, 120.0);
     let open = |i| supported.get(i).copied().unwrap_or(false) && structures.get(i).copied().unwrap_or(super::OPEN) == super::OPEN;
-    let reach = (20.0 / step).ceil() as usize;
+    let transition = 45.0;
+    let reach = (transition / step).ceil() as usize + 1;
     (0..recorded.len())
         .map(|i| {
             if !open(i) {
                 return recorded[i];
             }
             let clear = (1..=reach).find(|&at| i.checked_sub(at).is_some_and(|j| !open(j)) || (i + at < recorded.len() && !open(i + at)));
-            let weight = clear.map_or(1.0, |at| at as f32 / (reach + 1) as f32);
-            recorded[i] + weight * (baseline[i] - difference[i]).clamp(-12.0, 12.0)
+            let weight = clear.map_or(1.0, |at| super::height::smoothstep(0.0, transition, (at - 1) as f64 * step) as f32);
+            recorded[i] + weight * (baseline[i].clamp(-3.0, 3.0) - difference[i]).clamp(-20.0, 20.0)
         })
         .collect()
 }
@@ -188,6 +190,15 @@ mod profile_tests {
         recorded[47..=53].fill(106.0);
         let corrected = reconcile_profile(&recorded, &ground, &[true; 101], &[], 5.0, false);
         assert!(corrected.iter().all(|e| (e - 100.0).abs() < 1.0));
+    }
+
+    #[test]
+    fn brings_a_long_erroneous_shelf_back_towards_open_ground() {
+        let terrain = vec![100.0; 301];
+        let mut recorded = terrain.clone();
+        recorded[80..220].fill(108.0);
+        let corrected = reconcile_profile(&recorded, &terrain, &[true; 301], &[], 5.0, false);
+        assert!((corrected[150] - 103.0).abs() < 0.1);
     }
 
     #[test]

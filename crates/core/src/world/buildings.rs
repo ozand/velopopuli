@@ -120,6 +120,8 @@ struct Building {
     ring: Vec<(f64, f64)>,
     /// Terrain height under each outline vertex.
     ground: Vec<f64>,
+    /// Lowest and highest ground along each wall, including the terrain between corners.
+    wall_ground: Vec<(f64, f64)>,
     height: f64,
     centre: (f64, f64),
     radius: f64,
@@ -181,6 +183,11 @@ const STOREY: f64 = 3.0;
 const BAY: f64 = 3.2;
 /// A spot on the window tile that is plain wall, for roofs and gables.
 const PLAIN: [f32; 2] = [0.04, 0.04];
+const WALL_GROUND_SPACING: f64 = 10.0;
+const SILL_CLEARANCE: f64 = 0.15;
+/// A window tile is plain wall near both ends. Retain the bottom row only if
+/// at least this fraction of its storey is clear of the foundation.
+const VISIBLE_STOREY: f64 = 0.85;
 /// Nothing is built this close to the road centreline: a mapped outline there means
 /// the GPS track and the map disagree, and a wall across the road helps no one.
 const ROAD_CLEARANCE: f64 = 5.5;
@@ -193,6 +200,12 @@ pub struct Buildings {
 
 fn chunk_of(x: f64, z: f64) -> (i32, i32) {
     ((x / CHUNK).floor() as i32, (z / CHUNK).floor() as i32)
+}
+
+fn facade_bottom(top: f64, grade: f64) -> f64 {
+    let above_ground = grade + SILL_CLEARANCE;
+    let storeys = ((top - above_ground) / STOREY + (1.0 - VISIBLE_STOREY)).floor().max(0.0);
+    (top - storeys * STOREY).max(above_ground).min(top)
 }
 
 impl Buildings {
@@ -247,7 +260,21 @@ impl Buildings {
                 continue;
             }
             let radius = ring.iter().map(|p| (p.0 - centre.0).hypot(p.1 - centre.1)).fold(0.0, f64::max);
-            let building = Building { ground: ground.iter().map(|g| g.0).collect(), ring, height: f.height as f64, centre, radius, seed: (f.id ^ (f.id >> 32)) as i32 };
+            let wall_ground = (0..n)
+                .map(|i| {
+                    let j = (i + 1) % n;
+                    let ((x, z), (end_x, end_z)) = (ring[i], ring[j]);
+                    let (dx, dz) = (end_x - x, end_z - z);
+                    let steps = ((dx.hypot(dz) / WALL_GROUND_SPACING).ceil() as usize).max(2);
+                    let (a, b) = (ground[i].0, ground[j].0);
+                    (1..steps).fold((a.min(b), a.max(b)), |(low, high), k| {
+                        let t = k as f64 / steps as f64;
+                        let height = field.surface(x + dx * t, z + dz * t).0;
+                        (low.min(height), high.max(height))
+                    })
+                })
+                .collect();
+            let building = Building { ground: ground.iter().map(|g| g.0).collect(), wall_ground, ring, height: f.height as f64, centre, radius, seed: (f.id ^ (f.id >> 32)) as i32 };
             out.by_chunk.entry(chunk_of(centre.0, centre.1)).or_default().push(building);
             out.count += 1;
         }
@@ -285,13 +312,12 @@ impl Buildings {
         let Some(list) = self.by_chunk.get(&(cx, cz)) else { return mesh };
         for b in list {
             let n = b.ring.len();
-            let lowest = b.ground.iter().cloned().fold(f64::INFINITY, f64::min);
             let highest = b.ground.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
             let mean = b.ground.iter().sum::<f64>() / n as f64;
             // On a slope the walls reach down past the lowest corner. The eaves sit a
             // building's height above the average ground, so the uphill side is dug in
             // (as real hillside buildings are) but always shows at least a low wall.
-            let (base, top) = (lowest - 1.5, (mean + b.height).max(highest + 2.5));
+            let top = (mean + b.height).max(highest + 2.5);
             let linear = |c: [f64; 3], k: f64| c.map(|v| ((v * k).clamp(0.0, 1.0)).powf(2.2) as f32);
             // A slight per-building brightness shift keeps a terrace from reading as one slab.
             let shade = 0.92 + hash2(b.seed, 7) * 0.16;
@@ -304,13 +330,23 @@ impl Buildings {
             let at = |p: (f64, f64), y: f64| [p.0, y, p.1];
             for i in 0..n {
                 let (a, c) = (b.ring[i], b.ring[(i + 1) % n]);
+                let (low, high) = b.wall_ground[i];
+                let base = low - 1.5;
+                let window_base = facade_bottom(top, high);
                 // The ring has positive area in (x, z), which puts "outside" on this side of each edge.
                 let out = [c.1 - a.1, 0.0, a.0 - c.0];
-                // A whole number of window bays per wall, so no window is cut by a corner.
-                let bays = ((c.0 - a.0).hypot(c.1 - a.1) / BAY).round().max(1.0) as f32;
-                let down = ((top - base) / STOREY) as f32;
-                mesh.triangle([at(a, base), at(c, base), at(c, top)], out, [wall_base, wall_base, wall_top], [[0.0, down], [bays, down], [bays, 0.0]]);
-                mesh.triangle([at(a, base), at(c, top), at(a, top)], out, [wall_base, wall_top, wall_top], [[0.0, down], [bays, 0.0], [0.0, 0.0]]);
+                let sill_shade = ((window_base - base) / (top - base)).clamp(0.0, 1.0);
+                let wall_sill = linear(wall, shade * (0.8 + 0.2 * sill_shade));
+                mesh.triangle([at(a, base), at(c, base), at(c, window_base)], out, [wall_base, wall_base, wall_sill], [PLAIN; 3]);
+                mesh.triangle([at(a, base), at(c, window_base), at(a, window_base)], out, [wall_base, wall_sill, wall_sill], [PLAIN; 3]);
+                if window_base < top {
+                    // A whole number of window bays per wall. Floor rows stay horizontal and
+                    // aligned at the corners, independently of the visible foundation height.
+                    let bays = ((c.0 - a.0).hypot(c.1 - a.1) / BAY).round().max(1.0) as f32;
+                    let down = ((top - window_base) / STOREY) as f32;
+                    mesh.triangle([at(a, window_base), at(c, window_base), at(c, top)], out, [wall_sill, wall_sill, wall_top], [[0.0, down], [bays, down], [bays, 0.0]]);
+                    mesh.triangle([at(a, window_base), at(c, top), at(a, top)], out, [wall_sill, wall_top, wall_top], [[0.0, down], [bays, 0.0], [0.0, 0.0]]);
+                }
             }
 
             let up = [0.0, 1.0, 0.0];
@@ -354,5 +390,43 @@ mod height_tests {
         assert_eq!(height_from_tags(&tags), 10.0);
         tags.insert("height".into(), "12.5 m".into());
         assert_eq!(height_from_tags(&tags), 12.5);
+    }
+
+    #[test]
+    fn sloping_walls_have_windowless_foundations_and_aligned_storeys() {
+        let ring = vec![(0.0, 0.0), (40.0, 0.0), (40.0, 20.0), (0.0, 20.0)];
+        let b = Building {
+            ring,
+            ground: vec![100.0, 106.0, 106.0, 100.0],
+            wall_ground: vec![(100.0, 107.0), (106.0, 106.0), (100.0, 106.0), (100.0, 100.0)],
+            height: 12.0,
+            centre: (20.0, 10.0),
+            radius: 25.0,
+            seed: 1,
+        };
+        let buildings = Buildings { by_chunk: HashMap::from([((0, 0), vec![b])]), count: 1 };
+        let mesh = buildings.mesh(0, 0);
+        let mut textured_on_low_side = 0;
+        let mut textured_on_sloping_side = 0;
+        for (positions, uvs) in mesh.positions.chunks_exact(9).zip(mesh.uvs.chunks_exact(6)) {
+            let p = positions.chunks_exact(3).collect::<Vec<_>>();
+            let textured = uvs.chunks_exact(2).any(|uv| uv != PLAIN);
+            if !textured {
+                continue;
+            }
+            for (p, uv) in p.iter().zip(uvs.chunks_exact(2)) {
+                assert!(((115.0 - p[1]) / 3.0 - uv[1]).abs() < 1e-5);
+            }
+            if p.iter().all(|p| p[2] == 0.0) {
+                textured_on_sloping_side += 1;
+                assert!(p.iter().all(|p| p[1] >= 107.15));
+            }
+            if p.iter().all(|p| p[0] == 0.0) {
+                textured_on_low_side += 1;
+                assert!(p.iter().any(|p| p[1] == 100.15));
+            }
+        }
+        assert_eq!((textured_on_low_side, textured_on_sloping_side), (2, 2));
+        assert_eq!(mesh.positions.chunks_exact(3).map(|p| p[1]).fold(f32::NEG_INFINITY, f32::max), 115.0);
     }
 }

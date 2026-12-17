@@ -410,7 +410,7 @@ pub fn parse_tile(bytes: &[u8], zoom: u32, tx: u32, ty: u32) -> Option<MapTile> 
                         _ => continue,
                     };
                     // Shortbread can leave the tunnel flag unset for culverts but encode their negative layer.
-                    let below_ground = kind == WaterwayKind::Stream && matches!(layer.attr(f, "layer"), Value::Signed(level) if level < 0) && !layer.flag(f, "bridge");
+                    let below_ground = matches!(kind, WaterwayKind::Stream | WaterwayKind::River) && matches!(layer.attr(f, "layer"), Value::Signed(level) if level < 0) && !layer.flag(f, "bridge");
                     if layer.flag(f, "tunnel") || below_ground {
                         continue;
                     }
@@ -549,7 +549,7 @@ mod tests {
     }
 
     #[test]
-    fn hides_negative_layer_streams_without_hiding_surface_or_bridged_waterways() {
+    fn hides_underground_rivers_and_streams_without_hiding_bridged_waterways() {
         let visible = |kind, layer, tunnel, bridge| parse_tile(&waterline(kind, layer, tunnel, bridge), MAP_ZOOM, 9904, 5112).unwrap().waterways.len();
 
         assert_eq!(visible("stream", 1, false, false), 0);
@@ -557,6 +557,9 @@ mod tests {
         assert_eq!(visible("stream", 2, false, false), 1);
         assert_eq!(visible("stream", 1, false, true), 1);
         assert_eq!(visible("stream", 0, true, false), 0);
-        assert_eq!(visible("river", 1, false, false), 1);
+        assert_eq!(visible("river", 1, false, false), 0);
+        assert_eq!(visible("river", 0, false, false), 1);
+        assert_eq!(visible("river", 1, false, true), 1);
+        assert_eq!(visible("canal", 1, false, false), 1);
     }
 }

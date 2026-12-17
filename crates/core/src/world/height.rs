@@ -221,6 +221,11 @@ impl HeightField {
         base + fbm(x / 420.0, z / 420.0) * 70.0 + fbm(x / 90.0 + 40.0, z / 90.0) * 12.0 + rough * 1.5
     }
 
+    /// Terrain before imposing a ride or road surface, without small procedural ripples.
+    pub(super) fn roadbed_ground(&self, x: f64, z: f64) -> f64 {
+        self.around(x, z, 0.0)
+    }
+
     /// True when real elevation data is loaded.
     pub fn has_dem(&self) -> bool {
         self.dem.is_some()

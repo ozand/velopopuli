@@ -14,13 +14,13 @@ Press **Ride** on a route. Before you start you can choose:
 - **Segments:** with [[Strava]] connected, find the Strava segments along the route to be timed on.
 - **Group ride:** ride with friends (see [[Group rides and self-hosting]]).
 
-Then press **Start riding**.
+Then press **Start riding**. During the ride, the coordinates below the mini-map show your current latitude and longitude. Select them to copy the location.
 
 ## The screen
 
 - **Left:** your power (with watts per kilo and your power zone), speed, heart rate and cadence. Below them, what's coming up: villages, summits, cafés.
 - **Top:** the ride clock, and the gradient on the right.
-- **Right:** the riders around you, and a map of where you are.
+- **Right:** the riders around you, a map of where you are, and the current latitude and longitude. Press **Copy** beside the coordinates to paste them into a map or search a GPX recording.
 - **Bottom:** two height profiles: the next stretch, and the whole route.
 - On a climb, a banner counts down to the top. On a Strava segment, it shows whether you're ahead of or behind your best.
 

@@ -20,7 +20,9 @@ Map data is cached per route in the store (see [Data and diagnostics](data-and-d
 - `buildings-<route id>`: footprints, refreshed after 180 days. If only outlines came back (no Overpass detail), they're refreshed after 14 days.
 - `scenery-<route id>`: everything else, refreshed after 180 days.
 
-Each cache carries a format number: `FORMAT` (buildings, now 2) and `SCENERY_FORMAT` (now 6) in `mapdata.rs`. **Bump the number whenever the parsed shape or its meaning changes**. Compatible older caches can still be used offline until a refresh succeeds. The route's own road tags have their own number, `WAY_TAGS` (now 8, in `world/surface.rs`). After an upgrade the app can refresh those tags on the next ride. It waits a day before retrying an unsuccessful request for the same version and keeps the remaining scenery.
+Each cache carries a format number: `FORMAT` (buildings, now 2) and `SCENERY_FORMAT` (now 7) in `mapdata.rs`. **Bump the number whenever the parsed shape or its meaning changes**. Compatible older caches can still be used offline until a refresh succeeds. The route's own road tags have their own number, `WAY_TAGS` (now 8, in `world/surface.rs`). After an upgrade the app can refresh those tags on the next ride. It waits a day before retrying an unsuccessful request for the same version and keeps the remaining scenery.
+
+Paved ground footprints clip line water in Road Ride while marked fords remain visible. A negative-layer river or stream without a bridge flag is excluded from new Shortbread scenery where it represents underground water.
 
 ## The coordinate frame
 
@@ -34,7 +36,7 @@ Everything is in the route's local metres: `x` east, `z` south, `y` up, with the
 - **Beside it** the ground follows the shape real roads are built to: a cutting (slope 1.2, about 50°, steep enough to show as rock) where the terrain is above the road, an embankment (slope 0.67, about 34°, grassed) where it's below. Below the road the ground may fall away from 8 m out. Faces are at most 7 m high: most of a bigger difference is the terrain data being coarse, so it's blended away instead, and from 90 m out the ground is the terrain whatever.
 - **Further out** it's the elevation data, shifted to match the route (`dem_offset`). Without data, it's procedural hills (fractal noise).
 - **Under bridges** the embankment isn't built, so the valley shows. **Over tunnels** the hill stays, with at least 7 m of cover and 5.4 m of headroom.
-- **Water** is cut 1.6 m deep, its surface 0.5 m below the banks.
+- **Water** is cut 1.6 m deep, its surface 0.5 m below the banks. In Road Ride, surface water lines are clipped at paved ground footprints. Mapped bridge decks and fords keep their crossing geometry.
 - **A velodrome's grounds** are laid level.
 
 ## Chunks
@@ -66,7 +68,7 @@ The road ridden is a separate ribbon (`World::road` → `RoadMesh`) along the ro
 
 ### Matching the route to the map
 
-For a solo **Road ride**, the route first matches against nearby map segments using distance, heading and continuity through shared mapped nodes. Uncertain stretches keep their GPX geometry. The rebuilt route supplies the same profile to the rider and the road mesh. With a DEM, short elevation discrepancies at matched, open stretches are corrected before building the road and its approaches. Bridge decks and tunnel bores keep their distinct levels. Road ride blends the side roads into that profile and omits race barriers. Explicit two-lane tags can place the rider on the traffic side selected in ride setup. Carriageway width and route distances are independent of that visual offset. Width smoothing stops at carriageway-to-path boundaries so a narrow path cannot taper the approaching street. Explicit lane markings and sidewalk sides come from the matched OSM way. In Road Ride, nearby roads can use width and lane count matched to their own OSM geometry. The existing Overpass request includes tagged carriageways up to 65 m from the route. An explicit width wins, and an explicit unmarked tag suppresses separators.
+For a solo **Road ride**, the route first matches against nearby map segments using distance, heading and continuity through shared mapped nodes. Uncertain stretches keep their GPX geometry. The rebuilt route supplies the same profile to the rider and the road mesh. With a DEM, matched open stretches reconcile recorded elevation with the ground sampled across and along the corridor. The correction fades smoothly toward unsupported stretches. Bridge decks and tunnel bores keep their distinct levels. Road ride blends the side roads into that profile and omits race barriers. Explicit two-lane tags can place the rider on the traffic side selected in ride setup. Carriageway width and route distances are independent of that visual offset. Width smoothing stops at carriageway-to-path boundaries so a narrow path cannot taper the approaching street. The surrounding terrain supplies cross-road samples and a smoothed longitudinal profile for roads, so the pavement and the graded roadbed share the same height. A marked bridge or tunnel keeps its own level. Explicit lane markings and sidewalk sides come from the matched OSM way. In Road Ride, nearby roads can use width and lane count matched to their own OSM geometry. The existing Overpass request includes tagged carriageways up to 65 m from the route. An explicit width wins, and an explicit unmarked tag suppresses separators.
 
 [`scenery.rs`](../../crates/core/src/world/scenery.rs) works out which mapped road the route is on, sample by sample. A mapped way matches if it's within 6 m and runs the same way (direction cosine 0.94 or better) for at least 40 m. A match decides, for each sample:
 
