@@ -6,8 +6,9 @@
 //! order of preference:
 //! 1. The Overpass API — full detail (mapped heights, storeys, building types),
 //!    but served by volunteer-run machines that are often overloaded.
-//! 2. The same vector tiles — outlines only.
+//! 2. The same vector tiles — mostly outlines, sometimes with heights or storeys.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use futures::future::select_ok;
@@ -46,32 +47,126 @@ const MAX_BUILDINGS: usize = 80_000;
 /// The map changes slowly; refresh a route's buildings twice a year. Outline-only
 /// data is retried sooner, in the hope of getting the detailed version next time.
 const MAX_AGE_MS: u64 = 180 * 86_400_000;
-const MAX_AGE_OUTLINES_MS: u64 = 14 * 86_400_000;
-const FORMAT: u32 = 3;
+const BUILDING_RETRY_MS: u64 = 60 * 60 * 1000;
+const FORMAT: u32 = 4;
 const SCENERY_FORMAT: u32 = 7;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 struct Cached {
     format: u32,
     fetched_at: u64,
-    /// False when the data came from vector tiles and so has estimated heights.
+    /// All building queries succeeded for this refresh.
     detailed: bool,
+    #[serde(default)]
+    pending: Vec<usize>,
+    /// Tile outlines follow Overpass footprints and have unrelated, tile-local IDs.
+    #[serde(default)]
+    tile_count: usize,
     footprints: Vec<Footprint>,
 }
 
 impl Cached {
     fn upgrade(mut self) -> Option<Self> {
-        if self.format == 2 {
-            // The old tile decoder only stored estimates. Detailed Overpass
-            // heights may be measured and must survive an offline upgrade.
+        if matches!(self.format, 2 | 3) {
             if !self.detailed {
-                for f in &mut self.footprints {
-                    f.height = f.estimated_height();
+                self.tile_count = self.footprints.len();
+                if self.format == 2 {
+                    for f in &mut self.footprints {
+                        f.height = f.estimated_height();
+                    }
                 }
             }
+            // Older caches cannot reconstruct the original storeys. Keep them
+            // usable offline, but request the tags on the next online load.
+            self.fetched_at = 0;
             self.format = FORMAT;
         }
-        (self.format == FORMAT).then_some(self)
+        (self.format == FORMAT && self.tile_count <= self.footprints.len()).then_some(self)
+    }
+
+    fn refresh(mut self, batch: BuildingBatch, tiles: Option<Vec<Footprint>>, now: u64) -> Self {
+        let old_tiles = self.footprints.split_off(self.footprints.len() - self.tile_count);
+        let mut known: HashMap<_, _> = self.footprints.into_iter().map(|f| (f.id, f)).collect();
+        let complete = batch.pending.is_empty();
+        let mut mapped = Vec::new();
+        for mut f in batch.found {
+            if let Some(old) = known.remove(&f.id) {
+                retain_dimensions(&mut f, &old);
+                if !old.measured && old.levels.is_none() && !f.measured && f.levels.is_none() && self.detailed {
+                    // Legacy detailed entries may contain measurements with no provenance.
+                    f.height = old.height;
+                }
+            }
+            mapped.push(f);
+        }
+        if !batch.started_from_scratch || !complete {
+            mapped.extend(known.into_values());
+        }
+        mapped.sort_by_key(|f| f.id);
+        mapped.dedup_by_key(|f| f.id);
+        mapped.truncate(MAX_BUILDINGS);
+        let count = mapped.len();
+        merge_tiles(&mut mapped, if old_tiles.is_empty() { tiles.unwrap_or_default() } else { old_tiles }, !complete);
+        Self { format: FORMAT, fetched_at: now, detailed: complete, pending: batch.pending, tile_count: mapped.len() - count, footprints: mapped }
+    }
+}
+
+fn retain_dimensions(f: &mut Footprint, other: &Footprint) {
+    if !f.measured && (other.measured || (f.levels.is_none() && other.levels.is_some())) {
+        f.height = other.height;
+        f.measured = other.measured;
+    }
+    f.levels = f.levels.or(other.levels);
+}
+
+// Tile IDs identify a feature's position in a tile, not its OSM way.
+// Compare bounding boxes in metres, independent of vertex order and simplification.
+fn merge_tiles(mapped: &mut Vec<Footprint>, tiles: Vec<Footprint>, fill: bool) {
+    if tiles.is_empty() {
+        return;
+    }
+    let bounds = |f: &Footprint| {
+        let mut b = [90., 180., -90., -180.0_f64];
+        for &[lat, lon] in &f.ring {
+            b = [b[0].min(lat), b[1].min(lon), b[2].max(lat), b[3].max(lon)];
+        }
+        b
+    };
+    // Index both corners because a tile boundary may clip one end of a block.
+    let cells = |b: [f64; 4]| [0, 2].map(|n| ((b[n] * 10000.).floor() as i32, (b[n + 1] * 1000.).floor() as i32));
+    let mut index: HashMap<_, Vec<_>> = HashMap::new();
+    for (i, f) in mapped.iter().enumerate() {
+        let b = bounds(f);
+        for cell in cells(b) {
+            index.entry(cell).or_default().push((i, b));
+        }
+    }
+    for tile in tiles {
+        let b = bounds(&tile);
+        let east = b[0].to_radians().cos();
+        let mut best = None;
+        let mut distance = f64::INFINITY;
+        for (x, y) in cells(b) {
+            for i in x - 1..=x + 1 {
+                for j in y - 1..=y + 1 {
+                    for &(k, a) in index.get(&(i, j)).into_iter().flatten() {
+                        let delta = [0, 1, 2, 3].map(|n| (a[n] - b[n]).abs() * 111195. * if n % 2 == 0 { 1. } else { east });
+                        let d = delta[0].hypot(delta[1]).max(delta[2].hypot(delta[3]));
+                        let area = |r: [f64; 4]| (r[2] - r[0]) * (r[3] - r[1]);
+                        let clipped = delta.iter().filter(|&&v| v < 1.).count() == 3 && area(b) >= 0.45 * area(a) && area(b) < area(a);
+                        if d < distance && (d < 2. || clipped) {
+                            best = Some(k);
+                            distance = d;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(k) = best {
+            retain_dimensions(&mut mapped[k], &tile);
+        } else if fill && mapped.len() < MAX_BUILDINGS {
+            mapped.push(tile);
+        }
     }
 }
 
@@ -151,27 +246,50 @@ async fn ways_from_overpass(http: &reqwest::Client, route: &Route) -> Result<Way
     tokio::time::timeout(OVERPASS_BUDGET, rest).await.map_err(|_| "Overpass took too long".to_string())?
 }
 
-async fn from_overpass(http: &reqwest::Client, route: &Route) -> Result<Vec<Footprint>, String> {
-    // Diagnostic switch: go straight to the vector-tile source.
-    if std::env::var_os("VP_SKIP_OVERPASS").is_some() {
-        return Err("skipped by VP_SKIP_OVERPASS".into());
-    }
-    let per_stretch = ((STRETCH_M / route.step) as usize).max(1);
-    let stretches: Vec<String> = (0..route.n).step_by(per_stretch).map(|from| overpass_query(route, from, (from + per_stretch).min(route.n), RADIUS_M, SPACING_M)).collect();
+struct BuildingBatch {
+    found: Vec<Footprint>,
+    pending: Vec<usize>,
+    started_from_scratch: bool,
+}
 
-    let race = select_ok(OVERPASS.map(|endpoint| Box::pin(overpass_request(http, endpoint, &stretches[0]))));
-    let ((mut all, server), _) = tokio::time::timeout(OVERPASS_FIRST_ANSWER, race).await.map_err(|_| "no Overpass server answered in time".to_string())??;
-    let rest = async {
-        for query in &stretches[1..] {
-            all.extend(overpass_request(http, server, query).await?.0);
+impl BuildingBatch {
+    fn new(n: usize, step: usize, cached: Option<&Cached>) -> Self {
+        let pending = cached.map(|c| c.pending.as_slice()).unwrap_or_default();
+        let started_from_scratch = pending.is_empty() || pending.iter().any(|&i| i >= n);
+        let pending = if started_from_scratch { (0..n).step_by(step).collect() } else { pending.to_vec() };
+        Self { found: Vec::new(), pending, started_from_scratch }
+    }
+
+    fn accept(&mut self, buildings: Vec<Footprint>) {
+        self.found.extend(buildings);
+        self.pending.remove(0);
+    }
+}
+
+async fn from_overpass(http: &reqwest::Client, route: &Route, cached: Option<&Cached>) -> BuildingBatch {
+    let step = ((STRETCH_M / route.step) as usize).max(1);
+    let mut batch = BuildingBatch::new(route.n, step, cached);
+    let query = |from: usize| overpass_query(route, from, (from + step).min(route.n), RADIUS_M, SPACING_M);
+    if std::env::var_os("VP_SKIP_OVERPASS").is_some() || batch.pending.is_empty() {
+        return batch;
+    }
+    let first = query(batch.pending[0]);
+    let race = select_ok(OVERPASS.map(|endpoint| Box::pin(overpass_request(http, endpoint, &first))));
+    // Keep progress outside the timed future so cancellation cannot discard good replies.
+    let requests = async {
+        let Ok(Ok(((buildings, server), _))) = tokio::time::timeout(OVERPASS_FIRST_ANSWER, race).await else { return };
+        batch.accept(buildings);
+        while let Some(&from) = batch.pending.first() {
+            let Ok((buildings, _)) = overpass_request(http, server, &query(from)).await else { break };
+            batch.accept(buildings);
         }
-        Ok::<_, String>(all)
     };
-    let mut all = tokio::time::timeout(OVERPASS_BUDGET, rest).await.map_err(|_| "Overpass took too long".to_string())??;
-    // Neighbouring stretches overlap, so the same building can come back twice.
-    all.sort_by_key(|f| f.id);
-    all.dedup_by_key(|f| f.id);
-    Ok(all)
+    let _ = tokio::time::timeout(OVERPASS_BUDGET, requests).await;
+    // A consistently failing stretch must not starve the rest of the route.
+    if !batch.pending.is_empty() {
+        batch.pending.rotate_left(1);
+    }
+    batch
 }
 
 /// Downloads and decodes the vector tiles within `radius_m` of the route. All or nothing:
@@ -233,7 +351,8 @@ pub async fn load(http: &reqwest::Client, store: &Store, route_id: &str, route: 
     let (buildings_name, scenery_name) = (format!("buildings-{route_id}"), format!("scenery-{route_id}"));
     let cached = if want_buildings { store.get::<Cached>(&buildings_name).and_then(Cached::upgrade) } else { None };
     let cached_scenery: Option<CachedScenery> = if want_scenery { store.get(&scenery_name).filter(|c: &CachedScenery| matches!(c.format, 4 | 5 | 6 | SCENERY_FORMAT)) } else { None };
-    let need_buildings = want_buildings && !fresh(&cached, |c| c.fetched_at, |c| if c.detailed { MAX_AGE_MS } else { MAX_AGE_OUTLINES_MS });
+    let need_buildings =
+        want_buildings && !(cached.is_some() && std::env::var_os("VP_SKIP_OVERPASS").is_some()) && !fresh(&cached, |c| c.fetched_at, |c| if c.detailed { MAX_AGE_MS } else { BUILDING_RETRY_MS });
     let need_scenery = want_scenery && !fresh(&cached_scenery, |c| if c.format == SCENERY_FORMAT { c.fetched_at } else { 0 }, |_| MAX_AGE_MS);
     // Road tags come from Overpass, which is often down: asked again on later rides until it answers.
     let need_surfaces = want_scenery && cached_scenery.as_ref().is_none_or(|c| road_tags_stale(c, now_ms()));
@@ -246,7 +365,7 @@ pub async fn load(http: &reqwest::Client, store: &Store, route_id: &str, route: 
     let (overpass, tiles, surfaces) = tokio::join!(
         async {
             if need_buildings {
-                Some(from_overpass(http, route).await)
+                Some(from_overpass(http, route, cached.as_ref()).await)
             } else {
                 None
             }
@@ -334,43 +453,30 @@ pub async fn load(http: &reqwest::Client, store: &Store, route_id: &str, route: 
         _ => {}
     }
 
-    let footprints = match overpass {
-        None => cached.map(|c| c.footprints).unwrap_or_default(),
-        // Keep measured heights if a refresh fails while outline tiles are available.
-        Some(Err(_)) if cached.as_ref().is_some_and(|c| c.detailed) => cached.map(|c| c.footprints).unwrap_or_default(),
-        Some(result) => {
-            let fetched = match result {
-                Ok(found) => Ok((found, true)),
-                // Fall back on the tiles: the ones just fetched for scenery if there are any.
-                Err(overpass_error) => match tile_buildings {
-                    Some(found) => {
-                        let near = route_corridor(route, RADIUS_M);
-                        Ok((found.into_iter().filter(|f| f.ring.first().is_some_and(|p| near(p[0], p[1]))).collect(), false))
-                    }
-                    None => fetch_tiles(http, route, RADIUS_M)
-                        .await
-                        .map(|tiles| (tiles.into_iter().flat_map(|(_, t)| t.footprints).collect(), false))
-                        .map_err(|tile_error| format!("Overpass: {overpass_error}; vector tiles: {tile_error}")),
-                },
+    let footprints = if let Some(batch) = overpass {
+        let needs_tiles = cached.as_ref().is_none_or(|c| c.tile_count == 0) && (tile_buildings.is_some() || (!batch.pending.is_empty() && !cached.as_ref().is_some_and(|c| c.detailed)));
+        let fallback = if needs_tiles {
+            let tiles = match tile_buildings {
+                Some(found) => Some(found),
+                None => fetch_tiles(http, route, RADIUS_M).await.ok().map(|tiles| tiles.into_iter().flat_map(|(_, t)| t.footprints).collect()),
             };
-            match fetched {
-                Ok((mut footprints, detailed)) => {
-                    footprints.truncate(MAX_BUILDINGS);
-                    eprintln!("Buildings: {} from {}", footprints.len(), if detailed { "the Overpass API" } else { "OpenStreetMap vector tiles (heights estimated)" });
-                    // Only a complete download is cached, so a flaky connection can't leave a route half-built.
-                    let entry = Cached { format: FORMAT, fetched_at: now_ms(), detailed, footprints };
-                    if let Err(e) = store.set(&buildings_name, &entry) {
-                        crate::diag::event("map", format!("caching buildings failed: {e}"));
-                    }
-                    entry.footprints
-                }
-                Err(why) => {
-                    crate::diag::event("map", format!("buildings unavailable: {why}"));
-                    cached.map(|c| c.footprints).unwrap_or_default()
-                }
+            let near = route_corridor(route, RADIUS_M);
+            tiles.map(|all| all.into_iter().filter(|f| f.ring.first().is_some_and(|p| near(p[0], p[1]))).collect())
+        } else {
+            None
+        };
+        let entry = cached.unwrap_or_default().refresh(batch, fallback, now_ms());
+        eprintln!("Buildings: {} footprints, {} tile outlines, {} stretches pending", entry.footprints.len(), entry.tile_count, entry.pending.len());
+        if !entry.footprints.is_empty() || entry.detailed {
+            if let Err(e) = store.set(&buildings_name, &entry) {
+                crate::diag::event("map", format!("caching buildings failed: {e}"));
             }
         }
+        entry.footprints
+    } else {
+        cached.map(|c| c.footprints).unwrap_or_default()
     };
+
     MapData { footprints, scenery }
 }
 
@@ -378,13 +484,78 @@ pub async fn load(http: &reqwest::Client, store: &Store, route_id: &str, route: 
 mod tests {
     use super::*;
 
+    fn house(id: u64, lon: f64, height: f32, levels: Option<u16>, measured: bool) -> Footprint {
+        Footprint { id, height, levels, measured, ring: vec![[45., lon], [45.0002, lon], [45.0002, lon + 0.00015], [45., lon + 0.00015], [45., lon]] }
+    }
+
+    #[test]
+    fn partial_building_cache_recovers_only_missing_stretches() {
+        let first = house(1, 7., 12., Some(2), true);
+        let mut batch = BuildingBatch::new(30, 10, None);
+        batch.accept(vec![first.clone()]);
+        // The second request failed. The tile has a different ID and quantised coordinates.
+        let tiles = vec![house(500, 7.000005, 7., None, false), house(501, 7.001, 4., None, false), house(502, 7.002, 18., Some(5), true)];
+        let partial = Cached::default().refresh(batch, Some(tiles), 100);
+        assert_eq!(partial.pending, [10, 20]);
+        assert_eq!(partial.tile_count, 2);
+        assert_eq!(partial.footprints[0], first);
+        let bytes = serde_json::to_vec(&partial).unwrap();
+        let partial = serde_json::from_slice::<Cached>(&bytes).unwrap().upgrade().unwrap();
+        let failed = BuildingBatch::new(30, 10, Some(&partial));
+        let offline = partial.refresh(failed, None, 200);
+        assert_eq!(offline.footprints.len(), 3);
+        assert_eq!(offline.footprints[0], first);
+        let mut retry = BuildingBatch::new(30, 10, Some(&offline));
+        assert_eq!(retry.pending, [10, 20]);
+        retry.accept(vec![house(1, 7., 4., None, false), house(2, 7.001, 49., Some(16), false)]);
+        retry.accept(vec![house(3, 7.002, 7., None, false)]);
+        let full = offline.refresh(retry, None, 300);
+        assert!(full.detailed);
+        assert_eq!(full.footprints.len(), 3);
+        assert_eq!(full.footprints[0], first);
+        assert_eq!(full.footprints[1].levels, Some(16));
+        assert_eq!(full.footprints[2], house(3, 7.002, 18., Some(5), true));
+    }
+
+    #[test]
+    fn clipped_tile_outline_does_not_duplicate_a_block_or_hide_its_neighbour() {
+        let mut mapped = vec![house(1, 7., 12., Some(2), true)];
+        let mut clipped = house(42, 7., 7., None, false);
+        for p in &mut clipped.ring {
+            p[0] = p[0].max(45.00008);
+        }
+        merge_tiles(&mut mapped, vec![clipped, house(43, 7.0002, 7., None, false)], true);
+        assert_eq!(mapped.iter().map(|f| f.id).collect::<Vec<_>>(), [1, 43]);
+    }
+
+    #[test]
+    fn measured_height_and_storeys_survive_separate_refreshes() {
+        let mut current = house(2, 7., 12., None, true);
+        retain_dimensions(&mut current, &house(2, 7., 7., Some(2), false));
+        assert_eq!(current, house(2, 7., 12., Some(2), true));
+        let mut updated = house(2, 7., 10., Some(3), false);
+        retain_dimensions(&mut updated, &current);
+        assert_eq!(updated, house(2, 7., 12., Some(3), true));
+    }
+
+    #[test]
+    fn legacy_building_json_can_be_used_offline_and_requests_new_tags() {
+        let legacy = r#"{"format":3,"fetched_at":900,"detailed":true,"footprints":[{"id":2,"height":18.5,"ring":[]}]}"#;
+        let old = serde_json::from_str::<Cached>(legacy).unwrap().upgrade().unwrap();
+        assert_eq!(old.fetched_at, 0);
+        assert_eq!(old.footprints[0].height, 18.5);
+        assert_eq!(old.footprints[0].levels, None);
+    }
+
     #[test]
     fn old_outline_cache_is_regraded_without_overwriting_measured_height() {
         let entry = |format, detailed| Cached {
             format,
             detailed,
             fetched_at: 4,
-            footprints: vec![Footprint { id: 1, height: 18.5, ring: vec![[0., 0.], [0.001, 0.], [0.001, 0.00015], [0., 0.00015], [0., 0.]] }],
+            pending: vec![],
+            tile_count: 0,
+            footprints: vec![Footprint { id: 1, levels: None, measured: false, height: 18.5, ring: vec![[0., 0.], [0.001, 0.], [0.001, 0.00015], [0., 0.00015], [0., 0.]] }],
         };
         let old = entry(2, false).upgrade().unwrap();
         assert_eq!(old.format, FORMAT);

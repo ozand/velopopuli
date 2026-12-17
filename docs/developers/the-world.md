@@ -17,10 +17,10 @@ Map data never fails a ride. Offline, it falls back to what's cached, then to no
 
 Map data is cached per route in the store (see [Data and diagnostics](data-and-diagnostics.md)):
 
-- `buildings-<route id>`: footprints, refreshed after 180 days. If only outlines came back (no Overpass detail), they're refreshed after 14 days.
+- `buildings-<route id>`: footprints, refreshed after 180 days. Completed 20 km stretches survive a failed request. The next load after one hour retries outstanding stretches, rotating past a failing stretch. Tile outlines fill gaps. Matching uses the extent of the footprint because tile IDs differ from OSM IDs.
 - `scenery-<route id>`: everything else, refreshed after 180 days.
 
-Each cache carries a format number: `FORMAT` (buildings, now 2) and `SCENERY_FORMAT` (now 7) in `mapdata.rs`. **Bump the number whenever the parsed shape or its meaning changes**. Compatible older caches can still be used offline until a refresh succeeds. The route's own road tags have their own number, `WAY_TAGS` (now 9, in `world/surface.rs`). After an upgrade the app can refresh those tags on the next ride. It waits a day before retrying an unsuccessful request for the same version and keeps the remaining scenery.
+Each cache carries a format number: `FORMAT` (buildings, now 4) and `SCENERY_FORMAT` (now 7) in `mapdata.rs`. **Bump the number whenever the parsed shape or its meaning changes**. Compatible older caches can still be used offline until a refresh succeeds. The route's own road tags have their own number, `WAY_TAGS` (now 9, in `world/surface.rs`). After an upgrade the app can refresh those tags on the next ride. It waits a day before retrying an unsuccessful request for the same version and keeps the remaining scenery.
 
 Paved ground footprints clip line water in Road Ride while marked fords remain visible. A negative-layer river or stream without a bridge flag is excluded from new Shortbread scenery where it represents underground water.
 
@@ -79,7 +79,7 @@ Road Ride uses the same OSM way-detail request for bridge outlines, bridge ways,
 - Fit a bridge between the visible approach heights. Use this same grade for the rider, deck, markings and side structures. Keep the recorded training profile separate. Reserve clearance on lower streets and tram tracks crossing the span.
 - Where tram tracks occupy a narrow gap between aligned carriageways, extend the paving under the rails. Keep ballast on a separate reservation. At a road crossing the rail heads follow the pavement.
 - Compare a competing sidewalk or exit with the surface occupied by the recorded track. Prefer a connected through street on an ambiguous approach. Preserve confident runs on separate paths and departures onto mapped links.
-- For buildings, prefer measured heights and storeys. Use building type and a stable footprint-based estimate when needed. Building cache format 3 upgrades old tile estimates on read and preserves previously downloaded detailed heights.
+- For buildings, prefer measured heights and storeys. Use building type and a stable footprint-based estimate when needed. Building cache format 4 preserves mapped storeys and the source of the height. Formats 2 and 3 remain readable offline and request fresh tags on the next online load.
 
 ### Matching the route to the map
 
@@ -121,7 +121,7 @@ Lit and unlit parts come back separately (`ride_structures`).
 
 ## Buildings
 
-[`buildings.rs`](../../crates/core/src/world/buildings.rs) extrudes OpenStreetMap footprints within 350 m of the route into simple blocks standing on the terrain. Height comes from `height`, or `building:levels` × 3 m + 1 m, else a typical height for the building's kind (3 m for a shed, 6.5 m for a house, and so on), between 2.5 and 150 m. Underground buildings and canopies (`building=roof`) are left out. Nothing is placed within 5.5 m of the road, so a badly mapped footprint can't block it. A small footprint that is close to a rectangle gets a pitched roof with the ridge along its longer side; the rest are flat. Walls use a window texture, darker at the foot than at the eaves.
+[`buildings.rs`](../../crates/core/src/world/buildings.rs) extrudes OpenStreetMap footprints within 350 m of the route into simple blocks standing on the terrain. Height comes from `height`, or `building:levels` × 3 m + 1 m, else a typical height for the building's kind (3 m for a shed, 6.5 m for a house, and so on). The window count uses mapped levels independently of the height. When the tags imply less than 2 m per storey, the height determines the envelope and the windows use the usual 3 m spacing. Underground buildings and canopies (`building=roof`) are left out. Nothing is placed within 5.5 m of the road, so a badly mapped footprint can't block it. A small rectangular footprint without a measured height gets a pitched roof with the ridge along its longer side; the rest are flat. Walls use a window texture, darker at the foot than at the eaves.
 
 ## Trees
 

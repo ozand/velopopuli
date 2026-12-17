@@ -5,7 +5,7 @@
 
 use std::f64::consts::PI;
 
-use super::buildings::{leading_number, mapped_height, Footprint};
+use super::buildings::{leading_number, Footprint};
 use super::scenery::{Area, AreaKind, Crossing, Road, RoadKind, Waterway, WaterwayKind};
 use crate::gpx::Route;
 
@@ -374,7 +374,8 @@ pub fn parse_tile(bytes: &[u8], zoom: u32, tx: u32, ty: u32) -> Option<MapTile> 
                         Value::Text(value) => leading_number(value),
                         _ => None,
                     };
-                    let height = mapped_height(number("height"), number("building:levels").or_else(|| number("levels")));
+                    let height = number("height");
+                    let levels = number("building:levels").or_else(|| number("levels"));
                     for (k, ring) in rings(f.geometry)?.into_iter().enumerate() {
                         // Outer rings have positive area in tile coordinates; negative ones are courtyards.
                         let area = ring_area(&ring);
@@ -391,9 +392,7 @@ pub fn parse_tile(bytes: &[u8], zoom: u32, tx: u32, ty: u32) -> Option<MapTile> 
                         let id = ((tx as u64) << 40) ^ ((ty as u64) << 20) ^ ((index as u64) << 4) ^ k as u64;
                         let mut outline: Vec<[f64; 2]> = float(&ring).into_iter().map(to_lat_lon).collect();
                         outline.push(outline[0]);
-                        let mut footprint = Footprint { id, height: 0.0, ring: outline };
-                        footprint.height = height.unwrap_or_else(|| footprint.estimated_height());
-                        found.footprints.push(footprint);
+                        found.footprints.push(Footprint::from_osm(id, outline, height, levels, "yes"));
                     }
                 }
                 ("land" | "water_polygons", POLYGON) => {
@@ -549,7 +548,7 @@ mod tests {
         let mut tile = Vec::new();
         nested(&mut tile, 3, &layer);
         let buildings = parse_building_tile(&tile, MAP_ZOOM, 9904, 5112).unwrap();
-        assert_eq!(buildings.iter().map(|b| b.height).collect::<Vec<_>>(), [43.5, 25.]);
+        assert_eq!(buildings.iter().map(|b| (b.height, b.levels, b.measured)).collect::<Vec<_>>(), [(43.5, Some(8), true), (25., Some(8), false)]);
     }
 
     fn waterline(kind: &str, signed_layer: u8, tunnel: bool, bridge: bool) -> Vec<u8> {
