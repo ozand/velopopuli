@@ -329,12 +329,7 @@ impl World {
     /// Open paved ground near a chunk. Bridges deliberately have no mask, so water
     /// under a real deck is still visible.
     fn water_road_footprints(&self, cx: i32, cz: i32) -> Vec<[(f64, f64); 4]> {
-        let mut footprints: Vec<_> = self
-            .scene
-            .roads_in(cx, cz)
-            .filter(|s| !s.cap && pavement::profiled(s) && (s.casing || !s.kind.marked() || s.lanes == Some(1)))
-            .map(|s| s.corners)
-            .collect();
+        let mut footprints: Vec<_> = self.scene.roads_in(cx, cz).filter(|s| !s.cap && pavement::profiled(s) && (s.casing || !s.kind.marked() || s.lanes == Some(1))).map(|s| s.corners).collect();
         let r = &self.route;
         let x0 = cx as f64 * CHUNK;
         let z0 = cz as f64 * CHUNK;
@@ -582,8 +577,13 @@ impl World {
                     }
                 }
             }
-            for (height, amount) in h.iter_mut().zip(lower) {
-                *height -= amount;
+            for (k, amount) in lower.into_iter().enumerate() {
+                h[k] -= amount;
+                // Street and foundation grading can lower the bank after the water
+                // plane was settled. Re-anchor its dry edge to the final mesh.
+                if watery && !wet[k] {
+                    level[k] = level[k].min(h[k] - 0.3);
+                }
             }
         }
         let row = CELLS + 1;
