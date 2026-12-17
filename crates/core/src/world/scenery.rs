@@ -304,6 +304,8 @@ impl RoadStrip {
 
 /// What `Scene::beside_route` finds: the nearest point of the route's centre line.
 pub(super) struct Kerb {
+    pub segment: usize,
+    pub progress: f64,
     /// Distance from the centre line.
     pub d: f64,
     /// Half the route's road width there.
@@ -972,7 +974,7 @@ struct RouteRoad {
     marked: Vec<bool>,
     cycle_lanes: Vec<[Option<f64>; 2]>,
     sidewalks: Vec<[Option<super::Sidewalk>; 2]>,
-    two_lane: Vec<bool>,
+    placement_lanes: Vec<Option<u8>>,
     trails: Vec<Option<super::surface::Trail>>,
 }
 
@@ -1011,7 +1013,7 @@ fn route_road(route: &Route, beside: &Beside, kinds: &[Option<RoadKind>], mapped
     // Mapped tags, on the stretches of road that run along the route (not ones crossing it).
     let mut cycle_lanes = vec![[None; 2]; route.n];
     let mut sidewalks = vec![[None; 2]; route.n];
-    let mut two_lane = vec![false; route.n];
+    let mut placement_lanes = vec![None; route.n];
     let mut explicit_markings = vec![None; route.n];
     let mut path_width: Vec<bool> = kinds.iter().map(|kind| kind.is_some_and(|k| k.is_path() || k == RoadKind::Track)).collect();
     let mut best = vec![f64::INFINITY; route.n];
@@ -1055,7 +1057,7 @@ fn route_road(route: &Route, beside: &Beside, kinds: &[Option<RoadKind>], mapped
                 // A GPS line already riding near the edge must not receive another lane shift.
                 let centred = d <= (widths[i] * 0.18).min(1.2);
                 let mut walks = street.filter(|_| centred).map_or([None; 2], |s| s.sidewalks);
-                two_lane[i] = centred && street.is_some_and(|s| s.two_way_two_lane) && !matches!(way.bicycle, Some(super::BicycleAccess::Prohibited | super::BicycleAccess::UseSidepath));
+                placement_lanes[i] = street.filter(|_| centred && !matches!(way.bicycle, Some(super::BicycleAccess::Prohibited | super::BicycleAccess::UseSidepath))).and_then(|s| s.placement_lanes());
                 let (a, b) = (i.saturating_sub(1), (i + 1).min(route.n - 1));
                 if (route.x[b] - route.x[a]) * (w[1].0 - w[0].0) + (route.z[b] - route.z[a]) * (w[1].1 - w[0].1) < 0.0 {
                     lanes.swap(0, 1);
@@ -1115,7 +1117,7 @@ fn route_road(route: &Route, beside: &Beside, kinds: &[Option<RoadKind>], mapped
             *marked = value;
         }
     }
-    RouteRoad { surfaces, widths, marked, cycle_lanes, sidewalks, two_lane, trails }
+    RouteRoad { surfaces, widths, marked, cycle_lanes, sidewalks, placement_lanes, trails }
 }
 
 impl Scene {
@@ -1220,10 +1222,10 @@ impl Scene {
         for (i, roundabout) in roundabout.into_iter().enumerate() {
             if roundabout {
                 road.marked[i] = false;
-                road.two_lane[i] = false;
+                road.placement_lanes[i] = None;
             }
         }
-        let eligible: Vec<_> = (0..route.n).map(|i| road.two_lane[i] && scene.kinds[i] == OPEN && road.trails[i].is_none()).collect();
+        let eligible: Vec<_> = (0..route.n).map(|i| road.placement_lanes[i].is_some() && scene.kinds[i] == OPEN && road.trails[i].is_none()).collect();
         scene.rider_offsets = vec![0.0; route.n];
         for (from, to, on) in super::surface::runs(&eligible) {
             if !on {
@@ -1232,7 +1234,10 @@ impl Scene {
             for i in from..to {
                 let entry = if from == 0 { 1.0 } else { (i - from) as f64 * route.step / 12.0 };
                 let exit = if to == route.n { 1.0 } else { (to - i - 1) as f64 * route.step / 12.0 };
-                scene.rider_offsets[i] = road.widths[i] * 0.25 * entry.min(exit).min(1.0);
+                if let Some(lanes) = road.placement_lanes[i] {
+                    let half_lane = road.widths[i] / (2.0 * f64::from(lanes));
+                    scene.rider_offsets[i] = (road.widths[i] * 0.5 - half_lane) * entry.min(exit).min(1.0);
+                }
             }
         }
         scene.sidewalks = road.sidewalks;
@@ -1376,7 +1381,7 @@ impl Scene {
             let len = length(i);
             let ends = (along, along + len);
             along += len;
-            if same[i] {
+            if same[i] && !(self.road_ride && super::pavement::profile_kind(kind)) {
                 continue;
             }
             let (na, nb) = (side(i), side(i + 1));
@@ -1484,7 +1489,7 @@ impl Scene {
             if best.as_ref().is_none_or(|b| d < b.d) {
                 let width = |j: usize| self.widths.get(j).copied().unwrap_or(super::ROAD_WIDTH);
                 let half = (width(k) + (width(k + 1) - width(k)) * t) / 2.0;
-                best = Some(Kerb { d, half, level: route.ele[k] as f64 + (route.ele[k + 1] as f64 - route.ele[k] as f64) * t, foot, heading: (dx / len, dz / len) });
+                best = Some(Kerb { segment: k, progress: t, d, half, level: route.ele[k] as f64 + (route.ele[k + 1] as f64 - route.ele[k] as f64) * t, foot, heading: (dx / len, dz / len) });
             }
         }
         best

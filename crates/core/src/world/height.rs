@@ -108,6 +108,7 @@ pub struct HeightField {
     route: Arc<Route>,
     dem: Option<Dem>,
     dem_offset: f64,
+    settled_roads: bool,
     /// Route sample indices bucketed on a fine grid, for nearest-road queries.
     grid: HashMap<(i32, i32), Vec<u32>>,
     /// (sum of elevation, count) of route samples on a coarse grid.
@@ -167,7 +168,7 @@ impl HeightField {
                 _ => 0.0,
             })
             .collect();
-        Self { route, dem, dem_offset, grid, coarse, lattice: Mutex::new(HashMap::new()), mean_ele, kinds, shape, grounds: None }
+        Self { route, dem, dem_offset, settled_roads: false, grid, coarse, lattice: Mutex::new(HashMap::new()), mean_ele, kinds, shape, grounds: None }
     }
 
     pub fn kinds(&self) -> &[u8] {
@@ -218,7 +219,15 @@ impl HeightField {
         let (lx, lz) = (cell(x, CHUNK), cell(z, CHUNK));
         let (u, v) = (x / CHUNK - lx as f64, z / CHUNK - lz as f64);
         let base = (self.regional(lx, lz) * (1.0 - u) + self.regional(lx + 1, lz) * u) * (1.0 - v) + (self.regional(lx, lz + 1) * (1.0 - u) + self.regional(lx + 1, lz + 1) * u) * v;
+        if self.settled_roads {
+            // With no DEM, the measured route is the only broad elevation evidence.
+            return base + rough * 0.4;
+        }
         base + fbm(x / 420.0, z / 420.0) * 70.0 + fbm(x / 90.0 + 40.0, z / 90.0) * 12.0 + rough * 1.5
+    }
+
+    pub(super) fn settle_roads(&mut self, road_ride: bool) {
+        self.settled_roads = road_ride;
     }
 
     /// Terrain before imposing a ride or road surface, without small procedural ripples.

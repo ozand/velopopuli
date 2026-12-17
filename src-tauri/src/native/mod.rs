@@ -20,8 +20,8 @@ use serde::Deserialize;
 use tauri::{AppHandle, Manager};
 use velopopuli_core::ride::{RideEngine, RivalKind};
 use velopopuli_core::world::{
-    barrier_model, sprite_frame, surface_runs, tree_model, GridMesh, Surface, World, BARRIER_LOOKS, FORD, LAYOUT, PLAIN_ASPHALT, SINGLETRACK, SPRITES_FROM, TIMBER, TRACK, TREE_FLOATS, TREE_KINDS,
-    UNMARKED,
+    barrier_model, sprite_frame, surface_runs, tree_model, GridMesh, Surface, World, BARRIER_LOOKS, FORD, LAYOUT, PLAIN_ASPHALT, ROAD_ON_MAP, SINGLETRACK, SPRITES_FROM, TIMBER, TRACK, TREE_FLOATS,
+    TREE_KINDS, UNMARKED,
 };
 use wgpu::util::DeviceExt;
 
@@ -888,7 +888,11 @@ impl Renderer {
                 shown = if distance >= total { shown.min(total) } else { shown.rem_euclid(total) };
             }
             crank += cadence / 60.0 * dt;
-            let p = sample(&route, shown);
+            let (station, t) = sample_station(&route, shown);
+            let mut p = sample(&route, shown);
+            p.ele += world.rider_lift(station) * (1.0 - t) + world.rider_lift(station + 1) * t;
+            // Rider placement uses +x for its left side when travelling towards +z.
+            let lane = -(world.rider_offset(station) * (1.0 - t) + world.rider_offset(station + 1) * t);
             clock = (clock + dt) % 600.0;
             if look.precipitation > 0.5 {
                 let fall = if look.precipitation > 1.5 { 1.2 } else { 14.0 };
@@ -1010,11 +1014,6 @@ impl Renderer {
             let proj = perspective(58f32.to_radians(), aspect, 0.5, 20000.0);
             let view_proj = mul(&proj, &view_m);
             let sun = norm([look.sun_dir[0] as f64, look.sun_dir[1] as f64, look.sun_dir[2] as f64]);
-            let station = (shown / route.step).clamp(0.0, (route.n - 1) as f64);
-            let i = (station as usize).min(route.n - 2);
-            let t = station - i as f64;
-            // Rider placement uses +x for its left side when travelling towards +z.
-            let lane = -(world.rider_offset(i) * (1.0 - t) + world.rider_offset(i + 1) * t);
             let lamp_at = rel([p.x + p.heading.cos() * lane + p.heading.sin() * 6.0, p.ele + 3.0, p.z - p.heading.sin() * lane + p.heading.cos() * 6.0]);
             let g = Globals {
                 view_proj,
@@ -1069,7 +1068,9 @@ impl Renderer {
                 // Kept on the road where it is narrow.
                 let room = (world.half_width(((*d / route.step) as usize).min(route.n - 1)) - 0.6).max(0.4);
                 let lane = lane.signum() * lane.abs().min(room);
-                let q = sample(&route, *d);
+                let (station, t) = sample_station(&route, *d);
+                let mut q = sample(&route, *d);
+                q.ele += world.rider_lift(station) * (1.0 - t) + world.rider_lift(station + 1) * t;
                 let ghost = *kind == RivalKind::Ghost;
                 let rgb = [((color >> 16) & 255) as f32 / 255.0, ((color >> 8) & 255) as f32 / 255.0, (color & 255) as f32 / 255.0].map(|c| c.powf(2.2));
                 slots.push(Draw {
@@ -1466,7 +1467,11 @@ impl SceneMeshes {
         let per_sample = ((section - 1) * 6) as u32;
         let road_runs = surface_runs(&road.looks)
             .into_iter()
-            .map(|(from, to, look)| {
+            .filter_map(|(from, to, look)| {
+                let end = to.min(n - 1);
+                if look == ROAD_ON_MAP || from >= end {
+                    return None;
+                }
                 let texture = match Surface::ALL.get(look as usize) {
                     _ if look == UNMARKED => "road_lane",
                     _ if look == PLAIN_ASPHALT => "road_plain",
@@ -1480,7 +1485,7 @@ impl SceneMeshes {
                     Some(Surface::Dirt) => "road_dirt",
                     _ => "road",
                 };
-                (from as u32 * per_sample, (to.min(n - 1).saturating_sub(from)) as u32 * per_sample, texture)
+                Some((from as u32 * per_sample, (end - from) as u32 * per_sample, texture))
             })
             .collect();
         let s = world.structures();
@@ -1505,11 +1510,15 @@ struct Pos {
     heading: f64,
 }
 
-/// A point along the route, as the page's `sampleAt` gives it.
-fn sample(route: &velopopuli_core::gpx::Route, dist: f64) -> Pos {
+fn sample_station(route: &velopopuli_core::gpx::Route, dist: f64) -> (usize, f64) {
     let f = (dist / route.step).clamp(0.0, (route.n - 1) as f64);
     let i = (f.floor() as usize).min(route.n - 2);
-    let t = f - i as f64;
+    (i, f - i as f64)
+}
+
+/// A point along the route, as the page's `sampleAt` gives it.
+fn sample(route: &velopopuli_core::gpx::Route, dist: f64) -> Pos {
+    let (i, t) = sample_station(route, dist);
     let lerp = |a: f64, b: f64| a + (b - a) * t;
     // On a smooth curve through the samples, as the page's `sampleAt` does it, so a tight bend
     // is ridden round rather than in a kink at every sample.

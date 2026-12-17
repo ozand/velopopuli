@@ -104,6 +104,7 @@ export function Ride({ request, onExit, onDevices, onFinish }: Props): React.JSX
           bank: data.byteLength >= n * 64 ? block(7) : new Float64Array(n),
           dip: data.byteLength >= n * 72 ? block(8) : new Float64Array(n),
           riderOffset: data.byteLength >= n * 80 ? block(9) : new Float64Array(n),
+          riderLift: data.byteLength >= n * 88 ? block(10) : new Float64Array(n),
           climbs: started.climbs
         }
         const canvas = canvasRef.current!

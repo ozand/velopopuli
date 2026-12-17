@@ -12,6 +12,7 @@ mod height;
 mod landmarks;
 mod mesh;
 mod mvt;
+mod pavement;
 mod profiles;
 mod road_match;
 mod roads;
@@ -59,6 +60,8 @@ const FAR_INNER: f64 = 1050.0;
 pub const VIEW_CHUNKS: i32 = 6;
 pub const ROAD_WIDTH: f64 = 6.5;
 pub const ROAD_LIFT: f64 = 0.07;
+/// The mapped pavement is visible here, so the route ribbon is omitted.
+pub const ROAD_ON_MAP: u8 = 255;
 /// Spots tried per chunk for trees outside mapped forest (woods where there is no map; a
 /// quarter of them as trees in fields and hedges where there is).
 const TREES_PER_CHUNK: i32 = 180;
@@ -126,6 +129,9 @@ pub struct World {
     tree_line: f64,
     road_ride: bool,
     road_profiles: Vec<Vec<f64>>,
+    junctions: pavement::Junctions,
+    ride_pavement: Vec<Option<f64>>,
+    mapped_intervals: Vec<bool>,
     left_traffic: bool,
     /// A velodrome round the route, when the route is a built-in track.
     pub venue: Option<Venue>,
@@ -181,7 +187,20 @@ impl World {
         // Rough alpine tree line, falling with latitude.
         let tree_line = (3600.0 - route.lat0.abs() * 38.0).max(600.0);
         let field = HeightField::new(route.clone(), dem, dem_offset);
-        Self { route, field, buildings: Buildings::default(), scene: Scene::default(), tree_line, road_ride: false, road_profiles: Vec::new(), left_traffic: false, venue: None }
+        Self {
+            route,
+            field,
+            buildings: Buildings::default(),
+            scene: Scene::default(),
+            tree_line,
+            road_ride: false,
+            road_profiles: Vec::new(),
+            junctions: Default::default(),
+            ride_pavement: Vec::new(),
+            mapped_intervals: Vec::new(),
+            left_traffic: false,
+            venue: None,
+        }
     }
 
     /// A world with OpenStreetMap scenery (forests, water, bridges, tunnels) and buildings.
@@ -194,14 +213,34 @@ impl World {
         let Some(scenery) = scenery else { return Self::new(route, dem, dem_offset).with_road_ride(road_ride).with_buildings(footprints) };
         let mut scene = Scene::for_course(&route, scenery, road_ride);
         let tree_line = (3600.0 - route.lat0.abs() * 38.0).max(600.0);
-        let field = HeightField::with_kinds(route.clone(), dem, dem_offset, scene.kinds.clone());
+        let mut field = HeightField::with_kinds(route.clone(), dem, dem_offset, scene.kinds.clone());
+        field.settle_roads(road_ride);
+        let junction_points: Vec<_> = scene.profile_lines.iter().flat_map(|line| line.first().into_iter().chain(line.last()).copied()).collect();
         let road_profiles =
             std::mem::take(&mut scene.profile_lines).into_iter().map(|line| profiles::corridor_profile(&line, profiles::NEARBY_PROFILE_RADIUS, |x, z| field.roadbed_ground(x, z))).collect();
-        Self { route, field, buildings: Buildings::default(), scene, tree_line, road_ride, road_profiles, left_traffic: false, venue: None }.with_buildings(footprints)
+        let mut world = Self {
+            route,
+            field,
+            buildings: Buildings::default(),
+            scene,
+            tree_line,
+            road_ride,
+            road_profiles,
+            junctions: Default::default(),
+            ride_pavement: Vec::new(),
+            mapped_intervals: Vec::new(),
+            left_traffic: false,
+            venue: None,
+        };
+        world.junctions = world.find_junctions(junction_points);
+        world.ride_pavement = world.ride_pavement();
+        world.mapped_intervals = world.mapped_intervals();
+        world.with_buildings(footprints)
     }
 
     pub fn with_road_ride(mut self, road_ride: bool) -> Self {
         self.road_ride = road_ride;
+        self.field.settle_roads(road_ride);
         self
     }
 
@@ -212,7 +251,8 @@ impl World {
 
     /// Visual lateral offset in metres, positive to the rider's right.
     pub fn rider_offset(&self, sample: usize) -> f64 {
-        let offset = self.scene.rider_offsets.get(sample).copied().unwrap_or(0.0);
+        let base = self.scene.rider_offsets.get(sample).copied().unwrap_or(0.0);
+        let offset = if base == 0.0 { 0.0 } else { base * self.pavement_half(sample) / self.half_width(sample) };
         if self.left_traffic {
             -offset
         } else {
@@ -328,12 +368,13 @@ impl World {
         let mut level = vec![f64::INFINITY; pad * pad];
         // Under a road the ground loses its fine unevenness, or the road would ripple with it.
         let mut roughness = vec![1.0f64; pad * pad];
+        let mut pavement_ceiling = vec![f64::INFINITY; pad * pad];
         for strip in scene.roads_in(cx, cz) {
             let reach = strip.half + scenery::CALM_TO;
             let paved = watery && !strip.cap && !strip.casing && matches!(strip.kind, RoadKind::Service | RoadKind::Minor | RoadKind::Main | RoadKind::Major);
             let dry_edge = strip.half + cell * std::f64::consts::SQRT_2;
             let shore_edge = dry_edge + cell * 0.5;
-            let bounds = if paved { reach.max(shore_edge) } else { reach };
+            let bounds = if paved || pavement::profiled(strip) { reach.max(shore_edge) } else { reach };
             let span = |a: f64, b: f64, origin: f64| {
                 ((((a.min(b) - bounds - origin) / cell).ceil() + m as f64).max(0.0) as usize, ((((a.max(b) + bounds - origin) / cell).floor() + m as f64 + 1.0).max(0.0) as usize).min(pad))
             };
@@ -346,6 +387,13 @@ impl World {
                     let d = scenery::to_segment(at, strip.a, strip.b);
                     let k = j * pad + i;
                     roughness[k] = roughness[k].min(smoothstep(strip.half + scenery::CALM_FROM, reach, d));
+                    // A lattice vertex can feed a triangle up to one cell diagonal away
+                    // from the street. Keep its ground below the independently fitted pavement.
+                    if d < dry_edge && pavement::profiled(strip) && !strip.casing {
+                        if let Some(y) = self.road_top(strip, at) {
+                            pavement_ceiling[k] = pavement_ceiling[k].min(y - 0.20);
+                        }
+                    }
                     if paved {
                         // Keep every terrain triangle under the carriageway dry. Stop at the
                         // mapped segment ends so the approaches do not cover a bridge's span.
@@ -454,6 +502,9 @@ impl World {
                 }
             }
         }
+        for (height, ceiling) in h.iter_mut().zip(pavement_ceiling) {
+            *height = height.min(ceiling);
+        }
         let row = CELLS + 1;
         let mut mesh = GridMesh {
             positions: Vec::with_capacity(row * row * 3),
@@ -538,8 +589,31 @@ impl World {
         }
 
         // The rest of the road network.
-        let beside_route = |p: (f64, f64)| scene.beside_route(&self.route, p);
-        let ground = roads::Ground { x0, z0, cell, m, pad, h: &h, normals: &mesh.normals, wet: &wet, trench: &trench, route: &beside_route, road_ride: self.road_ride };
+        let beside_route = |p: (f64, f64)| {
+            let mut kerb = scene.beside_route(&self.route, p)?;
+            if self.road_follows_map(kerb.segment) {
+                return None;
+            }
+            kerb.level += self.rider_lift(kerb.segment) * (1.0 - kerb.progress) + self.rider_lift(kerb.segment + 1) * kerb.progress;
+            Some(kerb)
+        };
+        let profile = |s: &scenery::RoadStrip, p| self.road_top(s, p);
+        let covered_edge = |s: &scenery::RoadStrip, p| self.covered_road_edge(s, p);
+        let ground = roads::Ground {
+            x0,
+            z0,
+            cell,
+            m,
+            pad,
+            h: &h,
+            normals: &mesh.normals,
+            wet: &wet,
+            trench: &trench,
+            route: &beside_route,
+            road_ride: self.road_ride,
+            profile: &profile,
+            covered_edge: &covered_edge,
+        };
         let mut laid = TriMesh::default();
         for strip in scene.roads_in(cx, cz) {
             ground.lay(&mut laid, strip);
@@ -838,6 +912,7 @@ impl World {
         let venue = self.venue.as_ref();
         let looks = (0..n)
             .map(|i| match self.scene.surfaces.get(i) {
+                _ if self.road_follows_map(i) => ROAD_ON_MAP,
                 _ if venue.is_some() => TRACK,
                 _ if self.timber(i) => TIMBER,
                 // Stones under the water, from a sample before the crossing to one after.
@@ -899,6 +974,7 @@ impl World {
                 mesh.positions.extend_from_slice(&[
                     (r.x[i] + tz * offset) as f32,
                     (r.ele[i] as f64
+                        + self.rider_lift(i)
                         + ROAD_LIFT
                         + berm
                         + if slim {
@@ -937,7 +1013,14 @@ mod ground_profile_tests {
         // Hold the profile level against the naturally uneven terrain and check the rendered mesh.
         world.road_profiles[0].fill(102.0);
         let mesh = world.chunk(0, 0);
-        let strip: Vec<_> = mesh.roads.positions.chunks_exact(3).filter(|p| (p[0] - 80.0).abs() <= 4.0 && (20.0..140.0).contains(&p[2])).collect();
+        let strip: Vec<_> = mesh
+            .roads
+            .positions
+            .chunks_exact(3)
+            .zip(mesh.roads.normals.chunks_exact(3))
+            .filter(|(p, normal)| (p[0] - 80.0).abs() <= 4.0 && (20.0..140.0).contains(&p[2]) && normal[1] > 0.9)
+            .map(|(p, _)| p)
+            .collect();
         assert!(strip.len() > 20);
         assert!(strip.iter().all(|p| (p[1] - 102.05).abs() < 0.06));
     }

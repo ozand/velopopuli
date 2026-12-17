@@ -200,8 +200,17 @@ pub struct StreetDetail {
     /// Number of lanes used for nearby road paint. One suppresses dividers on unmarked roads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adjacent_lanes: Option<u8>,
+    /// Total traffic lanes on a known two-way street, independent of divider paint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traffic_lanes: Option<u8>,
     /// Sidewalks attached to the left and right edges in OSM way direction.
     pub sidewalks: [Option<Sidewalk>; 2],
+}
+
+impl StreetDetail {
+    pub(super) fn placement_lanes(self) -> Option<u8> {
+        self.traffic_lanes.filter(|count| (2..=8).contains(count)).or_else(|| self.two_way_two_lane.then_some(2))
+    }
 }
 
 /// A mapped road near the route and what its tags say, as `[lat, lon]` points.
@@ -232,7 +241,7 @@ pub struct MappedWay {
 
 /// Version of what `MappedWay` holds, and of the boundaries asked for with them; caches from
 /// older versions are fetched again.
-pub const WAY_TAGS: u32 = 8;
+pub const WAY_TAGS: u32 = 9;
 
 /// Usual carriageway width in metres for an OpenStreetMap `highway` class.
 pub fn highway_width(highway: &str) -> Option<f64> {
@@ -355,12 +364,23 @@ fn street_detail<'a>(tag: impl Fn(&str) -> Option<&'a str>, highway: &str) -> Op
         return None;
     }
     let two_way = matches!(tag("oneway"), None | Some("no" | "0" | "false")) && !matches!(tag("junction"), Some("roundabout" | "circular"));
-    let two_way_two_lane = ordinary_road
-        && two_way
-        && tag("lanes") == Some("2")
-        && !["lanes:forward", "lanes:backward"].into_iter().any(|key| tag(key).is_some_and(|count| count != "1"))
-        && tag("lanes:both_ways").is_none_or(|count| count == "0");
-    let adjacent_lanes = if tag("lane_markings") == Some("no") { Some(1) } else { tag("lanes").and_then(|value| value.trim().parse::<u8>().ok()).filter(|lanes| (1..=8).contains(lanes)) };
+    let lane_count = tag("lanes").and_then(|value| value.trim().parse::<u8>().ok()).filter(|lanes| (1..=8).contains(lanes));
+    let traffic_lanes = lane_count.filter(|&count| ordinary_road && two_way && count >= 2).and_then(|count| {
+        let count_tag = |key| tag(key).map(|value| value.trim().parse::<u8>().ok());
+        let center = count_tag("lanes:both_ways").unwrap_or(Some(0))?;
+        let directional = count.checked_sub(center)?;
+        let forward = count_tag("lanes:forward");
+        let backward = count_tag("lanes:backward");
+        let known_two_directions = match (forward, backward) {
+            (Some(Some(a)), Some(Some(b))) => a > 0 && b > 0 && a.checked_add(b) == Some(directional),
+            (None, None) => center == 0 && directional.is_multiple_of(2),
+            (Some(Some(n)), None) | (None, Some(Some(n))) => n > 0 && n < directional,
+            _ => false,
+        };
+        known_two_directions.then_some(count)
+    });
+    let two_way_two_lane = traffic_lanes == Some(2);
+    let adjacent_lanes = if tag("lane_markings") == Some("no") { Some(1) } else { lane_count };
     let markings = match tag("lane_markings") {
         Some("yes") if two_way_two_lane => Some(true),
         Some("no") => Some(false),
@@ -383,7 +403,13 @@ fn street_detail<'a>(tag: impl Fn(&str) -> Option<&'a str>, highway: &str) -> Op
         sidewalk("sidewalk:left", "sidewalk:left:width", "sidewalk:left:kerb", matches!(tag("sidewalk"), Some("left" | "both"))),
         sidewalk("sidewalk:right", "sidewalk:right:width", "sidewalk:right:kerb", matches!(tag("sidewalk"), Some("right" | "both"))),
     ];
-    (two_way_two_lane || markings.is_some() || adjacent_lanes.is_some() || sidewalks.iter().any(Option::is_some)).then_some(StreetDetail { markings, two_way_two_lane, adjacent_lanes, sidewalks })
+    (traffic_lanes.is_some() || markings.is_some() || adjacent_lanes.is_some() || sidewalks.iter().any(Option::is_some)).then_some(StreetDetail {
+        markings,
+        two_way_two_lane,
+        adjacent_lanes,
+        traffic_lanes,
+        sidewalks,
+    })
 }
 
 /// Roads and their tags from an Overpass reply produced with `out tags geom`.
@@ -541,8 +567,48 @@ mod tests {
     }
 
     #[test]
-    fn older_street_detail_defaults_to_unknown_adjacent_lanes() {
+    fn separates_two_way_traffic_lanes_from_paint_and_one_way_roads() {
+        let four_lane = street_detail(
+            |key| match key {
+                "lanes" => Some("4"),
+                "lane_markings" => Some("no"),
+                _ => None,
+            },
+            "unclassified",
+        )
+        .unwrap();
+        assert_eq!(four_lane.adjacent_lanes, Some(1));
+        assert_eq!(four_lane.placement_lanes(), Some(4));
+
+        let one_way = street_detail(
+            |key| match key {
+                "lanes" => Some("4"),
+                "oneway" => Some("yes"),
+                _ => None,
+            },
+            "secondary",
+        )
+        .unwrap();
+        assert_eq!(one_way.adjacent_lanes, Some(4));
+        assert_eq!(one_way.placement_lanes(), None);
+
+        let asymmetric = |key: &str| match key {
+            "lanes" => Some("3"),
+            "lanes:forward" => Some("2"),
+            "lanes:backward" => Some("1"),
+            _ => None,
+        };
+        assert_eq!(street_detail(asymmetric, "primary").unwrap().placement_lanes(), Some(3));
+        assert_eq!(street_detail(|k| (k == "lanes").then_some("3"), "primary").unwrap().placement_lanes(), None);
+    }
+
+    #[test]
+    fn older_street_detail_preserves_two_lane_placement_and_defaults_to_unknown() {
         let cached: StreetDetail = serde_json::from_str(r#"{"markings":false,"two_way_two_lane":false,"sidewalks":[null,null]}"#).unwrap();
         assert_eq!(cached.adjacent_lanes, None);
+        assert_eq!(cached.traffic_lanes, None);
+        assert_eq!(cached.placement_lanes(), None);
+        let old_two_way = StreetDetail { two_way_two_lane: true, ..cached };
+        assert_eq!(old_two_way.placement_lanes(), Some(2));
     }
 }

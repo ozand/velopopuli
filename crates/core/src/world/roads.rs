@@ -1,7 +1,6 @@
-//! Lays the roads, paths and railways around the route onto the terrain. Each
-//! piece is cut along the terrain mesh's own triangles, so it lies exactly on
-//! the ground however that folds, rather than floating over dips or cutting
-//! through rises.
+//! Lays the roads, paths and railways around the route. Terrain triangles define
+//! the chunk and water boundaries. Profiled pavement uses its own grade within
+//! those boundaries, with a supporting edge wherever terrain falls away.
 
 use super::height::smoothstep;
 use super::mesh::TriMesh;
@@ -20,6 +19,8 @@ const LANE_PANEL_INSET: f64 = 8.0 / 128.0;
 /// Metres of road per repeat of the texture, which is one dash of centre line and the gap after it.
 const DASH_PERIOD: f64 = 12.0;
 const STEEL: [f64; 3] = [0.20, 0.19, 0.19];
+/// Dark edge of paved roadbed, already in linear colour space.
+const ROADBED: [f32; 3] = [0.088, 0.077, 0.065];
 /// Road paint.
 const PAINT: [f64; 3] = [0.91, 0.91, 0.89];
 /// Where a road meets the route it is cut into slices this long, so that it can be shaped to the junction.
@@ -37,6 +38,12 @@ const CAP_SIDES: usize = 12;
 /// A corner of a piece of road: position in metres, then texture coordinates.
 type Point = [f64; 4];
 
+struct Grade<'a> {
+    strip: &'a RoadStrip,
+    normal: [f64; 3],
+    support: bool,
+}
+
 /// A chunk's ground as built: heights on its padded grid, normals on its own vertices.
 pub(super) struct Ground<'a> {
     pub x0: f64,
@@ -51,6 +58,10 @@ pub(super) struct Ground<'a> {
     pub trench: &'a [bool],
     /// For a point: the nearest point of the route's centre line, where the route is on the ground nearby.
     pub route: &'a dyn Fn((f64, f64)) -> Option<Kerb>,
+    /// Surface elevation (including road lift) on a profiled pavement strip.
+    pub profile: &'a dyn Fn(&RoadStrip, (f64, f64)) -> Option<f64>,
+    /// A separate paved strip also covers this edge at a same-level joint.
+    pub covered_edge: &'a dyn Fn(&RoadStrip, (f64, f64)) -> bool,
     pub road_ride: bool,
 }
 
@@ -79,8 +90,21 @@ fn lane_panel(lanes: Option<u8>) -> Option<(f64, f64)> {
 }
 
 impl Ground<'_> {
+    fn grade<'s>(&self, strip: &'s RoadStrip) -> Option<Grade<'s>> {
+        let start = (self.profile)(strip, strip.a).filter(|height| height.is_finite())?;
+        let end = (self.profile)(strip, strip.b).filter(|height| height.is_finite())?;
+        let (dx, dz) = (strip.b.0 - strip.a.0, strip.b.1 - strip.a.1);
+        let length = dx.hypot(dz);
+        let slope = if length > 1e-6 { (end - start) / length } else { 0.0 };
+        let norm = (1.0 + slope * slope).sqrt();
+        let normal = [-slope * dx / length.max(1e-6) / norm, 1.0 / norm, -slope * dz / length.max(1e-6) / norm];
+        let outside = strip.casing || !(strip.kind.marked() && strip.lanes != Some(1));
+        Some(Grade { strip, normal, support: outside && !strip.cap && !strip.steel })
+    }
+
     /// Adds the part of `strip` that lies in this chunk to `mesh`.
     pub fn lay(&self, mesh: &mut TriMesh, strip: &RoadStrip) {
+        let grade = self.grade(strip);
         let panel = lane_panel(strip.lanes);
         let marked = (strip.kind.marked() || panel.is_some()) && !strip.casing && !strip.cap;
         let surface = if strip.steel {
@@ -119,12 +143,12 @@ impl Ground<'_> {
                 })
                 .collect();
             return match strip.joins.then(|| (self.route)(strip.a)).flatten() {
-                Some(kerb) => self.lay_beside(mesh, &round, strip.a, (0.0, 0.0), strip.half, &kerb, surface),
-                None => self.drape(mesh, &round, colour, false),
+                Some(kerb) => self.lay_beside(mesh, &round, strip.a, (0.0, 0.0), strip.half, &kerb, surface, grade.as_ref()),
+                None => self.drape(mesh, &round, colour, false, grade.as_ref()),
             };
         }
         if !strip.joins {
-            return self.drape(mesh, &piece(0.0, 1.0), colour, false);
+            return self.drape(mesh, &piece(0.0, 1.0), colour, false, grade.as_ref());
         }
         // Near the route: in short slices, each cut to fit against the route's own tarmac.
         let length = (strip.b.0 - strip.a.0).hypot(strip.b.1 - strip.a.1).max(1e-9);
@@ -143,19 +167,19 @@ impl Ground<'_> {
                     if strip.casing && (overlaps || mouth) {
                         // No edge line of its own where it merges with the route.
                     } else if marked && (overlaps || mouth) {
-                        self.lay_beside(mesh, &plain, middle, heading, strip.half, &kerb, strip.kind.colour().map(|v| v.powf(2.2) as f32))
+                        self.lay_beside(mesh, &plain, middle, heading, strip.half, &kerb, strip.kind.colour().map(|v| v.powf(2.2) as f32), grade.as_ref())
                     } else {
-                        self.lay_beside(mesh, &slice, middle, heading, strip.half, &kerb, colour)
+                        self.lay_beside(mesh, &slice, middle, heading, strip.half, &kerb, colour, grade.as_ref())
                     }
                 }
-                None => self.drape(mesh, &slice, colour, true),
+                None => self.drape(mesh, &slice, colour, true, grade.as_ref()),
             }
         }
     }
 
     /// Lays a piece of road that is near the route, leaving out what would lie on the route's own tarmac.
     /// `middle` is the piece's centre and `heading` its direction (zero for a round patch).
-    fn lay_beside(&self, mesh: &mut TriMesh, polygon: &[Point], middle: (f64, f64), heading: (f64, f64), half: f64, kerb: &Kerb, colour: [f32; 3]) {
+    fn lay_beside(&self, mesh: &mut TriMesh, polygon: &[Point], middle: (f64, f64), heading: (f64, f64), half: f64, kerb: &Kerb, colour: [f32; 3], grade: Option<&Grade<'_>>) {
         let edge = kerb.half;
         // A road that runs alongside — a fork, the arc of a roundabout the route follows, the same road
         // mapped a little to one side — stops at the route's edge line. One that meets or crosses it
@@ -171,12 +195,41 @@ impl Ground<'_> {
         let mut kept = Vec::with_capacity(polygon.len() + 2);
         cut(polygon, |p| (p[0] - kerb.foot.0) * out.0 + (p[1] - kerb.foot.1) * out.1 - limit, &mut kept);
         if kept.len() >= 3 {
-            self.drape(mesh, &kept, colour, true);
+            self.drape(mesh, &kept, colour, true, grade);
         }
     }
 
-    /// Lays a convex piece of road onto the ground, cut along the terrain's triangles.
-    fn drape(&self, mesh: &mut TriMesh, polygon: &[Point], colour: [f32; 3], shaped: bool) {
+    /// Follow the profile at original outer edges and close any gap down to the roadbed.
+    fn support_edge(&self, mesh: &mut TriMesh, strip: &RoadStrip, a: [f64; 3], b: [f64; 3], ground_a: f64, ground_b: f64) {
+        if a[1] - ground_a <= 0.015 && b[1] - ground_b <= 0.015 {
+            return;
+        }
+        let midpoint = ((a[0] + b[0]) * 0.5, (a[2] + b[2]) * 0.5);
+        let on_side = |p: [f64; 3], u: (f64, f64), v: (f64, f64)| {
+            let (dx, dz) = (v.0 - u.0, v.1 - u.1);
+            let area = (p[0] - u.0) * dz - (p[2] - u.1) * dx;
+            area.abs() < 1e-6 * dx.hypot(dz)
+        };
+        let [left_a, right_a, right_b, left_b] = strip.corners;
+        let left = on_side(a, left_a, left_b) && on_side(b, left_a, left_b);
+        let right = on_side(a, right_a, right_b) && on_side(b, right_a, right_b);
+        if !(left || right) || (self.covered_edge)(strip, midpoint) {
+            return;
+        }
+        // A joined fallback ribbon occupies this edge; a vertical face would cut across it.
+        if (self.route)(midpoint).is_some_and(|kerb| kerb.d < kerb.half + 0.3) {
+            return;
+        }
+        let outward = [midpoint.0 - (strip.a.0 + strip.b.0) * 0.5, 0.0, midpoint.1 - (strip.a.1 + strip.b.1) * 0.5];
+        let low_a = [a[0], ground_a.min(a[1]), a[2]];
+        let low_b = [b[0], ground_b.min(b[1]), b[2]];
+        let uv = [[BLANK as f32, 0.0]; 3];
+        mesh.triangle([a, b, low_a], outward, [ROADBED; 3], uv);
+        mesh.triangle([b, low_b, low_a], outward, [ROADBED; 3], uv);
+    }
+
+    /// Lays a convex piece of road, cut along the terrain's triangles.
+    fn drape(&self, mesh: &mut TriMesh, polygon: &[Point], colour: [f32; 3], shaped: bool, grade: Option<&Grade<'_>>) {
         // In cells from the chunk's corner.
         let quad: Vec<Point> = polygon.iter().map(|p| [(p[0] - self.x0) / self.cell, (p[1] - self.z0) / self.cell, p[2], p[3]]).collect();
         let span = |c: usize| {
@@ -186,6 +239,7 @@ impl Ground<'_> {
         let ((i0, i1), (j0, j1)) = (span(0), span(1));
         let row = CELLS + 1;
         let (mut work, mut next) = (Vec::with_capacity(12), Vec::with_capacity(12));
+        let mut vertices = Vec::with_capacity(12);
         for j in j0 as isize..=j1 {
             for i in i0 as isize..=i1 {
                 let (i, j) = (i as usize, j as usize);
@@ -213,9 +267,11 @@ impl Ground<'_> {
                         let y = if lower { h[0] + (h[1] - h[0]) * u + (h[2] - h[0]) * v } else { h[0] + (h[1] - h[0]) * (1.0 - u) + (h[2] - h[0]) * (1.0 - v) };
                         // Shaded like the ground it lies on.
                         let n = |di: usize, dj: usize, c: usize| self.normals[((j + dj) * row + i + di) * 3 + c] as f64;
-                        let normal = [0, 1, 2].map(|c| (n(0, 0, c) * (1.0 - u) + n(1, 0, c) * u) * (1.0 - v) + (n(0, 1, c) * (1.0 - u) + n(1, 1, c) * u) * v);
+                        let terrain_normal = [0, 1, 2].map(|c| (n(0, 0, c) * (1.0 - u) + n(1, 0, c) * u) * (1.0 - v) + (n(0, 1, c) * (1.0 - u) + n(1, 1, c) * u) * v);
                         let (x, z) = (self.x0 + p[0] * self.cell, self.z0 + p[1] * self.cell);
-                        let mut y = y + LIFT;
+                        let pavement = grade.and_then(|g| (self.profile)(g.strip, (x, z)).filter(|height| height.is_finite()).map(|y| (y, g.normal)));
+                        let terrain_y = y;
+                        let (mut y, normal) = pavement.unwrap_or((terrain_y + LIFT, terrain_normal));
                         // At a junction the road climbs off the verge to meet the route's tarmac, a touch proud of it.
                         if let Some(kerb) = shaped.then(|| (self.route)((x, z))).flatten() {
                             let edge = kerb.half;
@@ -223,8 +279,11 @@ impl Ground<'_> {
                             let correction = if self.road_ride { correction } else { correction.max(0.0) };
                             y += correction * (1.0 - smoothstep(edge + 0.3, edge + RAMP, kerb.d));
                         }
-                        ([x, y, z], normal, [p[2] as f32, p[3] as f32])
+                        ([x, y, z], normal, [p[2] as f32, p[3] as f32], terrain_y)
                     };
+                    vertices.clear();
+                    vertices.extend(work.iter().map(vertex));
+                    let mut visible = false;
                     for k in 1..work.len() - 1 {
                         let (a, b, c) = (&work[0], &work[k], &work[k + 1]);
                         // Wound to face upward.
@@ -232,9 +291,17 @@ impl Ground<'_> {
                         if turn.abs() < 1e-9 {
                             continue;
                         }
-                        for p in if turn > 0.0 { [a, b, c] } else { [a, c, b] } {
-                            let (position, normal, uv) = vertex(p);
+                        visible = true;
+                        for i in if turn > 0.0 { [0, k, k + 1] } else { [0, k + 1, k] } {
+                            let (position, normal, uv, _) = vertices[i];
                             mesh.vertex(position, normal, colour, uv);
+                        }
+                    }
+                    if let Some(g) = grade.filter(|g| g.support && visible) {
+                        for i in 0..vertices.len() {
+                            let (a, _, _, ground_a) = vertices[i];
+                            let (b, _, _, ground_b) = vertices[(i + 1) % vertices.len()];
+                            self.support_edge(mesh, g.strip, a, b, ground_a, ground_b);
                         }
                     }
                 }
@@ -255,5 +322,58 @@ mod tests {
         assert_eq!(lane_panel(Some(3)), Some((264.0 / 1024.0, 376.0 / 1024.0)));
         assert_eq!(lane_panel(Some(8)), Some((904.0 / 1024.0, 1016.0 / 1024.0)));
         assert_eq!(lane_panel(Some(9)), None);
+    }
+
+    #[test]
+    fn profiled_strip_keeps_its_grade_and_only_supports_exposed_edges() {
+        let strip = RoadStrip {
+            a: (6.0, 7.0),
+            b: (6.0, 27.0),
+            corners: [(3.0, 7.0), (9.0, 7.0), (9.0, 27.0), (3.0, 27.0)],
+            along: (0.0, 20.0),
+            half: 3.0,
+            kind: super::super::scenery::RoadKind::Minor,
+            steel: false,
+            joins: false,
+            oneway: false,
+            lanes: Some(1),
+            profile_segment: Some((0, 0)),
+            casing: false,
+            cap: false,
+        };
+        let row = CELLS + 1;
+        let terrain: Vec<_> = (0..row * row).map(|i| if (i / row) % 2 == 0 { 98.0 } else { 96.0 }).collect();
+        let normals = [0.0, 1.0, 0.0].repeat(row * row);
+        let dry = vec![false; row * row];
+        let grade = |_: &RoadStrip, (_, z)| Some(100.0 + 0.025 * z);
+        let ground = Ground {
+            x0: 0.0,
+            z0: 0.0,
+            cell: 10.0,
+            m: 0,
+            pad: row,
+            h: &terrain,
+            normals: &normals,
+            wet: &dry,
+            trench: &dry,
+            route: &|_| None,
+            profile: &grade,
+            covered_edge: &|_, (x, _)| x < 6.0,
+            road_ride: true,
+        };
+        let mut mesh = TriMesh::default();
+        ground.lay(&mut mesh, &strip);
+        let (mut paved, mut support) = (0, 0);
+        for (point, normal) in mesh.positions.chunks_exact(3).zip(mesh.normals.chunks_exact(3)) {
+            if normal[1] > 0.99 {
+                paved += 1;
+                assert!((point[1] - (100.0 + 0.025 * point[2])).abs() < 1e-4);
+                assert!((normal[2] + 0.025).abs() < 1e-4);
+            } else {
+                support += 1;
+                assert!((point[0] - 9.0).abs() < 1e-4, "skirt crossed a hidden edge: {point:?}");
+            }
+        }
+        assert!(paved > 0 && support > 0);
     }
 }

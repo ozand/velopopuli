@@ -106,11 +106,11 @@ impl World {
             for side in 0..2 {
                 let (Some(a), Some(b)) = (section[0][side], section[1][side]) else { continue };
                 let sign = if side == 0 { 1.0 } else { -1.0 };
-                let edge = |j| self.half_width(j) * sign;
-                let a0 = self.beside(i, edge(i), a.kerb + 0.015);
-                let a1 = self.beside(i, edge(i) + sign * a.width, a.kerb + 0.015);
-                let b0 = self.beside(i + 1, edge(i + 1), b.kerb + 0.015);
-                let b1 = self.beside(i + 1, edge(i + 1) + sign * b.width, b.kerb + 0.015);
+                let point = |j, extra, kerb| self.beside(j, (self.pavement_half(j) + extra) * sign, kerb + 0.015 + self.rider_lift(j));
+                let a0 = point(i, 0.0, a.kerb);
+                let a1 = point(i, a.width, a.kerb);
+                let b0 = point(i + 1, 0.0, b.kerb);
+                let b1 = point(i + 1, b.width, b.kerb);
                 let centre = ((a0[0] + a1[0] + b0[0] + b1[0]) * 0.25, (a0[2] + a1[2] + b0[2] + b1[2]) * 0.25);
                 let chunk = |m: f64| (m / super::CHUNK).floor() as i32;
                 let (tx, tz) = self.heading(i);

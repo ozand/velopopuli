@@ -332,12 +332,12 @@ pub async fn ride_start(app: AppHandle, state: State<'_, AppState>, request: Rid
 }
 
 /// The route's per-sample f64 blocks: x, z, lat, lon, elevation, gradient, road width,
-/// cross-slope, dip, and the visual rider offset (positive to the right of travel).
+/// cross-slope, dip, visual rider offset (positive to the right of travel), and visual rider lift.
 #[tauri::command]
 pub fn ride_route_data(state: State<AppState>) -> Res<Response> {
     let session = state.current_session()?;
     let r = &session.world.route;
-    let mut out = Vec::with_capacity(r.n * 80);
+    let mut out = Vec::with_capacity(r.n * 88);
     for block in [&r.x, &r.z, &r.lat, &r.lon] {
         block.iter().for_each(|v| out.extend_from_slice(&v.to_le_bytes()));
     }
@@ -348,11 +348,12 @@ pub fn ride_route_data(state: State<AppState>) -> Res<Response> {
     (0..r.n).for_each(|i| out.extend_from_slice(&session.world.bank(i).to_le_bytes()));
     (0..r.n).for_each(|i| out.extend_from_slice(&session.world.dip(i).to_le_bytes()));
     (0..r.n).for_each(|i| out.extend_from_slice(&session.world.rider_offset(i).to_le_bytes()));
+    (0..r.n).for_each(|i| out.extend_from_slice(&session.world.rider_lift(i).to_le_bytes()));
     Ok(Response::new(out))
 }
 
 /// Road ribbon: positions (3 per vertex), UVs (2 per vertex), then how it looks per sample
-/// (`Surface as u8`, or 5 for tarmac without a centre line), as f32;
+/// (`Surface as u8`, or 255 where mapped pavement covers the following section), as f32;
 /// `layout.roadSection` vertices per sample.
 #[tauri::command]
 pub async fn ride_road_mesh(state: State<'_, AppState>) -> Res<Response> {

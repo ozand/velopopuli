@@ -1,9 +1,9 @@
 import * as THREE from 'three'
 import { Barriers } from './barriers'
 import { createRenderer } from './gl'
-import { SURFACES, surfaceRuns, surfaceTexture } from './surfaces'
+import { ROAD_ON_MAP, SURFACES, surfaceRuns, surfaceTexture } from './surfaces'
 import { api } from '../bridge'
-import { bankAt, halfWidthAt, leanAt, riderOffsetAt, sampleAt, wrapDist, wrapGap, type Route, type RoutePos } from '../core/gpx'
+import { bankAt, halfWidthAt, leanAt, riderLiftAt, riderOffsetAt, sampleAt, wrapDist, wrapGap, type Route, type RoutePos } from '../core/gpx'
 import type { Landmark, WorldLayout } from '../types'
 import { RiderModel } from './rider'
 import { Terrain } from './terrain'
@@ -133,7 +133,10 @@ function buildRoad(buffer: ArrayBuffer, n: number, section: number, dim: (sample
   geo.setIndex(new THREE.BufferAttribute(idx, 1))
   // One draw group per stretch of surface; the quads after sample i start at index i·(section−1)·6.
   const perSample = (section - 1) * 6
-  for (const [from, to, surface] of surfaceRuns(surfaces)) geo.addGroup(from * perSample, (Math.min(to, n - 1) - from) * perSample, surface)
+  for (const [from, to, surface] of surfaceRuns(surfaces)) {
+    const end = Math.min(to, n - 1)
+    if (surface !== ROAD_ON_MAP && from < end) geo.addGroup(from * perSample, (end - from) * perSample, surface)
+  }
   const materials = SURFACES.map((_, s) => new THREE.MeshLambertMaterial({ map: surfaceTexture(s), side: THREE.DoubleSide, vertexColors: true }))
   const mesh = new THREE.Mesh(geo, materials)
   // One mesh spans the whole route, so its bounding sphere is useless for culling.
@@ -442,6 +445,7 @@ export class World {
 
   frame(dt: number, f: WorldFrame): void {
     const p = sampleAt(this.route, f.distance, this.pos)
+    p.ele += riderLiftAt(this.route, f.distance)
     // The local placement helper uses positive offsets to the left of travel.
     this.place(this.rider.group, p, f.distance, -riderOffsetAt(this.route, f.distance), f.speed)
     this.rider.update(dt, f.speed, f.cadence)
@@ -462,6 +466,7 @@ export class World {
       other.label.visible = visible && gap < 250 && gap > 12
       if (!visible) return
       const op = sampleAt(this.route, r.distance, this.otherPos)
+      op.ele += riderLiftAt(this.route, r.distance)
       // Kept on the road where it is narrow.
       const room = Math.max(0.4, halfWidthAt(this.route, r.distance) - 0.6)
       this.place(other.model.group, op, r.distance, Math.sign(other.lane) * Math.min(Math.abs(other.lane), room), r.speed)
@@ -513,10 +518,11 @@ export class World {
     const back = Math.max(c.back, CAMERAS[0].back)
     if (this.underCover(dist - back - 6, dist + 30)) {
       c = CAMERAS[0]
-      const behind = sampleAt(this.route, this.lapRide ? wrapDist(this.route.total, dist - c.back) : Math.max(0, dist - c.back), this.camPos)
+      const station = this.lapRide ? wrapDist(this.route.total, dist - c.back) : Math.max(0, dist - c.back)
+      const behind = sampleAt(this.route, station, this.camPos)
       tx = behind.x
       tz = behind.z
-      ty = behind.ele + c.up
+      ty = behind.ele + riderLiftAt(this.route, station) + c.up
     }
     // Never let a hillside swallow the camera.
     ty = Math.max(ty, (this.terrain.heightAt(tx, tz) ?? -Infinity) + 1.4)
