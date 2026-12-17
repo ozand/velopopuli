@@ -109,7 +109,7 @@ pub struct HeightField {
     dem: Option<Dem>,
     dem_offset: f64,
     settled_roads: bool,
-    regional_ground_fords: Option<Vec<usize>>,
+    visual_ground_fords: Option<Vec<usize>>,
     /// Route sample indices bucketed on a fine grid, for nearest-road queries.
     grid: HashMap<(i32, i32), Vec<u32>>,
     /// (sum of elevation, count) of route samples on a coarse grid.
@@ -169,7 +169,7 @@ impl HeightField {
                 _ => 0.0,
             })
             .collect();
-        Self { route, dem, dem_offset, settled_roads: false, regional_ground_fords: None, grid, coarse, lattice: Mutex::new(HashMap::new()), mean_ele, kinds, shape, grounds: None }
+        Self { route, dem, dem_offset, settled_roads: false, visual_ground_fords: None, grid, coarse, lattice: Mutex::new(HashMap::new()), mean_ele, kinds, shape, grounds: None }
     }
 
     pub fn kinds(&self) -> &[u8] {
@@ -231,10 +231,8 @@ impl HeightField {
         self.settled_roads = road_ride;
     }
 
-    pub(super) fn use_regional_ground(&mut self, fords: &[usize]) {
-        if self.dem.is_none() {
-            self.regional_ground_fords = Some(fords.to_vec());
-        }
+    pub(super) fn use_visual_ground(&mut self, fords: &[usize]) {
+        self.visual_ground_fords = Some(fords.to_vec());
     }
 
     /// Terrain before imposing a ride or road surface, without small procedural ripples.
@@ -348,10 +346,10 @@ impl HeightField {
         if nearest == BRIDGE {
             let limit = level(BRIDGE) - self.shape[bridge.1] as f64 + 12.0 * smoothstep(15.0, 80.0, bridge.0);
             ground = ground.min(limit);
-        } else if open.0 < BLEND && self.regional_ground_fords.as_ref().is_some_and(|fords| !fords.iter().any(|&i| (route.x[i] - x).hypot(route.z[i] - z) <= super::FORD_REACH)) {
+        } else if open.0 < BLEND && self.visual_ground_fords.as_ref().is_some_and(|fords| !fords.iter().any(|&i| (route.x[i] - x).hypot(route.z[i] - z) <= super::FORD_REACH)) {
             // The pavement, ground mesh and buildings share this visual terrain reference.
-            let regional = self.roadbed_ground(x, z) - 0.20;
-            ground = mix(regional, ground, smoothstep(25.0, BLEND, open.0));
+            let bed = self.roadbed_ground(x, z) - 0.20;
+            ground = mix(bed, ground, smoothstep(25.0, BLEND, open.0));
         }
         Probe { ground, surface: ground, road, open: open.0, trench: false }
     }

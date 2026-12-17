@@ -11,7 +11,7 @@ The earlier Road Ride built a separate ribbon even on mapped pavement. At a turn
 
 ## Decision
 
-For Road Ride, retain mapped surface roads as part of the continuous network. Where a paved mapped surface confidently covers a route section, use that surface instead of drawing a second ribbon. Render ordinary pavement from its longitudinal profile and fit the terrain to it rather than inheriting the terrain triangles. Preserve the special-route mesh on bridges, tunnels, fords and unresolved stretches. Align the visual rider to the same pavement while keeping ride distance, GPS and fitness records on the existing route. Keep lane placement separate from painted markings. Without terrain data, use the same local estimate from the route elevations for exposed ground and the visual ribbon through mapping gaps, while preserving the deck and bore grades.
+For Road Ride, retain mapped surface roads as part of the continuous network. Where a paved mapped surface confidently covers a route section, use that surface instead of drawing a second ribbon. Render ordinary pavement from its longitudinal profile and fit the terrain to it rather than inheriting the terrain triangles. Preserve the special-route mesh on bridges, tunnels, fords and unresolved stretches. Align the visual rider to the same pavement while keeping ride distance, GPS and fitness records on the existing route. Keep lane placement separate from painted markings. Use terrain data for the visual ribbon through mapping gaps and for nearby ground. If elevation tiles are unavailable, both use the same local estimate from the route elevations. Deck and bore grades are preserved.
 
 ## Alternatives Considered
 

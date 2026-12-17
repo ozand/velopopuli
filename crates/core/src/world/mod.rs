@@ -216,7 +216,7 @@ impl World {
         let mut field = HeightField::with_kinds(route.clone(), dem, dem_offset, scene.kinds.clone());
         field.settle_roads(road_ride);
         if road_ride {
-            field.use_regional_ground(&scene.fords);
+            field.use_visual_ground(&scene.fords);
         }
         let mut junction_points = std::mem::take(&mut scene.profile_junctions);
         junction_points.extend(scene.profile_lines.iter().flat_map(|line| line.first().into_iter().chain(line.last()).copied()));
@@ -239,12 +239,14 @@ impl World {
         world.junctions = world.find_junctions(junction_points);
         world.ride_pavement = world.ride_pavement();
         world.mapped_intervals = world.mapped_intervals();
-        if road_ride && !world.field.has_dem() {
-            // The regional height also joins unmapped gaps back to the mapped asphalt.
+        if road_ride {
+            // Fit the visible ribbon through gaps to the surrounding ground as well.
             // Keep the GPX height for simulation and for structures with their own grade.
+            let line: Vec<_> = world.route.x.iter().copied().zip(world.route.z.iter().copied()).collect();
+            let gap_grade = profiles::corridor_profile(&line, profiles::NEARBY_PROFILE_RADIUS, |x, z| world.field.roadbed_ground(x, z));
             for (i, elevation) in world.ride_pavement.iter_mut().enumerate() {
                 if elevation.is_none() && world.field.kinds()[i] == OPEN && !world.scene.fords.iter().any(|&f| f.abs_diff(i) <= 1) {
-                    *elevation = Some(world.field.roadbed_ground(world.route.x[i], world.route.z[i]) + ROAD_LIFT);
+                    *elevation = Some(gap_grade[i] + ROAD_LIFT);
                 }
             }
         }
