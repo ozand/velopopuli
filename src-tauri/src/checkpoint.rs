@@ -144,7 +144,7 @@ mod tests {
         // Save what you rode: the checkpoint onto a fresh engine, saved like an ended ride.
         let mut fresh = RideEngine::new(Arc::new(demo_route()), &Settings::default(), None);
         fresh.resume(load(&store).unwrap().progress);
-        let summary = crate::session::save_ride(&store, &fresh, &Settings::default(), "demo", false, &[]).unwrap().expect("long enough to keep");
+        let summary = crate::session::save_ride(&store, &fresh, &Settings::default(), "demo", "demo", false, &[]).unwrap().expect("long enough to keep");
         assert!((summary.duration_s - engine.lock().unwrap().elapsed).abs() < 1e-9);
         assert!(std::path::Path::new(&summary.file_path).exists(), "the FIT file is written");
         assert!(!summary.completed);
@@ -159,7 +159,7 @@ mod tests {
         fresh.resume(load(&store).unwrap().progress);
         let demo_dir = dir.join("demo-only");
         let demo_store = Store::new(demo_dir.clone());
-        let saved_demo = crate::session::save_ride(&demo_store, &fresh, &Settings::default(), "demo", false, &[]).unwrap();
+        let saved_demo = crate::session::save_ride(&demo_store, &fresh, &Settings::default(), "demo", "demo", false, &[]).unwrap();
         assert!(saved_demo.is_none());
         assert!(!demo_dir.exists(), "demo save never writes history, profile, records or FIT");
 
