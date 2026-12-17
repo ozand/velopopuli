@@ -171,8 +171,8 @@ impl Devices {
         self.changed();
     }
 
-    pub fn telemetry(&self, use_virtual_power: bool) -> Telemetry {
-        self.hub.lock().unwrap().telemetry(use_virtual_power, now_ms())
+    pub fn telemetry(&self, use_virtual_power: bool, allow_simulation: bool) -> Telemetry {
+        self.hub.lock().unwrap().ride_telemetry(use_virtual_power, now_ms(), allow_simulation)
     }
 
     pub fn is_empty(&self) -> bool {

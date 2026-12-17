@@ -88,6 +88,8 @@ pub struct Telemetry {
     pub hr: Option<f64>,
     /// False when nothing connected can measure (or estimate) power.
     pub has_power: bool,
+    /// True if a simulated device supplied power, cadence, or heart rate.
+    pub simulated: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -193,32 +195,51 @@ impl Hub {
             .collect()
     }
 
-    fn best(&self, metric: Metric, now_ms: u64) -> Option<f64> {
-        let mut best: Option<(u8, f64)> = None;
+    fn best(&self, metric: Metric, now_ms: u64, allow_simulation: bool) -> Option<(f64, Transport)> {
+        let mut best: Option<((bool, u8), f64, Transport)> = None;
         for d in &self.devices {
+            if !allow_simulation && d.transport == Transport::Sim {
+                continue;
+            }
             let Some((v, t)) = self.latest.get(&d.id).and_then(|l| l.values[metric as usize]) else { continue };
             if now_ms.saturating_sub(t) > STALE_MS {
                 continue;
             }
-            let rank = priority(metric, d.kind);
-            if best.is_none_or(|(r, _)| rank > r) {
-                best = Some((rank, v));
+            let rank = (d.transport != Transport::Sim, priority(metric, d.kind));
+            if best.is_none_or(|(r, _, _)| rank > r) {
+                best = Some((rank, v, d.transport));
             }
         }
-        best.map(|(_, v)| v)
+        best.map(|(_, v, source)| (v, source))
     }
 
     pub fn telemetry(&self, use_virtual_power: bool, now_ms: u64) -> Telemetry {
-        let mut power = self.best(Metric::Power, now_ms);
-        if power.is_none() && use_virtual_power {
-            power = self.best(Metric::WheelSpeed, now_ms).map(virtual_power);
-        }
-        Telemetry { power: power.unwrap_or(0.0).max(0.0), cadence: self.best(Metric::Cadence, now_ms), hr: self.best(Metric::Hr, now_ms), has_power: power.is_some() }
+        self.ride_telemetry(use_virtual_power, now_ms, true)
     }
 
-    /// The id of the first connected trainer that accepts commands.
+    pub fn ride_telemetry(&self, use_virtual_power: bool, now_ms: u64, allow_simulation: bool) -> Telemetry {
+        let mut power = self.best(Metric::Power, now_ms, allow_simulation);
+        if use_virtual_power && power.is_none_or(|(_, source)| source == Transport::Sim) {
+            let wheel = self.best(Metric::WheelSpeed, now_ms, allow_simulation);
+            power = wheel.filter(|&(_, source)| source != Transport::Sim || power.is_none()).map(|(speed, source)| (virtual_power(speed), source)).or(power);
+        }
+        // A hardware ride should carry only measured cadence and heart rate.
+        let allow_simulated = allow_simulation && power.is_none_or(|(_, source)| source == Transport::Sim);
+        let supplemental = |metric| self.best(metric, now_ms, allow_simulated);
+        let cadence = supplemental(Metric::Cadence);
+        let hr = supplemental(Metric::Hr);
+        Telemetry {
+            power: power.map_or(0.0, |(value, _)| value.max(0.0)),
+            cadence: cadence.map(|(value, _)| value),
+            hr: hr.map(|(value, _)| value),
+            has_power: power.is_some(),
+            simulated: [power, cadence, hr].into_iter().flatten().any(|(_, source)| source == Transport::Sim),
+        }
+    }
+
+    /// The id of the first controllable connected trainer, preferring hardware.
     pub fn trainer(&self) -> Option<&str> {
-        self.devices.iter().find(|d| d.controllable && d.status == DeviceStatus::Connected).map(|d| d.id.as_str())
+        self.devices.iter().filter(|d| d.controllable && d.status == DeviceStatus::Connected).min_by_key(|d| d.transport == Transport::Sim).map(|d| d.id.as_str())
     }
 
     pub fn is_empty(&self) -> bool {

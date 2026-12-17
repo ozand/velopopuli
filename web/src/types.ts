@@ -337,7 +337,9 @@ export interface RideCheckpoint {
   savedAt: number
   durationS: number
   distanceM: number
-  /** Recent enough to carry on; otherwise it can only be saved or discarded. */
+  /** Simulated rides can be resumed or discarded. */
+  isDemo: boolean
+  /** Recent enough to carry on. */
   canCarryOn: boolean
 }
 
@@ -578,6 +580,7 @@ export interface RideState {
   finished: boolean
   hasPower: boolean
   noSensors: boolean
+  canUseDemo: boolean
   hasTrainer: boolean
   lat: number
   lon: number

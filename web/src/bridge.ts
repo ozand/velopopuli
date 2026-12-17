@@ -15,6 +15,7 @@ import type {
   GhostMeta,
   Planned,
   PlannedWorkout,
+  Profile,
   RideCheckpoint,
   RideInit,
   RideRequest,
@@ -88,6 +89,7 @@ export const api = {
     togglePause: () => invoke<void>('ride_toggle_pause'),
     updateSettings: (settings: Settings) => invoke<void>('ride_update_settings', { settings }),
     finish: () => invoke<RideSummary | null>('ride_finish'),
+    remove: (id: string) => invoke<{ rides: RideSummary[]; profile: Profile }>('ride_delete', { id }),
     abort: () => invoke<void>('ride_abort'),
     /** A ride cut short by the app quitting, if there is one. */
     checkpoint: () => invoke<RideCheckpoint | null>('ride_checkpoint'),

@@ -800,6 +800,21 @@ mod ride {
         use velopopuli_core::ride::RideProgress;
 
         #[test]
+        fn simulated_input_survives_resume_and_defaults_to_false_for_old_checkpoints() {
+            let mut engine = RideEngine::new(flat(), &settings(), None);
+            assert!(!engine.used_simulated_input);
+            engine.used_simulated_input = true;
+            let mut saved = serde_json::to_value(engine.progress()).unwrap();
+            let mut resumed = RideEngine::new(flat(), &settings(), None);
+            resumed.resume(serde_json::from_value(saved.clone()).unwrap());
+            assert!(resumed.used_simulated_input);
+            saved.as_object_mut().unwrap().remove("used_simulated_input");
+            let mut legacy = RideEngine::new(flat(), &settings(), None);
+            legacy.resume(serde_json::from_value(saved).unwrap());
+            assert!(!legacy.used_simulated_input);
+        }
+
+        #[test]
         fn a_ride_carries_on_from_a_checkpoint_as_if_it_had_paused() {
             let mut clock = 1_700_000_000_000;
             let mut whole = RideEngine::new(flat(), &settings(), None);

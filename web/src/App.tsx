@@ -196,7 +196,7 @@ export function App(): React.JSX.Element | null {
           {screen.name === 'workouts' && <Workouts />}
           {screen.name === 'explore' && <Explore onSaved={() => undefined} />}
           {screen.name === 'devices' && <Devices />}
-          {screen.name === 'history' && <History profile={profile} />}
+          {screen.name === 'history' && <History profile={profile} onProfileChange={setProfile} />}
           {screen.name === 'settings' && <SettingsScreen />}
           {screen.name === 'summary' && <Summary ride={screen.ride} onDone={() => setScreen({ name: 'home' })} />}
         </main>
