@@ -128,6 +128,7 @@ fn main() {
             commands::routes_import_dialog,
             commands::routes_import_text,
             commands::routes_review_text,
+            commands::routes_plan_gap,
             commands::routes_save_repaired_gpx,
             commands::demo_meta,
             commands::tracks_meta,

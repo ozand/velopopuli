@@ -57,7 +57,7 @@ function ReviewGpx({
     setError('')
     const gap = recording.gaps[index]
     try {
-      const proposed = await api.geo.plan([gap.from, gap.to], [])
+      const proposed = await api.routes.planGap(gap.from, gap.to)
       setProposals((current) => ({ ...current, [index]: proposed }))
     } catch (err) {
       setError(`Could not repair gap ${index + 1}. ${errorText(err)}`)
@@ -92,7 +92,7 @@ function ReviewGpx({
           {recording.gaps.map((gap, index) => (
             <li key={index}>
               <span>
-                {fmtDist(gap.distance, settings.units, 2)} gap · {fmtTime(gap.seconds)}
+                {fmtDist(gap.distance, settings.units, 2)} gap{gap.seconds === null ? '' : ` · ${fmtTime(gap.seconds)}`}
               </span>{' '}
               {proposals[index] ? (
                 <button disabled={busy || saving} onClick={() => setProposals((current) => ({ ...current, [index]: undefined }))}>

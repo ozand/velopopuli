@@ -151,7 +151,7 @@ export interface RecordingReview {
   name: string
   text: string
   outline: [number, number][][]
-  gaps: { from: [number, number]; to: [number, number]; distance: number; seconds: number }[]
+  gaps: { from: [number, number]; to: [number, number]; distance: number; seconds: number | null }[]
 }
 
 export interface RouteImportResult {

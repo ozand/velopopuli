@@ -47,6 +47,7 @@ export const api = {
   routes: {
     importDialog: () => invoke<RouteImportResult>('routes_import_dialog'),
     reviewText: (name: string, text: string) => invoke<RouteImportResult>('routes_review_text', { name, text }),
+    planGap: (from: [number, number], to: [number, number]) => invoke<Planned>('routes_plan_gap', { from, to }),
     saveRepaired: (name: string, text: string, repairs: string[]) => invoke<RouteMeta>('routes_save_repaired_gpx', { name, text, repairs }),
     importText: (name: string, text: string) => invoke<RouteMeta>('routes_import_text', { name, text }),
     importRemote: (id: string, rideId: string, name: string) => invoke<RouteMeta>('route_import_connector', { id, rideId, name }),

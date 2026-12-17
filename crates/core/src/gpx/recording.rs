@@ -8,7 +8,7 @@ pub struct RecordingGap {
     pub from: [f64; 2],
     pub to: [f64; 2],
     pub distance: f64,
-    pub seconds: f64,
+    pub seconds: Option<f64>,
 }
 
 pub struct Recording {
@@ -43,11 +43,7 @@ impl Recording {
         let mut points = Vec::new();
         let mut start = 0;
         for (gap, text) in self.gaps.iter().zip(repairs) {
-            let (_, repair) = parse_gpx(text)?;
-            let connects = |p: RawPoint, endpoint: [f64; 2]| haversine(p.lat, p.lon, endpoint[0], endpoint[1]) <= 50.0;
-            if !connects(repair[0], gap.from) || !connects(repair[repair.len() - 1], gap.to) {
-                return Err("The planned repair does not connect to both sides of the gap.".into());
-            }
+            let repair = parse_gap_repair(text, gap.from, gap.to)?;
             points.extend_from_slice(&self.points[start..=gap.before]);
             points.extend(repair);
             start = gap.before + 1;
@@ -58,26 +54,50 @@ impl Recording {
     }
 }
 
-/// A gap requires both a substantial displacement and a pause out of proportion
-/// with the surrounding recording cadence. Untimed planned routes are left alone.
+/// Parse and validate a proposal before showing or importing it.
+pub fn parse_gap_repair(text: &str, from: [f64; 2], to: [f64; 2]) -> Result<Vec<RawPoint>, String> {
+    let (_, repair) = parse_gpx(text)?;
+    let connects = |p: RawPoint, endpoint: [f64; 2]| haversine(p.lat, p.lon, endpoint[0], endpoint[1]) <= 50.0;
+    if !connects(repair[0], from) || !connects(repair[repair.len() - 1], to) {
+        return Err("The planned repair does not connect to both sides of the gap.".into());
+    }
+    Ok(repair)
+}
+
+/// A large displacement is a gap if the GPX explicitly starts a new track segment
+/// or there is a pause out of proportion with the recording cadence.
 pub fn inspect_recording(text: &str) -> Result<Recording, String> {
     let doc = read_gpx_doc(text)?;
     let (name, points) = parse_gpx_document(&doc)?;
-    let times: Vec<_> = doc
+    let samples: Vec<_> = doc
         .descendants()
         .filter(|n| n.has_tag_name("trkpt"))
         .filter(|&n| read_point(n).is_some())
-        .map(|n| n.children().find(|c| c.has_tag_name("time")).and_then(|c| c.text()).and_then(parse_iso_time))
+        .map(|n| {
+            let segment = n.ancestors().find(|p| p.has_tag_name("trkseg")).map(|p| p.id());
+            let timestamp = n.children().find(|c| c.has_tag_name("time")).and_then(|c| c.text()).and_then(parse_iso_time);
+            (segment, timestamp)
+        })
         .collect();
     let mut gaps = Vec::new();
-    if times.len() == points.len() {
-        let time_gaps: Vec<_> = times.windows(2).map(|w| w[0].zip(w[1]).map(|(from, to)| to - from).filter(|seconds| *seconds > 0.0)).collect();
-        let mut intervals: Vec<f64> = time_gaps.iter().copied().flatten().collect();
+    if samples.len() == points.len() {
+        let changes: Vec<_> = samples
+            .windows(2)
+            .map(|w| {
+                let (a, b) = (w[0], w[1]);
+                let segment_break = a.0.zip(b.0).is_some_and(|(from, to)| from != to);
+                let elapsed = a.1.zip(b.1).map(|(from, to)| to - from).filter(|seconds| *seconds > 0.0);
+                (segment_break, elapsed)
+            })
+            .collect();
+        let mut intervals: Vec<f64> = changes.iter().filter_map(|&(segment_break, elapsed)| if segment_break { None } else { elapsed }).collect();
         intervals.sort_by(f64::total_cmp);
         let median = if intervals.len() >= 3 { intervals[(intervals.len() - 1) / 2] } else { 5.0 };
         let minimum_pause = (4.0 * median).max(20.0);
-        for (before, (w, elapsed)) in points.windows(2).zip(time_gaps).enumerate() {
-            let Some(seconds) = elapsed.filter(|&seconds| seconds >= minimum_pause) else { continue };
+        for (before, (w, (segment_break, seconds))) in points.windows(2).zip(changes).enumerate() {
+            if !segment_break && seconds.is_none_or(|seconds| seconds < minimum_pause) {
+                continue;
+            }
             let (a, b) = (w[0], w[1]);
             let distance = haversine(a.lat, a.lon, b.lat, b.lon);
             if distance >= 100.0 {
@@ -111,7 +131,7 @@ mod tests {
         let inspected = inspect_recording(&fixture(true, true)).unwrap();
         assert_eq!(inspected.gaps.len(), 1);
         assert!(inspected.gaps[0].distance > 2400.0);
-        assert_eq!(inspected.gaps[0].seconds, 421.0);
+        assert_eq!(inspected.gaps[0].seconds, Some(421.0));
         assert_eq!(inspected.outline().iter().map(Vec::len).collect::<Vec<_>>(), [3, 3]);
     }
 
@@ -122,12 +142,30 @@ mod tests {
     }
 
     #[test]
+    fn splits_explicitly_disconnected_segments_even_without_ordered_timestamps() {
+        let split = |mut text: String| {
+            let at = text.match_indices("</trkpt>").nth(2).unwrap().0 + "</trkpt>".len();
+            text.insert_str(at, "</trkseg><trkseg>");
+            text
+        };
+        let without_time = split(fixture(true, false));
+        let reset_time = split(fixture(true, true)).replace("00:07:03Z", "00:00:00Z");
+        for text in [without_time, reset_time] {
+            let inspected = inspect_recording(&text).unwrap();
+            assert_eq!(inspected.gaps.len(), 1);
+            assert_eq!(inspected.gaps[0].seconds, None);
+            assert_eq!(inspected.outline().iter().map(Vec::len).collect::<Vec<_>>(), [3, 3]);
+        }
+    }
+
+    #[test]
     fn only_a_complete_repair_with_matching_endpoints_can_be_imported() {
         let original = fixture(true, true);
         let inspected = inspect_recording(&original).unwrap();
         assert!(inspected.repaired_gpx("Route", &[]).is_err());
         assert!(inspected.repaired_gpx("Route", &[fixture(false, false)]).is_err());
         let gap = &inspected.gaps[0];
+        assert!(parse_gap_repair(&fixture(false, false), gap.from, gap.to).is_err());
         let bend = [0.002, 0.011];
         let suggestion = crate::waymarked::to_gpx("Suggestion", &[(gap.from, Some(100.0)), (bend, Some(102.0)), (gap.to, Some(100.0))]);
         let repaired = inspected.repaired_gpx("Route", &[suggestion]).unwrap();

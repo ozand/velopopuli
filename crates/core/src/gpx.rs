@@ -70,7 +70,7 @@ pub fn haversine(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
 }
 
 mod recording;
-pub use recording::{inspect_recording, RecordingGap};
+pub use recording::{inspect_recording, parse_gap_repair, RecordingGap};
 
 fn read_gpx_doc(text: &str) -> Result<roxmltree::Document<'_>, String> {
     let text = text.trim_start_matches('\u{feff}');

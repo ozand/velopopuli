@@ -10,7 +10,7 @@ use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 use velopopuli_core::gamify::{Badge, BADGES};
-use velopopuli_core::gpx::{build_route, demo_route, inspect_recording, parse_gpx, RawPoint, RecordingGap, Route};
+use velopopuli_core::gpx::{build_route, demo_route, inspect_recording, parse_gap_repair, parse_gpx, RawPoint, RecordingGap, Route};
 use velopopuli_core::types::{RideSummary, RouteMeta, Settings, UploadRecord};
 use velopopuli_core::world::GridMesh;
 
@@ -157,6 +157,13 @@ pub fn routes_review_text(state: State<AppState>, name: String, text: String) ->
     let mut result = ImportResult::default();
     review_or_import(&state, &mut result, name, text)?;
     Ok(result)
+}
+
+#[tauri::command]
+pub async fn routes_plan_gap(state: State<'_, AppState>, from: [f64; 2], to: [f64; 2]) -> Res<Planned> {
+    let planned = geo_plan(state, vec![from, to], Vec::new()).await?;
+    parse_gap_repair(&planned.gpx, from, to)?;
+    Ok(planned)
 }
 
 #[tauri::command]
