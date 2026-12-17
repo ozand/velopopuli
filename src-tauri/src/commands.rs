@@ -821,7 +821,7 @@ pub fn segments_list(state: State<AppState>, route_id: String) -> Vec<Segment> {
 // ── Workouts ───────────────────────────────────────────────────────────────
 
 #[tauri::command]
-pub fn workouts_list(state: State<AppState>) -> Vec<WorkoutMeta> {
+pub fn workouts_list(state: State<AppState>) -> Res<Vec<WorkoutMeta>> {
     library::list_workouts(&state.store)
 }
 
@@ -853,6 +853,20 @@ pub struct ImportResult2 {
 pub fn workout_import_text(state: State<AppState>, name: String, text: String) -> Res<String> {
     let ftp = state.store.get::<Settings>("settings").unwrap_or_default().rider.ftp;
     library::import_workout(&state.store, &name, &text, ftp)
+}
+
+#[tauri::command]
+pub async fn workout_export_zwo(app: AppHandle, state: State<'_, AppState>, id: String) -> Res<()> {
+    let workout = library::load_workout(&state.store, &id).ok_or("Workout not found.")?;
+    let xml = velopopuli_core::workout::encode_zwo(&workout)?;
+    let stem: String = workout.name.chars().take(80).map(|c| if c.is_control() || r#"<>:"/\|?*"#.contains(c) { '_' } else { c }).collect();
+    let name = format!("Workout - {}.zwo", stem.trim_matches([' ', '.']));
+    let dialog = app.dialog().file().set_title("Export workout as ZWO").set_file_name(&name).add_filter("Zwift workout", &["zwo"]);
+    if let Some(picked) = tauri::async_runtime::spawn_blocking(move || dialog.blocking_save_file()).await.map_err(blocking_err)? {
+        let path = picked.into_path().map_err(|e| e.to_string())?;
+        std::fs::write(path, xml).map_err(|e| format!("Could not save the workout: {e}"))?;
+    }
+    Ok(())
 }
 
 #[tauri::command]

@@ -19,6 +19,7 @@ mod history;
 mod issues;
 mod library;
 mod mapdata;
+mod mcp;
 mod native;
 mod overlay;
 mod photos;
@@ -68,7 +69,31 @@ impl AppState {
     }
 }
 
+fn mcp_data_dir(identifier: &str) -> Result<PathBuf, String> {
+    if let Some(dir) = std::env::var_os("VP_DATA_DIR") {
+        return Ok(PathBuf::from(dir));
+    }
+    // Match Tauri's desktop app-data defaults without starting a GUI process.
+    let home = || std::env::var_os("HOME").map(PathBuf::from);
+    let base = if cfg!(target_os = "windows") {
+        std::env::var_os("APPDATA").map(PathBuf::from)
+    } else if cfg!(target_os = "macos") {
+        home().map(|dir| dir.join("Library/Application Support"))
+    } else {
+        std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|dir| dir.is_absolute()).or_else(|| home().map(|dir| dir.join(".local/share")))
+    };
+    base.map(|dir| dir.join(identifier)).ok_or_else(|| "Could not locate VeloPopuli app data. Set VP_DATA_DIR to the profile directory.".into())
+}
+
 fn main() {
+    let context = tauri::generate_context!();
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "--mcp") {
+        if let Err(error) = mcp_data_dir(&context.config().identifier).and_then(|dir| mcp::run(&Store::new(dir), VERSION)) {
+            eprintln!("VeloPopuli MCP: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -173,6 +198,7 @@ fn main() {
             commands::workouts_list,
             commands::workouts_import_dialog,
             commands::workout_import_text,
+            commands::workout_export_zwo,
             commands::workout_delete,
             commands::ghosts_list,
             commands::ghost_import_file,
@@ -219,6 +245,6 @@ fn main() {
             commands::smoke_frame,
             commands::log,
         ])
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("error while running VeloPopuli");
 }

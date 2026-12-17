@@ -8,7 +8,7 @@ use velopopuli_core::gpx::{build_route, parse_gpx_track_times, parse_iso_time, R
 use velopopuli_core::ride::{GhostTrace, RideEngine, RideInput, RideOptions};
 use velopopuli_core::segments::{decode_polyline, follow_track, ghost_trace, outline_follow_distance, outline_follows_route, place_segment, Segment, SegmentSource};
 use velopopuli_core::types::{Settings, TrainerSettings};
-use velopopuli_core::workout::{builtin_workouts, parse_erg, parse_zwo, StepKind};
+use velopopuli_core::workout::{builtin_workouts, encode_zwo, parse_erg, parse_zwo, StepKind};
 
 fn close(a: f64, b: f64, tol: f64) -> bool {
     (a - b).abs() <= tol
@@ -61,6 +61,17 @@ fn reads_zwift_workouts() {
     assert!(w.at(w.duration() + 1.0).is_none());
     assert_eq!(w.cue_at(315.0), Some("Settle in"));
     assert_eq!(w.cue_at(330.0), None);
+}
+
+#[test]
+fn exports_zwo_without_changing_steps_or_cues() {
+    let source = ZWO.replace("<name>Test session</name>", "<name>Tempo &amp; &lt;power&gt;</name>").replace("Settle in", "Settle &quot;in&quot;&#10;Keep going");
+    let mut imported = parse_zwo(&source, "imported").unwrap();
+    imported.steps[0].duration_s = 300.25;
+    for workout in builtin_workouts().into_iter().chain([imported]) {
+        let exported = encode_zwo(&workout).unwrap();
+        assert_eq!(parse_zwo(&exported, &workout.id).unwrap(), workout);
+    }
 }
 
 #[test]
