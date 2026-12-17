@@ -203,6 +203,7 @@ export const api = {
         resume: boolean
         direction: RouteDirection | null
         course: RideRequest['course'] | null
+        traffic_side: RideRequest['trafficSide'] | null
       } | null>('smoke_config'),
     frame: (index: number) => invoke<void>('smoke_frame', { index }),
     done: (png: string | null, info: string) => invoke<void>('smoke_done', { png, info })

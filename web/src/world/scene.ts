@@ -3,7 +3,7 @@ import { Barriers } from './barriers'
 import { createRenderer } from './gl'
 import { SURFACES, surfaceRuns, surfaceTexture } from './surfaces'
 import { api } from '../bridge'
-import { bankAt, halfWidthAt, leanAt, sampleAt, wrapDist, wrapGap, type Route, type RoutePos } from '../core/gpx'
+import { bankAt, halfWidthAt, leanAt, riderOffsetAt, sampleAt, wrapDist, wrapGap, type Route, type RoutePos } from '../core/gpx'
 import type { Landmark, WorldLayout } from '../types'
 import { RiderModel } from './rider'
 import { Terrain } from './terrain'
@@ -442,7 +442,8 @@ export class World {
 
   frame(dt: number, f: WorldFrame): void {
     const p = sampleAt(this.route, f.distance, this.pos)
-    this.place(this.rider.group, p, f.distance, 0, f.speed)
+    // The local placement helper uses positive offsets to the left of travel.
+    this.place(this.rider.group, p, f.distance, -riderOffsetAt(this.route, f.distance), f.speed)
     this.rider.update(dt, f.speed, f.cadence)
 
     const seen = new Set<string>()
@@ -483,7 +484,8 @@ export class World {
     this.updateCamera(dt, p, f.distance)
     this.sky.position.copy(this.camera.position)
     // The rider's lamp, just ahead and above, lights the road at night.
-    this.lamp.position.set(p.x + Math.sin(p.heading) * 6, p.ele + 3, p.z + Math.cos(p.heading) * 6)
+    const rider = this.rider.group.position
+    this.lamp.position.set(rider.x + Math.sin(p.heading) * 6, p.ele + 3, rider.z + Math.cos(p.heading) * 6)
     this.precipitation?.update(dt, this.camera.position, f.speed, p.heading)
     this.renderer.render(this.scene, this.camera)
   }

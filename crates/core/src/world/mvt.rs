@@ -163,10 +163,11 @@ fn poi_kind(amenity: &str, tourism: &str, shop: &str, historic: &str) -> Option<
     })
 }
 
-/// An attribute value. Numbers are of no interest here.
+/// An attribute value used by the layers we draw.
 #[derive(Clone, Copy, PartialEq)]
 enum Value<'a> {
     Text(&'a str),
+    Signed(i64),
     Flag(bool),
     Other,
 }
@@ -177,6 +178,8 @@ fn value(bytes: &[u8]) -> Option<Value<'_>> {
     while !r.done() {
         match r.key()? {
             (1, 2) => out = Value::Text(std::str::from_utf8(r.bytes()?).ok()?),
+            (4, 0) => out = Value::Signed(r.varint()? as i64),
+            (6, 0) => out = Value::Signed(zigzag(r.varint()?)),
             (7, 0) => out = Value::Flag(r.varint()? != 0),
             (_, wire) => r.skip(wire)?,
         }
@@ -406,8 +409,9 @@ pub fn parse_tile(bytes: &[u8], zoom: u32, tx: u32, ty: u32) -> Option<MapTile> 
                         "stream" => WaterwayKind::Stream,
                         _ => continue,
                     };
-                    // Piped and culverted stretches are out of sight.
-                    if layer.flag(f, "tunnel") {
+                    // Shortbread can leave the tunnel flag unset for culverts but encode their negative layer.
+                    let below_ground = kind == WaterwayKind::Stream && matches!(layer.attr(f, "layer"), Value::Signed(level) if level < 0) && !layer.flag(f, "bridge");
+                    if layer.flag(f, "tunnel") || below_ground {
                         continue;
                     }
                     for path in rings(f.geometry)? {
@@ -506,5 +510,53 @@ pub fn route_corridor(route: &Route, radius_m: f64) -> impl Fn(f64, f64) -> bool
         let (x, z) = route.to_local(lat, lon);
         let (cx, cz) = cell(x, z);
         (cx - 1..=cx + 1).any(|ix| (cz - 1..=cz + 1).any(|iz| near.contains(&(ix, iz))))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn nested(message: &mut Vec<u8>, field: u8, data: &[u8]) {
+        message.push((field << 3) | 2);
+        message.push(data.len().try_into().unwrap());
+        message.extend(data);
+    }
+
+    fn waterline(kind: &str, signed_layer: u8, tunnel: bool, bridge: bool) -> Vec<u8> {
+        let mut layer = Vec::new();
+        nested(&mut layer, 1, b"water_lines");
+        for key in ["kind", "layer", "tunnel", "bridge"] {
+            nested(&mut layer, 3, key.as_bytes());
+        }
+        let mut kind_value = Vec::new();
+        nested(&mut kind_value, 1, kind.as_bytes());
+        nested(&mut layer, 4, &kind_value);
+        // Vector tile Value.sint_value is field 6 and uses protobuf zigzag encoding.
+        nested(&mut layer, 4, &[6 << 3, signed_layer]);
+        nested(&mut layer, 4, &[7 << 3, u8::from(tunnel)]);
+        nested(&mut layer, 4, &[7 << 3, u8::from(bridge)]);
+
+        let mut feature = vec![3 << 3, LINE as u8];
+        nested(&mut feature, 2, &[0, 0, 1, 1, 2, 2, 3, 3]);
+        // Move to (10, 10), then draw to (30, 10).
+        nested(&mut feature, 4, &[9, 20, 20, 10, 40, 0]);
+        nested(&mut layer, 2, &feature);
+
+        let mut tile = Vec::new();
+        nested(&mut tile, 3, &layer);
+        tile
+    }
+
+    #[test]
+    fn hides_negative_layer_streams_without_hiding_surface_or_bridged_waterways() {
+        let visible = |kind, layer, tunnel, bridge| parse_tile(&waterline(kind, layer, tunnel, bridge), MAP_ZOOM, 9904, 5112).unwrap().waterways.len();
+
+        assert_eq!(visible("stream", 1, false, false), 0);
+        assert_eq!(visible("stream", 0, false, false), 1);
+        assert_eq!(visible("stream", 2, false, false), 1);
+        assert_eq!(visible("stream", 1, false, true), 1);
+        assert_eq!(visible("stream", 0, true, false), 0);
+        assert_eq!(visible("river", 1, false, false), 1);
     }
 }

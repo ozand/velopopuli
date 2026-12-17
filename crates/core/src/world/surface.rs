@@ -187,6 +187,20 @@ impl BicycleAccess {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Sidewalk {
+    pub width: f64,
+    pub kerb: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct StreetDetail {
+    pub markings: Option<bool>,
+    pub two_way_two_lane: bool,
+    /// Sidewalks attached to the left and right edges in OSM way direction.
+    pub sidewalks: [Option<Sidewalk>; 2],
+}
+
 /// A mapped road near the route and what its tags say, as `[lat, lon]` points.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MappedWay {
@@ -202,6 +216,8 @@ pub struct MappedWay {
     /// Reserved cycling lanes on the left and right in OSM way direction, in metres.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cycle_lanes: Option<[Option<f64>; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub street: Option<StreetDetail>,
     /// Mountain-bike grade (`mtb:scale`), if mapped.
     #[serde(default)]
     pub mtb: Option<u8>,
@@ -213,7 +229,7 @@ pub struct MappedWay {
 
 /// Version of what `MappedWay` holds, and of the boundaries asked for with them; caches from
 /// older versions are fetched again.
-pub const WAY_TAGS: u32 = 6;
+pub const WAY_TAGS: u32 = 7;
 
 /// Usual carriageway width in metres for an OpenStreetMap `highway` class.
 pub fn highway_width(highway: &str) -> Option<f64> {
@@ -250,6 +266,8 @@ pub const FORD: u8 = 8;
 /// …or `TRACK` for a velodrome's track: the côte d'azur, the measuring, sprinters' and stayers'
 /// lines, painted with the inside of the track at the +offset edge (mirrored when ridden clockwise).
 pub const TRACK: u8 = 9;
+/// Road Ride asphalt with no paint mapped.
+pub const PLAIN_ASPHALT: u8 = 10;
 /// Earth trails narrower than this are singletrack; the off-map dirt track (3 m) is wider.
 pub const SINGLETRACK_WIDTH: f64 = 2.5;
 
@@ -313,6 +331,43 @@ fn cycle_lanes<'a>(tag: impl Fn(&str) -> Option<&'a str>) -> Option<[Option<f64>
     lanes.iter().any(Option::is_some).then_some(lanes)
 }
 
+fn street_detail<'a>(tag: impl Fn(&str) -> Option<&'a str>, highway: &str) -> Option<StreetDetail> {
+    let ordinary_road = matches!(highway, "residential" | "unclassified" | "tertiary" | "secondary" | "primary");
+    let motor_road = ordinary_road || highway.ends_with("_link") || matches!(highway, "motorway" | "trunk");
+    if !motor_road {
+        return None;
+    }
+    let two_way = matches!(tag("oneway"), None | Some("no" | "0" | "false")) && !matches!(tag("junction"), Some("roundabout" | "circular"));
+    let two_way_two_lane = ordinary_road
+        && two_way
+        && tag("lanes") == Some("2")
+        && !["lanes:forward", "lanes:backward"].into_iter().any(|key| tag(key).is_some_and(|count| count != "1"))
+        && tag("lanes:both_ways").is_none_or(|count| count == "0");
+    let markings = match tag("lane_markings") {
+        Some("yes") if two_way_two_lane => Some(true),
+        Some("no") => Some(false),
+        _ if !two_way => Some(false),
+        _ => None,
+    };
+    let sidewalk = |side, width, kerb, inherent| {
+        let present = tag(side).or_else(|| tag("sidewalk:both")).map_or(inherent, |value| value == "yes");
+        present.then(|| {
+            let width = tagged_width(tag(width).or_else(|| tag("sidewalk:both:width")).or_else(|| tag("sidewalk:width")), None).unwrap_or(1.6).clamp(1.0, 4.0);
+            let kerb = match tag(kerb).or_else(|| tag("kerb")) {
+                Some("no" | "flush") => 0.0,
+                Some("lowered") => 0.03,
+                _ => 0.12,
+            };
+            Sidewalk { width, kerb }
+        })
+    };
+    let sidewalks = [
+        sidewalk("sidewalk:left", "sidewalk:left:width", "sidewalk:left:kerb", matches!(tag("sidewalk"), Some("left" | "both"))),
+        sidewalk("sidewalk:right", "sidewalk:right:width", "sidewalk:right:kerb", matches!(tag("sidewalk"), Some("right" | "both"))),
+    ];
+    (two_way_two_lane || markings.is_some() || sidewalks.iter().any(Option::is_some)).then_some(StreetDetail { markings, two_way_two_lane, sidewalks })
+}
+
 /// Roads and their tags from an Overpass reply produced with `out tags geom`.
 pub fn parse_ways(json: &str) -> Result<Vec<MappedWay>, String> {
     Ok(Reply::parse(json)?.elements.iter().filter_map(mapped_way).collect())
@@ -341,12 +396,14 @@ fn mapped_way(e: &Element) -> Option<MappedWay> {
         return None;
     }
     let tag = |k: &str| e.tags.get(k).map(String::as_str);
+    let highway = tag("highway")?;
     Some(MappedWay {
-        highway: tag("highway")?.to_string(),
+        highway: highway.to_string(),
         surface: tag("surface").and_then(Surface::from_osm),
         width: tagged_width(tag("width").or(tag("est_width")), tag("lanes")),
         bicycle: tag("bicycle").and_then(BicycleAccess::from_osm),
         cycle_lanes: cycle_lanes(tag),
+        street: street_detail(tag, highway),
         mtb: mtb_grade(tag("mtb:scale"), tag("mtb:scale:imba")),
         hiking: hiking_grade(tag("sac_scale")).or((tag("highway") == Some("steps")).then_some(STEPS_GRADE)),
         line: e.geometry.iter().map(|p| [p.lat, p.lon]).collect(),

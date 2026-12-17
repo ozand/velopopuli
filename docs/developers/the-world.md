@@ -20,7 +20,7 @@ Map data is cached per route in the store (see [Data and diagnostics](data-and-d
 - `buildings-<route id>`: footprints, refreshed after 180 days. If only outlines came back (no Overpass detail), they're refreshed after 14 days.
 - `scenery-<route id>`: everything else, refreshed after 180 days.
 
-Each cache carries a format number: `FORMAT` (buildings, now 2) and `SCENERY_FORMAT` (now 5) in `mapdata.rs`. **Bump the number whenever the parsed shape or its meaning changes**. Compatible older caches can still be used offline until a refresh succeeds. The route's own road tags have their own number, `WAY_TAGS` (now 6, in `world/surface.rs`). When it's out of date, only those tags are fetched again, at most once a day, without throwing away the rest.
+Each cache carries a format number: `FORMAT` (buildings, now 2) and `SCENERY_FORMAT` (now 6) in `mapdata.rs`. **Bump the number whenever the parsed shape or its meaning changes**. Compatible older caches can still be used offline until a refresh succeeds. The route's own road tags have their own number, `WAY_TAGS` (now 7, in `world/surface.rs`). After an upgrade the app can refresh those tags on the next ride. It waits a day before retrying an unsuccessful request for the same version and keeps the remaining scenery.
 
 ## The coordinate frame
 
@@ -66,7 +66,7 @@ The road ridden is a separate ribbon (`World::road` → `RoadMesh`) along the ro
 
 ### Matching the route to the map
 
-For a solo **Road ride**, the route first matches against nearby map segments using distance, heading and continuity through shared mapped nodes. Uncertain stretches keep their GPX geometry. The rebuilt route supplies the same profile to the rider and the road mesh. With a DEM, short elevation discrepancies at matched, open stretches are corrected before building the road and its approaches. Bridge decks and tunnel bores keep their distinct levels. Road ride blends the side roads into that profile and omits race barriers.
+For a solo **Road ride**, the route first matches against nearby map segments using distance, heading and continuity through shared mapped nodes. Uncertain stretches keep their GPX geometry. The rebuilt route supplies the same profile to the rider and the road mesh. With a DEM, short elevation discrepancies at matched, open stretches are corrected before building the road and its approaches. Bridge decks and tunnel bores keep their distinct levels. Road ride blends the side roads into that profile and omits race barriers. Explicit two-lane tags can place the rider on the traffic side selected in ride setup. Carriageway width and route distances are independent of that visual offset. Width smoothing stops at carriageway-to-path boundaries so a narrow path cannot taper the approaching street. Explicit lane markings and sidewalk sides come from the matched OSM way.
 
 [`scenery.rs`](../../crates/core/src/world/scenery.rs) works out which mapped road the route is on, sample by sample. A mapped way matches if it's within 6 m and runs the same way (direction cosine 0.94 or better) for at least 40 m. A match decides, for each sample:
 

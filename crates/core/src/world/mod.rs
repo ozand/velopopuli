@@ -33,8 +33,8 @@ pub use road_match::match_road;
 pub use scenery::{route_structures, Area, AreaKind, Crossing, Deck, Overbridge, Road, RoadKind, Scene, Scenery, SceneryCounts, Waterway, WaterwayKind};
 pub use structures::Structures;
 pub use surface::{
-    highway_marked, highway_width, hiking_grade, is_trail, mtb_grade, parse_way_details, parse_ways, runs as surface_runs, smooth_widths, tagged_width, way_query, BicycleAccess, MappedWay, Surface,
-    Trail, WayDetails, FORD, SINGLETRACK, SINGLETRACK_WIDTH, TIMBER, TRACK, UNMARKED, WAY_TAGS,
+    highway_marked, highway_width, hiking_grade, is_trail, mtb_grade, parse_way_details, parse_ways, runs as surface_runs, smooth_widths, tagged_width, way_query, BicycleAccess, MappedWay, Sidewalk,
+    StreetDetail, Surface, Trail, WayDetails, FORD, PLAIN_ASPHALT, SINGLETRACK, SINGLETRACK_WIDTH, TIMBER, TRACK, UNMARKED, WAY_TAGS,
 };
 pub use trees::{sprite_frame, tree_model, Climate as TreeClimate, BIRCH, BROADLEAF, BUSH, COLUMN, KINDS as TREE_KINDS, PINE, SPRITES_FROM, SPRITE_SPREAD, SPRUCE, TREE_FLOATS};
 pub use venue::Venue;
@@ -123,6 +123,7 @@ pub struct World {
     pub scene: Scene,
     tree_line: f64,
     road_ride: bool,
+    left_traffic: bool,
     /// A velodrome round the route, when the route is a built-in track.
     pub venue: Option<Venue>,
 }
@@ -177,7 +178,7 @@ impl World {
         // Rough alpine tree line, falling with latitude.
         let tree_line = (3600.0 - route.lat0.abs() * 38.0).max(600.0);
         let field = HeightField::new(route.clone(), dem, dem_offset);
-        Self { route, field, buildings: Buildings::default(), scene: Scene::default(), tree_line, road_ride: false, venue: None }
+        Self { route, field, buildings: Buildings::default(), scene: Scene::default(), tree_line, road_ride: false, left_traffic: false, venue: None }
     }
 
     /// A world with OpenStreetMap scenery (forests, water, bridges, tunnels) and buildings.
@@ -191,12 +192,27 @@ impl World {
         let scene = Scene::for_course(&route, scenery, road_ride);
         let tree_line = (3600.0 - route.lat0.abs() * 38.0).max(600.0);
         let field = HeightField::with_kinds(route.clone(), dem, dem_offset, scene.kinds.clone());
-        Self { route, field, buildings: Buildings::default(), scene, tree_line, road_ride, venue: None }.with_buildings(footprints)
+        Self { route, field, buildings: Buildings::default(), scene, tree_line, road_ride, left_traffic: false, venue: None }.with_buildings(footprints)
     }
 
     pub fn with_road_ride(mut self, road_ride: bool) -> Self {
         self.road_ride = road_ride;
         self
+    }
+
+    pub fn with_left_traffic(mut self, left: bool) -> Self {
+        self.left_traffic = left;
+        self
+    }
+
+    /// Visual lateral offset in metres, positive to the rider's right.
+    pub fn rider_offset(&self, sample: usize) -> f64 {
+        let offset = self.scene.rider_offsets.get(sample).copied().unwrap_or(0.0);
+        if self.left_traffic {
+            -offset
+        } else {
+            offset
+        }
     }
 
     /// Makes the route a velodrome's track: banked, painted and as wide as the track, with its
@@ -751,7 +767,13 @@ impl World {
                 // Stones under the water, from a sample before the crossing to one after.
                 _ if self.scene.fords.iter().any(|&f| f.abs_diff(i) <= 1) => FORD,
                 Some(Surface::Dirt) if self.scene.trails.get(i).is_some_and(Option::is_some) && self.half_width(i) * 2.0 < SINGLETRACK_WIDTH => SINGLETRACK,
-                Some(Surface::Asphalt) if !self.scene.marked.get(i).copied().unwrap_or(true) => UNMARKED,
+                Some(Surface::Asphalt) if !self.scene.marked.get(i).copied().unwrap_or(true) => {
+                    if self.road_ride {
+                        PLAIN_ASPHALT
+                    } else {
+                        UNMARKED
+                    }
+                }
                 Some(s) => *s as u8,
                 None => 0,
             })

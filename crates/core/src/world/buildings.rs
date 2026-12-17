@@ -341,3 +341,18 @@ impl Buildings {
         mesh
     }
 }
+
+#[cfg(test)]
+mod height_tests {
+    use super::*;
+
+    #[test]
+    fn three_storeys_and_measured_height_take_precedence_over_the_industrial_default() {
+        let mut tags = HashMap::from([("building".to_string(), "industrial".to_string())]);
+        assert_eq!(height_from_tags(&tags), 8.0);
+        tags.insert("building:levels".into(), "3".into());
+        assert_eq!(height_from_tags(&tags), 10.0);
+        tags.insert("height".into(), "12.5 m".into());
+        assert_eq!(height_from_tags(&tags), 12.5);
+    }
+}

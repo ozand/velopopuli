@@ -328,9 +328,12 @@ export interface FitnessOverview {
 }
 
 export type Course = 'race' | 'road'
+export type TrafficSide = 'right' | 'left'
 
 export interface RideRequest {
   course?: Course
+  /** Visual placement in Road Ride. Older requests default to right-hand traffic. */
+  trafficSide?: TrafficSide
   routeId: string
   workoutId?: string | null
   ghostIds?: string[]

@@ -9,3 +9,5 @@
 | [ADR-005](ADR-005-road-basemap.md) Keep bicycle basemap selection in the route planner | Proposed |
 | [ADR-006](ADR-006-cycling-semantics.md) Preserve cycling semantics in cached map data | Proposed |
 | [ADR-007](ADR-007-water-crossing-surfaces.md) Keep water crossings independent of road surfaces | Proposed |
+| [ADR-008](ADR-008-urban-road-detail.md) Keep urban street detail separate from route geometry | Proposed |
+| [ADR-009](ADR-009-shortbread-water-layers.md) Decode signed waterline layers in Shortbread | Proposed |

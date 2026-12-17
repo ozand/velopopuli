@@ -372,6 +372,8 @@ pub struct Scene {
     pub marked: Vec<bool>,
     /// Reserved lane widths on the left and right in the direction of the ride.
     pub(super) cycle_lanes: Vec<[Option<f64>; 2]>,
+    pub(super) sidewalks: Vec<[Option<super::Sidewalk>; 2]>,
+    pub(super) rider_offsets: Vec<f64>,
     /// Where the route is on a trail rather than a road, per route sample.
     pub trails: Vec<Option<super::surface::Trail>>,
     /// The trail's cross-slope (rise per metre across) per route sample: berms on tight turns.
@@ -878,12 +880,14 @@ struct RouteRoad {
     widths: Vec<f64>,
     marked: Vec<bool>,
     cycle_lanes: Vec<[Option<f64>; 2]>,
+    sidewalks: Vec<[Option<super::Sidewalk>; 2]>,
+    two_lane: Vec<bool>,
     trails: Vec<Option<super::surface::Trail>>,
 }
 
 /// The surface and width at every route sample, and where it is a trail: from the tags of the
 /// mapped way the route follows where the map has them, otherwise guessed from what kind of road it is.
-fn route_road(route: &Route, beside: &Beside, kinds: &[Option<RoadKind>], mapped: &[super::surface::MappedWay], covered: &[bool]) -> RouteRoad {
+fn route_road(route: &Route, beside: &Beside, kinds: &[Option<RoadKind>], mapped: &[super::surface::MappedWay], covered: &[bool], road_ride: bool) -> RouteRoad {
     use super::surface::{highway_marked, highway_width, is_trail, smooth_widths, tidy, Surface, Trail, MAX_WIDTH, MIN_RUN_M, MIN_WIDTH, TRAIL_MIN_WIDTH, TRAIL_WIDTH};
     // Main roads have a centre line; lanes, streets, tracks and paths don't. Off the map: as a main road.
     let mut marked: Vec<bool> = kinds.iter().map(|k| k.is_none_or(|k| matches!(k, RoadKind::Main | RoadKind::Major))).collect();
@@ -915,6 +919,10 @@ fn route_road(route: &Route, beside: &Beside, kinds: &[Option<RoadKind>], mapped
     let mut trails: Vec<Option<Trail>> = kinds.iter().map(|k| matches!(k, Some(RoadKind::Path)).then(Trail::default)).collect();
     // Mapped tags, on the stretches of road that run along the route (not ones crossing it).
     let mut cycle_lanes = vec![[None; 2]; route.n];
+    let mut sidewalks = vec![[None; 2]; route.n];
+    let mut two_lane = vec![false; route.n];
+    let mut explicit_markings = vec![None; route.n];
+    let mut path_width: Vec<bool> = kinds.iter().map(|kind| kind.is_some_and(|k| k.is_path() || k == RoadKind::Track)).collect();
     let mut best = vec![f64::INFINITY; route.n];
     for way in mapped {
         let trail = is_trail(&way.highway, way.surface, way.mtb, way.hiking).then(|| match way.mtb {
@@ -945,14 +953,23 @@ fn route_road(route: &Route, beside: &Beside, kinds: &[Option<RoadKind>], mapped
                 if let Some(w) = width {
                     widths[i] = w;
                 }
+                let street = way.street.filter(|_| road_ride && trail.is_none());
+                explicit_markings[i] = street.and_then(|s| s.markings);
                 marked[i] = highway_marked(&way.highway);
                 trails[i] = trail;
+                path_width[i] = trail.is_some() || matches!(way.highway.as_str(), "cycleway" | "footway" | "path" | "bridleway" | "track" | "steps");
                 let mut lanes = way.cycle_lanes.unwrap_or([None; 2]);
+                // A GPS line already riding near the edge must not receive another lane shift.
+                let centred = d <= (widths[i] * 0.18).min(1.2);
+                let mut walks = street.filter(|_| centred).map_or([None; 2], |s| s.sidewalks);
+                two_lane[i] = centred && street.is_some_and(|s| s.two_way_two_lane) && !matches!(way.bicycle, Some(super::BicycleAccess::Prohibited | super::BicycleAccess::UseSidepath));
                 let (a, b) = (i.saturating_sub(1), (i + 1).min(route.n - 1));
                 if (route.x[b] - route.x[a]) * (w[1].0 - w[0].0) + (route.z[b] - route.z[a]) * (w[1].1 - w[0].1) < 0.0 {
                     lanes.swap(0, 1);
+                    walks.swap(0, 1);
                 }
                 cycle_lanes[i] = lanes;
+                sidewalks[i] = walks;
             }
         }
     }
@@ -978,6 +995,7 @@ fn route_road(route: &Route, beside: &Beside, kinds: &[Option<RoadKind>], mapped
             widths[from..to].fill(OFF_MAP_WIDTH);
             marked[from..to].fill(false);
             trails[from..to].fill(Some(Trail::default()));
+            path_width[from..to].fill(true);
         }
     }
     let min_run = (MIN_RUN_M / route.step).ceil() as usize;
@@ -988,10 +1006,23 @@ fn route_road(route: &Route, beside: &Beside, kinds: &[Option<RoadKind>], mapped
         let minimum = if trail.is_some() || kinds[i].is_some_and(RoadKind::is_path) { TRAIL_MIN_WIDTH } else { MIN_WIDTH };
         *w = w.clamp(minimum, MAX_WIDTH);
     }
-    smooth_widths(&mut widths, ((40.0 / route.step).round() as usize) | 1);
+    let width_window = ((40.0 / route.step).round() as usize) | 1;
+    if road_ride {
+        // A path is a separate facility. A junction can change width without narrowing the street on approach.
+        for (from, to, _) in super::surface::runs(&path_width) {
+            smooth_widths(&mut widths[from..to], width_window);
+        }
+    } else {
+        smooth_widths(&mut widths, width_window);
+    }
     // Like surfaces, a change of markings for less than a short stretch is mapping noise.
     tidy(&mut marked, min_run);
-    RouteRoad { surfaces, widths, marked, cycle_lanes, trails }
+    for (marked, explicit) in marked.iter_mut().zip(explicit_markings) {
+        if let Some(value) = explicit {
+            *marked = value;
+        }
+    }
+    RouteRoad { surfaces, widths, marked, cycle_lanes, sidewalks, two_lane, trails }
 }
 
 impl Scene {
@@ -1080,12 +1111,26 @@ impl Scene {
             *ground = ground.or(structure);
         }
         let covered: Vec<bool> = (0..route.n).map(|i| scene.covers(route, route.x[i], route.z[i])).collect();
-        let mut road = route_road(route, &beside, &nearest_kind, &scenery.ways, &covered);
-        for (marked, roundabout) in road.marked.iter_mut().zip(roundabout) {
+        let mut road = route_road(route, &beside, &nearest_kind, &scenery.ways, &covered, road_ride);
+        for (i, roundabout) in roundabout.into_iter().enumerate() {
             if roundabout {
-                *marked = false;
+                road.marked[i] = false;
+                road.two_lane[i] = false;
             }
         }
+        let eligible: Vec<_> = (0..route.n).map(|i| road.two_lane[i] && scene.kinds[i] == OPEN && road.trails[i].is_none()).collect();
+        scene.rider_offsets = vec![0.0; route.n];
+        for (from, to, on) in super::surface::runs(&eligible) {
+            if !on {
+                continue;
+            }
+            for i in from..to {
+                let entry = if from == 0 { 1.0 } else { (i - from) as f64 * route.step / 12.0 };
+                let exit = if to == route.n { 1.0 } else { (to - i - 1) as f64 * route.step / 12.0 };
+                scene.rider_offsets[i] = road.widths[i] * 0.25 * entry.min(exit).min(1.0);
+            }
+        }
+        scene.sidewalks = road.sidewalks;
         (scene.surfaces, scene.widths, scene.marked, scene.trails) = (road.surfaces, road.widths, road.marked, road.trails);
         scene.cycle_lanes = road.cycle_lanes;
         scene.banks = super::berms::banks(route, &scene.trails, &scene.widths, &scene.kinds);

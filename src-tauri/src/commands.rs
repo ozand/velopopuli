@@ -331,13 +331,13 @@ pub async fn ride_start(app: AppHandle, state: State<'_, AppState>, request: Rid
     Ok(init)
 }
 
-/// The route's per-sample arrays as seven consecutive f64 blocks: x, z, lat, lon, elevation,
-/// gradient, and the width of the road.
+/// The route's per-sample f64 blocks: x, z, lat, lon, elevation, gradient, road width,
+/// cross-slope, dip, and the visual rider offset (positive to the right of travel).
 #[tauri::command]
 pub fn ride_route_data(state: State<AppState>) -> Res<Response> {
     let session = state.current_session()?;
     let r = &session.world.route;
-    let mut out = Vec::with_capacity(r.n * 72);
+    let mut out = Vec::with_capacity(r.n * 80);
     for block in [&r.x, &r.z, &r.lat, &r.lon] {
         block.iter().for_each(|v| out.extend_from_slice(&v.to_le_bytes()));
     }
@@ -347,6 +347,7 @@ pub fn ride_route_data(state: State<AppState>) -> Res<Response> {
     (0..r.n).for_each(|i| out.extend_from_slice(&(session.world.half_width(i) * 2.0).to_le_bytes()));
     (0..r.n).for_each(|i| out.extend_from_slice(&session.world.bank(i).to_le_bytes()));
     (0..r.n).for_each(|i| out.extend_from_slice(&session.world.dip(i).to_le_bytes()));
+    (0..r.n).for_each(|i| out.extend_from_slice(&session.world.rider_offset(i).to_le_bytes()));
     Ok(Response::new(out))
 }
 
@@ -1235,6 +1236,7 @@ pub struct SmokeConfig {
     /// Ride the route this way: `reverse` or `outAndBack` (VP_SMOKE_DIRECTION).
     direction: Option<String>,
     course: Option<String>,
+    traffic_side: Option<String>,
 }
 
 /// Automated check only: saves window frame `index` as `<name>.frames/NNNN.png`, for demo clips.
@@ -1273,6 +1275,7 @@ pub fn smoke_config() -> Option<SmokeConfig> {
         resume: std::env::var_os("VP_SMOKE_RESUME").is_some(),
         direction: std::env::var("VP_SMOKE_DIRECTION").ok(),
         course: std::env::var("VP_SMOKE_COURSE").ok(),
+        traffic_side: std::env::var("VP_SMOKE_TRAFFIC_SIDE").ok(),
     })
 }
 

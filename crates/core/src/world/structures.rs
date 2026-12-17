@@ -88,8 +88,56 @@ impl World {
             venue.dress(self, &mut out.lit);
         } else {
             self.paint_cycle_lanes(&mut out);
+            self.build_sidewalks(&mut out.lit);
         }
         out
+    }
+
+    /// Build explicitly mapped attached walkways, leaving the mouth of crossing streets open.
+    fn build_sidewalks(&self, mesh: &mut TriMesh) {
+        let walk = &self.scene.sidewalks;
+        let kinds = self.field.kinds();
+        let slab = rgb([0.60, 0.59, 0.55]);
+        let kerb = rgb([0.47, 0.46, 0.43]);
+        for (i, section) in walk.windows(2).enumerate() {
+            if kinds[i] != super::OPEN || kinds[i + 1] != super::OPEN {
+                continue;
+            }
+            for side in 0..2 {
+                let (Some(a), Some(b)) = (section[0][side], section[1][side]) else { continue };
+                let sign = if side == 0 { 1.0 } else { -1.0 };
+                let edge = |j| self.half_width(j) * sign;
+                let a0 = self.beside(i, edge(i), a.kerb + 0.015);
+                let a1 = self.beside(i, edge(i) + sign * a.width, a.kerb + 0.015);
+                let b0 = self.beside(i + 1, edge(i + 1), b.kerb + 0.015);
+                let b1 = self.beside(i + 1, edge(i + 1) + sign * b.width, b.kerb + 0.015);
+                let centre = ((a0[0] + a1[0] + b0[0] + b1[0]) * 0.25, (a0[2] + a1[2] + b0[2] + b1[2]) * 0.25);
+                let chunk = |m: f64| (m / super::CHUNK).floor() as i32;
+                let (tx, tz) = self.heading(i);
+                let middle = |u: P3, v: P3| ((u[0] + v[0]) * 0.5, (u[2] + v[2]) * 0.5);
+                let crossed = self.scene.roads_in(chunk(centre.0), chunk(centre.1)).any(|strip| {
+                    let (dx, dz) = (strip.b.0 - strip.a.0, strip.b.1 - strip.a.1);
+                    !strip.cap
+                        && !strip.kind.is_path()
+                        && !strip.kind.is_rail()
+                        && (tx * dx + tz * dz).abs() < 0.85 * dx.hypot(dz)
+                        && [middle(a0, a1), centre, middle(b0, b1)].into_iter().any(|p| super::scenery::to_segment(p, strip.a, strip.b) < strip.half + 0.75)
+                });
+                if crossed {
+                    continue;
+                }
+                mesh.quad([a0, a1, b1, b0], [0.0, 1.0, 0.0], [slab; 4]);
+                if a.kerb > 0.0 || b.kerb > 0.0 {
+                    let bottom = |mut p: P3, h: f64| {
+                        p[1] -= h + 0.015;
+                        p
+                    };
+                    let (nx, nz) = (tz * sign, -tx * sign);
+                    mesh.quad([a0, b0, bottom(b0, b.kerb), bottom(a0, a.kerb)], [-nx, 0.0, -nz], [kerb; 4]);
+                    mesh.quad([a1, b1, bottom(b1, b.kerb), bottom(a1, a.kerb)], [nx, 0.0, nz], [kerb; 4]);
+                }
+            }
+        }
     }
 
     /// Paint the inside edge of a mapped bicycle lane on the existing road mesh.
