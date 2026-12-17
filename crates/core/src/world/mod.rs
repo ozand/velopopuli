@@ -332,7 +332,7 @@ impl World {
         let mut footprints: Vec<_> = self
             .scene
             .roads_in(cx, cz)
-            .filter(|s| !s.cap && !s.steel && matches!(s.kind, RoadKind::Service | RoadKind::Minor | RoadKind::Main | RoadKind::Major | RoadKind::Cycleway))
+            .filter(|s| !s.cap && pavement::profiled(s) && (s.casing || !s.kind.marked() || s.lanes == Some(1)))
             .map(|s| s.corners)
             .collect();
         let r = &self.route;
@@ -352,7 +352,7 @@ impl World {
                 continue;
             }
             let paved = |j| self.field.kinds()[j] == OPEN && self.scene.surfaces.get(j).is_none_or(|s| matches!(s, Surface::Asphalt | Surface::Concrete | Surface::Cobbles));
-            if paved(i) && paved(i + 1) {
+            if !self.road_follows_map(i) && paved(i) && paved(i + 1) {
                 let [a0, a1] = corners(i);
                 let [b0, b1] = corners(i + 1);
                 footprints.push([a0, a1, b1, b0]);
@@ -383,13 +383,14 @@ impl World {
         let mut level = vec![f64::INFINITY; pad * pad];
         // Under a road the ground loses its fine unevenness, or the road would ripple with it.
         let mut roughness = vec![1.0f64; pad * pad];
-        let mut pavement_ceiling = vec![f64::INFINITY; pad * pad];
         for strip in scene.roads_in(cx, cz) {
             let reach = strip.half + scenery::CALM_TO;
             let paved = watery && !strip.cap && !strip.casing && matches!(strip.kind, RoadKind::Service | RoadKind::Minor | RoadKind::Main | RoadKind::Major);
-            let dry_edge = strip.half + cell * std::f64::consts::SQRT_2;
+            // Road Ride clips the water mesh at actual pavement edges below.
+            // Keep a shallow, stable bank without suppressing a whole cell of river.
+            let dry_edge = strip.half + if self.road_ride { 0.5 } else { cell * std::f64::consts::SQRT_2 };
             let shore_edge = dry_edge + cell * 0.5;
-            let bounds = if paved || pavement::profiled(strip) { reach.max(shore_edge) } else { reach };
+            let bounds = if paved { reach.max(shore_edge) } else { reach };
             let span = |a: f64, b: f64, origin: f64| {
                 ((((a.min(b) - bounds - origin) / cell).ceil() + m as f64).max(0.0) as usize, ((((a.max(b) + bounds - origin) / cell).floor() + m as f64 + 1.0).max(0.0) as usize).min(pad))
             };
@@ -402,16 +403,8 @@ impl World {
                     let d = scenery::to_segment(at, strip.a, strip.b);
                     let k = j * pad + i;
                     roughness[k] = roughness[k].min(smoothstep(strip.half + scenery::CALM_FROM, reach, d));
-                    // A lattice vertex can feed a triangle up to one cell diagonal away
-                    // from the street. Keep its ground below the independently fitted pavement.
-                    if d < dry_edge && pavement::profiled(strip) && !strip.casing {
-                        if let Some(y) = self.road_top(strip, at) {
-                            pavement_ceiling[k] = pavement_ceiling[k].min(y - 0.20);
-                        }
-                    }
                     if paved {
-                        // Keep every terrain triangle under the carriageway dry. Stop at the
-                        // mapped segment ends so the approaches do not cover a bridge's span.
+                        // Stop at the segment ends so approaches do not dry out a bridge span.
                         let along = (at.0 - strip.a.0) * dx + (at.1 - strip.a.1) * dz;
                         if (0.0..=length_sq).contains(&along) {
                             lake[k] = lake[k].min(smoothstep(dry_edge, shore_edge, d));
@@ -429,13 +422,15 @@ impl World {
                 let at = (x0 + (i as f64 - m as f64) * cell, z0 + (j as f64 - m as f64) * cell);
                 let k = j * pad + i;
                 let p = self.field.probe(at.0, at.1, if shore { 0.0 } else { roughness[k] });
-                h[k] = p.ground;
+                h[k] = if self.road_ride && !p.trench && !mapped_water && p.road == p.open { self.buildings.graded_ground(at, p.ground) } else { p.ground };
                 near[k] = p.road;
                 open[k] = p.open;
                 trench[k] = p.trench;
                 // A road that crosses water without a mapped bridge stays on a causeway.
                 if mapped_water && !p.trench {
-                    lake[k] = lake[k].min(smoothstep(4.0, 12.0, p.open));
+                    if !self.road_ride || !scene.beside_route(&self.route, at).is_some_and(|kerb| self.road_follows_map(kerb.segment)) {
+                        lake[k] = lake[k].min(smoothstep(4.0, 12.0, p.open));
+                    }
                     level[k] = p.surface - WATER_DROP;
                 } else {
                     lake[k] = 0.0;
@@ -490,6 +485,7 @@ impl World {
                                 let steps = (reach / self.route.step).ceil() as usize + 1;
                                 let from = kerb.segment.saturating_sub(steps);
                                 let to = (kerb.segment + steps).min(self.route.n - 2);
+                                let mut nearest_gap = (f64::INFINITY, 0.0, 0.0);
                                 let mut bank_weight = if self.road_follows_map(kerb.segment) { 1.0 } else { influence(kerb.d, kerb.half) };
                                 for j in (from..=to).filter(|&j| !self.road_follows_map(j)) {
                                     let [Some(start), Some(end)] = [self.ride_pavement.get(j).copied().flatten(), self.ride_pavement.get(j + 1).copied().flatten()] else { continue };
@@ -498,11 +494,18 @@ impl World {
                                     let distance = (at.0 - q.0).hypot(at.1 - q.1);
                                     let half = self.half_width(j).max(self.half_width(j + 1));
                                     bank_weight = f64::min(bank_weight, influence(distance, half));
-                                    if distance < half + diagonal {
+                                    if distance < half + diagonal && distance < nearest_gap.0 {
                                         let length = (a.0 - b.0).hypot(a.1 - b.1).max(1e-6);
                                         let t = (a.0 - q.0).hypot(a.1 - q.1) / length;
-                                        h[k] = h[k].min(start + (end - start) * t - 0.20);
+                                        nearest_gap = (distance, half, start + (end - start) * t - height::SHOULDER_DROP);
                                     }
+                                }
+                                let (distance, half, grade) = nearest_gap;
+                                if distance.is_finite() {
+                                    // The fallback ribbon has a slightly higher visual lift
+                                    // than mapped asphalt. Leave room for both at a transition.
+                                    let fill = height::bank(distance, grade - ROAD_LIFT, h[k], &height::Bank::side(half));
+                                    h[k] = h[k].max(fill).min(grade);
                                 }
                                 bank_weight
                             }
@@ -521,22 +524,77 @@ impl World {
                         .filter(|(s, _, d)| *d < height::Bank::side(s.half).reach)
                         .min_by(|a, b| a.2.total_cmp(&b.2));
                     if let Some((s, q, d)) = nearest {
-                        let central_ground = self.field.probe(q.0, q.1, 0.0);
-                        let level = self.road_top(s, q).map_or(central_ground.ground, |pavement| pavement - 0.20);
+                        let level = self.road_top(s, q).map_or_else(|| self.field.probe(q.0, q.1, 0.0).ground, |pavement| pavement - height::SHOULDER_DROP);
                         h[k] += (height::bank(d, level, h[k], &height::Bank::side(s.half)) - h[k]) * weight;
                     }
                 }
             }
         }
-        for (height, ceiling) in h.iter_mut().zip(pavement_ceiling) {
-            *height = height.min(ceiling);
+        if self.road_ride {
+            // The piecewise-linear ground can only pierce a paved strip at a grid
+            // vertex or where its perimeter meets a grid edge. Lower the incident
+            // triangles by their actual excess, preserving the longitudinal grade.
+            let mut lower = vec![0.0_f64; h.len()];
+            let local = |(x, z): (f64, f64)| ((x - x0) / cell + m as f64, (z - z0) / cell + m as f64);
+            for strip in banked.iter().filter(|s| pavement::profiled(s)) {
+                let mut check = |(fx, fz): (f64, f64)| {
+                    if fx < 0.0 || fz < 0.0 || fx >= (pad - 1) as f64 || fz >= (pad - 1) as f64 {
+                        return;
+                    }
+                    let at = (x0 + (fx - m as f64) * cell, z0 + (fz - m as f64) * cell);
+                    let Some(y) = self.road_top(strip, at) else { return };
+                    let excess = on_mesh(&h, pad, fx, fz) - y + height::SHOULDER_DROP;
+                    if excess <= 0.0 {
+                        return;
+                    }
+                    let k = fz as usize * pad + fx as usize;
+                    let (u, v) = (fx.fract(), fz.fract());
+                    let corners = if u + v <= 1.0 { [(k, 1.0 - u - v), (k + 1, u), (k + pad, v)] } else { [(k + pad + 1, u + v - 1.0), (k + 1, 1.0 - v), (k + pad, 1.0 - u)] };
+                    // The weighted corrections sum to the excess at the contact
+                    // point. A distant corner with negligible weight barely moves.
+                    let scale = excess / corners.iter().map(|(_, weight)| weight * weight).sum::<f64>();
+                    for (index, weight) in corners {
+                        lower[index] = lower[index].max(weight * scale);
+                    }
+                };
+                let corners = strip.corners.map(local);
+                let span = |values: [f64; 4]| {
+                    let lo = values.into_iter().fold(f64::INFINITY, f64::min).ceil() as i32;
+                    let hi = values.into_iter().fold(f64::NEG_INFINITY, f64::max).floor() as i32;
+                    lo.max(0)..=hi.min(pad as i32 - 1)
+                };
+                for z in span(corners.map(|p| p.1)) {
+                    for x in span(corners.map(|p| p.0)) {
+                        let at = (x as f64, z as f64);
+                        if pavement::contains(&corners, at) {
+                            check(at);
+                        }
+                    }
+                }
+                for i in 0..4 {
+                    let ((x, z), (end_x, end_z)) = (corners[i], corners[(i + 1) % 4]);
+                    check((x, z));
+                    for (a, b) in [(x, end_x), (z, end_z), (x + z, end_x + end_z)] {
+                        for line in (a.min(b).floor() as i32 + 1)..(a.max(b).ceil() as i32) {
+                            let t = (line as f64 - a) / (b - a);
+                            check((x + t * (end_x - x), z + t * (end_z - z)));
+                        }
+                    }
+                }
+            }
+            for (height, amount) in h.iter_mut().zip(lower) {
+                *height -= amount;
+            }
         }
         let row = CELLS + 1;
         let mut mesh = GridMesh {
             positions: Vec::with_capacity(row * row * 3),
             normals: Vec::with_capacity(row * row * 3),
             colors: Vec::with_capacity(row * row * 3),
-            buildings: self.buildings.mesh(cx, cz),
+            buildings: self.buildings.mesh_on(cx, cz, |(x, z)| {
+                let (fx, fz) = ((x - x0) / cell + m as f64, (z - z0) / cell + m as f64);
+                (self.road_ride && fx >= 0.0 && fz >= 0.0 && fx < (pad - 1) as f64 && fz < (pad - 1) as f64).then(|| on_mesh(&h, pad, fx, fz))
+            }),
             ..Default::default()
         };
         for j in 0..row {
@@ -560,6 +618,8 @@ impl World {
             }
         }
 
+        let strips = scene.strips.get(&(cx, cz)).filter(|_| self.field.has_dem());
+        let paved = if self.road_ride && (strips.is_some() || wet.contains(&true)) { self.water_road_footprints(cx, cz) } else { Vec::new() };
         // Lakes and wide rivers: a sheet over every cell that touches water, on the same
         // triangles as the ground, so the two meet in a clean shoreline.
         if watery {
@@ -570,16 +630,25 @@ impl World {
                     if !corners.iter().any(|c| wet[c.0]) || corners.iter().any(|c| trench[c.0]) {
                         continue;
                     }
-                    for (k, ci, cj) in corners {
-                        mesh.water.extend_from_slice(&[(x0 + ci as f64 * cell) as f32, level[k] as f32, (z0 + cj as f64 * cell) as f32]);
-                        mesh.water_colors.extend_from_slice(if wet[k] { &deep } else { &shallow });
+                    let points = corners.map(|(k, ci, cj)| [(x0 + ci as f64 * cell) as f32, level[k] as f32, (z0 + cj as f64 * cell) as f32]);
+                    if !paved.is_empty() && water_clip::overlaps_cell(points[0], points[5], &paved) {
+                        for triangle in [[points[0], points[1], points[2]], [points[3], points[4], points[5]]] {
+                            for p in water_clip::outside_roads(triangle, &paved).into_iter().flatten() {
+                                mesh.water.extend_from_slice(&p);
+                                mesh.water_colors.extend_from_slice(&shallow);
+                            }
+                        }
+                    } else {
+                        for (point, (k, _, _)) in points.into_iter().zip(corners) {
+                            mesh.water.extend_from_slice(&point);
+                            mesh.water_colors.extend_from_slice(if wet[k] { &deep } else { &shallow });
+                        }
                     }
                 }
             }
         }
         // Rivers and streams mapped as lines: ribbons laid on the terrain mesh.
-        if let Some(strips) = scene.strips.get(&(cx, cz)).filter(|_| self.field.has_dem()) {
-            let paved = if self.road_ride { self.water_road_footprints(cx, cz) } else { Vec::new() };
+        if let Some(strips) = strips {
             let colour = linear(WATER);
             for s in strips {
                 let mid = ((s.a.0 + s.b.0) / 2.0, (s.a.1 + s.b.1) / 2.0);
@@ -588,13 +657,18 @@ impl World {
                 // the trail, over its dipped bed and under its surface either side.
                 let ford = self.scene.fords.iter().copied().find(|&f| (self.route.x[f] - mid.0).hypot(self.route.z[f] - mid.1) < FORD_STREAM_M);
                 let cap = ford.map_or(f64::INFINITY, |f| self.ford_level(f));
-                // Not where a lake already covers it, nor across the road (a culvert), nor over a tunnel.
-                if wet[k] || trench[k] || (!self.road_ride && open[k] < 7.0 && ford.is_none()) {
+                // A river can be narrower than the ground grid. Keep its continuous
+                // centre ribbon even where a single wet vertex also supplies a sheet.
+                let river = self.road_ride && s.half >= 3.5;
+                if (wet[k] && !river) || trench[k] || (!self.road_ride && open[k] < 7.0 && ford.is_none()) {
                     continue;
                 }
                 let corner = |p: (f64, f64), n: (f64, f64), side: f64| {
                     let (x, z) = (p.0 + n.0 * s.half * side, p.1 + n.1 * s.half * side);
-                    [x as f32, (on_mesh(&h, pad, (x - x0) / cell + m as f64, (z - z0) / cell + m as f64) + 0.3).min(cap) as f32, z as f32]
+                    let (u, v) = ((x - x0) / cell + m as f64, (z - z0) / cell + m as f64);
+                    let ground = on_mesh(&h, pad, u, v);
+                    let y = if river && watery { (ground + 0.06).max(on_mesh(&level, pad, u, v)) } else { ground + 0.3 };
+                    [x as f32, y.min(cap) as f32, z as f32]
                 };
                 let (a0, a1, b0, b1) = (corner(s.a, s.na, -1.0), corner(s.a, s.na, 1.0), corner(s.b, s.nb, -1.0), corner(s.b, s.nb, 1.0));
                 // Wound to face upward, like the lake sheets.
@@ -641,9 +715,7 @@ impl World {
             covered_edge: &covered_edge,
         };
         let mut laid = TriMesh::default();
-        for strip in scene.roads_in(cx, cz) {
-            ground.lay(&mut laid, strip);
-        }
+        ground.lay_network(&mut laid, scene.roads_in(cx, cz), &scene.marked_crossings);
         mesh.roads = laid;
 
         let streams = scene.strips.get(&(cx, cz)).map_or(&[][..], |v| v);
@@ -1052,6 +1124,33 @@ mod ground_profile_tests {
     }
 
     #[test]
+    fn an_uphill_shoulder_does_not_sink_to_the_previous_segment() {
+        let start = RawPoint { lat: 45.0, lon: 7.0, ele: Some(100.0) };
+        let end = RawPoint { lat: 45.006, lon: 7.0, ele: Some(100.0) };
+        let route = Arc::new(build_route("main route", &[start, end]).unwrap());
+        let line = (-18..=18)
+            .map(|i| {
+                let (lat, lon) = route.to_lat_lon(80.0, f64::from(i * 10));
+                [lat, lon]
+            })
+            .collect();
+        let scenery = Scenery { roads: vec![Road { kind: RoadKind::Main, oneway: false, bicycle: None, line }], ..Default::default() };
+        let mut world = World::with_map_course(route, None, 0.0, Some(&scenery), &[], true);
+        for strip in world.scene.roads_in(0, 0) {
+            if let Some((line, i)) = strip.profile_segment {
+                world.road_profiles[line][i] = 100.0 + strip.a.1 * 0.05;
+                world.road_profiles[line][i + 1] = 100.0 + strip.b.1 * 0.05;
+            }
+        }
+        let mesh = world.chunk(0, 0);
+        for z in 2..15 {
+            let ground = mesh.positions[(z * (CELLS + 1) + 8) * 3 + 1];
+            let top = 100.05 + z as f32 * 0.5;
+            assert!((0.03..0.10).contains(&(top - ground)), "station {z}: road {top}, ground {ground}");
+        }
+    }
+
+    #[test]
     fn mapped_ridden_ground_meets_pavement_even_if_the_gpx_height_differs() {
         let start = RawPoint { lat: 45.0, lon: 7.0, ele: Some(100.0) };
         let end = RawPoint { lat: 45.006, lon: 7.0, ele: Some(100.0) };
@@ -1066,7 +1165,7 @@ mod ground_profile_tests {
         let mesh = world.chunk(0, 0);
         for x in [0, 1] {
             let height = mesh.positions[(6 * (CELLS + 1) + x) * 3 + 1];
-            assert!((height - 103.85).abs() < 0.05, "roadbed height: {height}");
+            assert!((height - 103.99).abs() < 0.05, "roadbed height: {height}");
         }
     }
 

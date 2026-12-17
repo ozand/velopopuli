@@ -13,6 +13,8 @@ use crate::gpx::Route;
 /// Ground is flat at road level within this distance of the centreline (a terrain cell
 /// beyond the widest road, so no cell can tilt up over its edge)…
 const FLAT: f64 = 16.0;
+/// Visible step from the pavement to a settled shoulder, in metres.
+pub(super) const SHOULDER_DROP: f64 = 0.06;
 /// Below the road it can fall away sooner, from this distance: a cell leaning down past the
 /// edge goes under the road, whose embankment and retaining wall cover it.
 const FILL_FROM: f64 = 8.0;
@@ -348,7 +350,7 @@ impl HeightField {
             ground = ground.min(limit);
         } else if open.0 < BLEND && self.visual_ground_fords.as_ref().is_some_and(|fords| !fords.iter().any(|&i| (route.x[i] - x).hypot(route.z[i] - z) <= super::FORD_REACH)) {
             // The pavement, ground mesh and buildings share this visual terrain reference.
-            let bed = self.roadbed_ground(x, z) - 0.20;
+            let bed = self.roadbed_ground(x, z) - SHOULDER_DROP;
             ground = mix(bed, ground, smoothstep(25.0, BLEND, open.0));
         }
         Probe { ground, surface: ground, road, open: open.0, trench: false }

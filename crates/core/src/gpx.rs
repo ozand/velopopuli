@@ -406,6 +406,12 @@ pub fn build_route(name: &str, raw: &[RawPoint]) -> Result<Route, String> {
 }
 
 pub fn build_route_with_step(name: &str, raw: &[RawPoint], step: f64) -> Result<Route, String> {
+    resample_route(name, raw, step, true)
+}
+
+/// The imported track has already been smoothed before matching. A second
+/// corner-cutting pass would move shared OSM junctions off the pavement.
+pub(crate) fn resample_route(name: &str, raw: &[RawPoint], step: f64, smooth_corners: bool) -> Result<Route, String> {
     // Drop stationary duplicates so every segment has a direction.
     let mut pts: Vec<RawPoint> = Vec::with_capacity(raw.len());
     for p in raw {
@@ -420,7 +426,7 @@ pub fn build_route_with_step(name: &str, raw: &[RawPoint], step: f64) -> Result<
     if first_cum[pts.len() - 1] < 100.0 {
         return Err("This route is shorter than 100 m.".into());
     }
-    let pts = round_corners(&pts, &first_cum, step);
+    let pts = if smooth_corners { round_corners(&pts, &first_cum, step) } else { pts };
     let cum = cumulative(&pts);
     let raw_total = cum[pts.len() - 1];
 

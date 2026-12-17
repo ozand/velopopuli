@@ -2,7 +2,9 @@
 
 use std::collections::HashMap;
 
-use crate::gpx::{build_route_with_step, RawPoint, Route};
+#[cfg(test)]
+use crate::gpx::build_route_with_step;
+use crate::gpx::{resample_route, RawPoint, Route};
 
 use super::scenery::{nearest_on_segment, resample, RoadKind, Scenery};
 use super::BicycleAccess;
@@ -118,12 +120,77 @@ fn on_restricted_busway(index: &HashMap<(i32, i32), Vec<[Point; 2]>>, ends: [Poi
     })
 }
 
+fn motor(segment: Segment, roads: &[&super::Road]) -> bool {
+    !segment.structure && segment.access_penalty == 0.0 && matches!(roads[segment.way].kind, RoadKind::Major | RoadKind::Main | RoadKind::Minor | RoadKind::Service)
+}
+
+/// Follow a matched arm towards a missing corner. Tile cuts may split a street
+/// across several ways. Only continue along connected, aligned segments.
+fn arm(start: Candidate, previous: Point, reverse: bool, roads: &[&super::Road], index: &HashMap<(i32, i32), Vec<Segment>>) -> Vec<Point> {
+    let mut arm = vec![start.foot];
+    let mut last = previous;
+    let mut length = 0.0;
+    while length < 60.0 {
+        let p = *arm.last().unwrap();
+        let (cx, cz) = cell(p);
+        let mut best = None;
+        let mut alignment = 0.85;
+        for x in cx - 1..=cx + 1 {
+            for z in cz - 1..=cz + 1 {
+                for &seg in index.get(&(x, z)).into_iter().flatten().filter(|s| motor(**s, roads)) {
+                    let [a, b] = seg.nodes;
+                    if distance(p, nearest_on_segment(p, a, b)) > 0.4 {
+                        continue;
+                    }
+                    for (q, backwards) in [(a, true), (b, false)] {
+                        if seg.oneway && backwards != reverse || distance(p, q) < 0.4 {
+                            continue;
+                        }
+                        let cosine = ((p.0 - last.0) * (q.0 - p.0) + (p.1 - last.1) * (q.1 - p.1)) / (distance(p, last) * distance(p, q)).max(1e-8);
+                        if cosine > alignment {
+                            alignment = cosine;
+                            best = Some(q);
+                        }
+                    }
+                }
+            }
+        }
+        let Some(next) = best else { break };
+        length += distance(p, next);
+        arm.push(next);
+        last = p;
+    }
+    arm
+}
+
+/// Reconnect a short GPS shortcut only at a mapped vertex on both arms.
+/// A transverse line crossing in plan alone is insufficient evidence.
+fn corner(incoming: &[Point], outgoing: &[Point]) -> Option<Vec<Point>> {
+    for (i, a) in incoming.windows(2).enumerate() {
+        for (j, b) in outgoing.windows(2).enumerate() {
+            for (p, other) in [(a[1], b), (b[1], a)] {
+                if distance(p, nearest_on_segment(p, other[0], other[1])) > 0.6 {
+                    continue;
+                }
+                let mut path = incoming[..=i].to_vec();
+                path.push(p);
+                path.extend(outgoing[..=j].iter().rev());
+                if path.windows(2).map(|w| distance(w[0], w[1])).sum::<f64>() <= 100.0 {
+                    return Some(path);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Keeps the GPX wherever there is no supported way. None means the input route can be reused.
 pub fn match_road(route: &Route, scenery: &Scenery) -> Option<(Route, Vec<bool>)> {
     let point = |i| (route.x[i], route.z[i]);
     let mut index: HashMap<(i32, i32), Vec<Segment>> = HashMap::new();
     let busways = restricted_busways(route, scenery);
-    let roads = scenery.roads.iter().filter(|r| !r.kind.is_rail()).map(|r| {
+    let surface_roads: Vec<_> = scenery.roads.iter().filter(|r| !r.kind.is_rail()).collect();
+    let roads = surface_roads.iter().map(|r| {
         let check_busway = r.kind == RoadKind::Minor && !matches!(r.bicycle, Some(BicycleAccess::Allowed | BicycleAccess::Limited));
         (&r.line, r.oneway, r.bicycle.map_or(0.0, BicycleAccess::match_penalty), false, check_busway)
     });
@@ -202,9 +269,62 @@ pub fn match_road(route: &Route, scenery: &Scenery) -> Option<(Route, Vec<bool>)
         return None;
     }
 
+    // A turn may briefly snap to a crossing footway before losing the street.
+    let mut turns = HashMap::new();
+    for i in 1..matched.len() - 1 {
+        let Some(a) = matched[i].filter(|c| motor(c.segment, &surface_roads)) else { continue };
+        if matched[i + 1].is_some_and(|c| motor(c.segment, &surface_roads)) {
+            continue;
+        }
+        let Some(prev) = matched[i - 1].filter(|c| c.segment.way == a.segment.way) else { continue };
+        let end = (i + 1..(i + 2 + (45.0 / route.step) as usize).min(matched.len() - 1)).find(|&j| matched[j].is_some_and(|c| motor(c.segment, &surface_roads)));
+        let Some(j) = end else { continue };
+        let b = matched[j].unwrap();
+        let Some(next) = matched[j + 1].filter(|c| c.segment.way == b.segment.way) else { continue };
+        if matched[i + 1..j].iter().all(Option::is_some) || matched[i + 1..j].iter().flatten().any(|c| c.segment.structure || surface_roads[c.segment.way].kind != RoadKind::Footway) {
+            continue;
+        }
+        // Within one way only reconnect consecutive edges at their own shared
+        // vertex. Searching for another intersection could shortcut a hairpin.
+        if a.segment.way == b.segment.way {
+            if let Some(&node) = a.segment.nodes.iter().find(|p| b.segment.nodes.contains(p)) {
+                let length = distance(a.foot, node) + distance(node, b.foot);
+                if (length - (b.chainage - a.chainage).abs()).abs() < 0.1 && length <= 60.0 && a.segment.nodes != b.segment.nodes {
+                    turns.insert(i, (j, vec![a.foot, node, b.foot]));
+                }
+            }
+            continue;
+        }
+        let incoming = arm(a, prev.foot, false, &surface_roads, &index);
+        let outgoing = arm(b, next.foot, true, &surface_roads, &index);
+        if let Some(path) = corner(&incoming, &outgoing) {
+            turns.insert(i, (j, path));
+        }
+    }
+
     // Fade back into GPX geometry near an unmatched stretch instead of shifting laterally in one sample.
     let mut points = Vec::with_capacity(route.n);
+    let mut resume = 0;
+    let mut supported_turns = Vec::new();
     for (i, candidate) in matched.iter().enumerate() {
+        if i < resume {
+            continue;
+        }
+        if let Some((j, path)) = turns.get(&i) {
+            supported_turns.extend(resample(path, REACH));
+            let length = path.windows(2).map(|w| distance(w[0], w[1])).sum::<f64>();
+            let mut along = 0.0;
+            for (k, &(x, z)) in path.iter().enumerate() {
+                if k > 0 {
+                    along += distance(path[k - 1], path[k]);
+                }
+                let (lat, lon) = route.to_lat_lon(x, z);
+                let ele = route.ele[i] as f64 + (route.ele[*j] - route.ele[i]) as f64 * along / length.max(1e-6);
+                points.push(RawPoint { lat, lon, ele: route.has_elevation.then_some(ele) });
+            }
+            resume = j + 1;
+            continue;
+        }
         let base = point(i);
         let (x, z) = candidate.map_or(base, |c| {
             let blend = [1, 2]
@@ -221,13 +341,16 @@ pub fn match_road(route: &Route, scenery: &Scenery) -> Option<(Route, Vec<bool>)
         points[last].lat = points[0].lat;
         points[last].lon = points[0].lon;
     }
-    let rebuilt = build_route_with_step(&route.name, &points, route.step).ok()?;
+    let rebuilt = resample_route(&route.name, &points, route.step, false).ok()?;
     // Matching/profile alignment only needs a local coverage mask within the modest snap distance.
     let mut support: HashMap<(i32, i32), Vec<Point>> = HashMap::new();
     for (i, m) in matched.iter().enumerate() {
         if m.is_some() {
             support.entry(cell(point(i))).or_default().push(point(i));
         }
+    }
+    for p in supported_turns {
+        support.entry(cell(p)).or_default().push(p);
     }
     let mask = rebuilt
         .x
@@ -326,6 +449,22 @@ mod tests {
         assert!(matched.iter().filter(|&&m| m).count() > route.n * 9 / 10);
         assert!((0..route.n).filter(|&i| (25.0..112.0).contains(&metre(i))).all(|i| level(i).abs() < 1.0));
         assert!((0..route.n).filter(|&i| level(i) > 22.0).all(|i| (metre(i) - 140.0).abs() < 1.0));
+    }
+
+    #[test]
+    fn connects_a_cut_corner_through_a_split_side_street() {
+        let raw = coast(&[(-120., 0.), (-20., 0.), (-12., 5.), (-9., 12.), (-7., 28.), (0., 36.), (0., 130.)]);
+        let roads = vec![road(&[(-120., 0.), (-8., 0.), (100., 0.)]), road(&[(0., 0.), (0., 20.)]), road(&[(0., 20.), (0., 150.)])];
+        let (route, _) = match_road(&raw, &Scenery { roads, ..Default::default() }).unwrap();
+        assert!(route.lat.iter().zip(&route.lon).any(|(lat, lon)| lat.hypot(*lon) * 111000. < 3.));
+    }
+
+    #[test]
+    fn keeps_an_internal_bend_on_the_same_service_way() {
+        let raw = coast(&[(-120., 0.), (-15., 0.), (-8., 8.), (0., 18.), (0., 130.)]);
+        let roads = vec![road(&[(-120., 0.), (0., 0.), (0., 150.)])];
+        let (route, _) = match_road(&raw, &Scenery { roads, ..Default::default() }).unwrap();
+        assert!(route.lat.iter().zip(&route.lon).any(|(lat, lon)| lat.hypot(*lon) * 111000. < 3.));
     }
 
     #[test]

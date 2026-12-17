@@ -89,7 +89,102 @@ fn lane_panel(lanes: Option<u8>) -> Option<(f64, f64)> {
     Some(((start + LANE_PANEL_INSET) / WAY_PANELS, (start + 1.0 - LANE_PANEL_INSET) / WAY_PANELS))
 }
 
+/// A surface street in this chunk. The outer casing sets the sidewalk cut,
+/// while the inner asphalt supplies the paint grade.
+struct Street<'a> {
+    strip: &'a RoadStrip,
+    bounds: [f64; 4],
+}
+
+impl Street<'_> {
+    fn overlaps(&self, points: &[Point]) -> bool {
+        let [left, right, top, bottom] = self.bounds;
+        !(points.iter().all(|p| p[0] <= left) || points.iter().all(|p| p[0] >= right) || points.iter().all(|p| p[1] <= top) || points.iter().all(|p| p[1] >= bottom))
+    }
+
+    /// Split on each edge. Every outside fragment is final, the remainder
+    /// inside all four edges is the crossing area.
+    fn split(&self, mut polygon: Vec<Point>, mut outside: Option<&mut Vec<Vec<Point>>>) -> Vec<Point> {
+        let corners = self.strip.corners;
+        let mut next = Vec::new();
+        for i in 0..4 {
+            let (a, b) = (corners[i], corners[(i + 1) % 4]);
+            let cross = |x, z| (b.0 - a.0) * (z - a.1) - (b.1 - a.1) * (x - a.0);
+            let winding = cross((self.strip.a.0 + self.strip.b.0) * 0.5, (self.strip.a.1 + self.strip.b.1) * 0.5).signum();
+            let distance = |p: &Point| winding * cross(p[0], p[1]);
+            if let Some(pieces) = outside.as_deref_mut() {
+                let mut piece = Vec::new();
+                cut(&polygon, |p| -distance(p), &mut piece);
+                if piece.len() >= 3 {
+                    pieces.push(piece);
+                }
+            }
+            cut(&polygon, distance, &mut next);
+            std::mem::swap(&mut polygon, &mut next);
+            if polygon.len() < 3 {
+                break;
+            }
+        }
+        polygon
+    }
+}
+
 impl Ground<'_> {
+    pub(super) fn lay_network<'a>(&self, mesh: &mut TriMesh, strips: impl Iterator<Item = &'a RoadStrip> + Clone, crossings: &[Vec<(f64, f64)>]) {
+        use super::RoadKind;
+        let streets: Vec<_> = strips
+            .clone()
+            .filter(|s| self.road_ride && !s.cap && matches!(s.kind, RoadKind::Service | RoadKind::Minor | RoadKind::Main | RoadKind::Major))
+            .map(|strip| {
+                let mut bounds = [f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY];
+                for (x, z) in strip.corners {
+                    bounds = [bounds[0].min(x), bounds[1].max(x), bounds[2].min(z), bounds[3].max(z)];
+                }
+                Street { strip, bounds }
+            })
+            .collect();
+        for strip in strips {
+            self.lay(mesh, strip, &streets);
+        }
+        // Keep stripes on the carriageway mesh, after the road texture. A
+        // standalone footway or a bridge has no surface street to paint here.
+        for line in crossings {
+            let mut along = 0.0;
+            for segment in line.windows(2) {
+                let (a, b) = (segment[0], segment[1]);
+                let (dx, dz) = (b.0 - a.0, b.1 - a.1);
+                let length = dx.hypot(dz);
+                if length < 1e-6 {
+                    continue;
+                }
+                let end = along + length;
+                let margin = 1.5;
+                if a.0.max(b.0) >= self.x0 - margin && a.1.max(b.1) >= self.z0 - margin && a.0.min(b.0) <= self.x0 + super::CHUNK + margin && a.1.min(b.1) <= self.z0 + super::CHUNK + margin {
+                    let point = |station: f64, side: f64| [a.0 + ((station - along) * dx + side * dz) / length, a.1 + ((station - along) * dz - side * dx) / length, BLANK, 0.0];
+                    // Maintain stripe phase through every intermediate OSM vertex.
+                    for k in along.floor() as usize..end.ceil() as usize {
+                        let from = (k as f64).max(along);
+                        let to = (k as f64 + 0.5).min(end);
+                        if from >= to {
+                            continue;
+                        }
+                        let bar = [point(from, -margin), point(from, margin), point(to, margin), point(to, -margin)];
+                        for street in streets.iter().filter(|s| !s.strip.casing && s.overlaps(&bar)) {
+                            let paint = street.split(bar.to_vec(), None);
+                            if paint.len() >= 3 {
+                                if let Some(mut grade) = self.grade(street.strip) {
+                                    grade.support = false;
+                                    self.drape(mesh, &paint, PAINT.map(|v| v.powf(2.2) as f32), false, Some(&grade));
+                                }
+                            }
+                        }
+                    }
+                }
+                along = end;
+            }
+        }
+    }
+
     fn grade<'s>(&self, strip: &'s RoadStrip) -> Option<Grade<'s>> {
         let start = (self.profile)(strip, strip.a).filter(|height| height.is_finite())?;
         let end = (self.profile)(strip, strip.b).filter(|height| height.is_finite())?;
@@ -103,7 +198,7 @@ impl Ground<'_> {
     }
 
     /// Adds the part of `strip` that lies in this chunk to `mesh`.
-    pub fn lay(&self, mesh: &mut TriMesh, strip: &RoadStrip) {
+    fn lay(&self, mesh: &mut TriMesh, strip: &RoadStrip, streets: &[Street<'_>]) {
         let grade = self.grade(strip);
         let panel = lane_panel(strip.lanes);
         let marked = (strip.kind.marked() || panel.is_some()) && !strip.casing && !strip.cap;
@@ -135,19 +230,61 @@ impl Ground<'_> {
             ]
             .map(|(p, s, t)| [p.0, p.1, s, t])
         };
-        if strip.cap {
-            let round: Vec<Point> = (0..CAP_SIDES)
+        let round = || -> Vec<Point> {
+            (0..CAP_SIDES)
                 .map(|k| {
                     let angle = k as f64 / CAP_SIDES as f64 * std::f64::consts::TAU;
                     [strip.a.0 + angle.cos() * strip.half, strip.a.1 + angle.sin() * strip.half, BLANK, BLANK]
                 })
-                .collect();
-            return match strip.joins.then(|| (self.route)(strip.a)).flatten() {
+                .collect()
+        };
+        let walking = strip.kind.is_path() || strip.kind == super::RoadKind::Pedestrian;
+        let motor = matches!(strip.kind, super::RoadKind::Service | super::RoadKind::Minor | super::RoadKind::Main | super::RoadKind::Major);
+        if !streets.is_empty() && (walking || strip.casing) {
+            let polygon = if strip.cap { round() } else { piece(0.0, 1.0).to_vec() };
+            // Clip walking surfaces to the outer curb, including their supports.
+            // At a minor street mouth, cut a gap in the main street's edge line.
+            // Main-to-main joins already paint asphalt over both casings.
+            let mut pieces = vec![polygon];
+            let mut clipped = false;
+            for road in streets.iter().filter(|s| {
+                let plain = !s.strip.kind.marked() || s.strip.lanes == Some(1);
+                plain || (walking && s.strip.casing)
+            }) {
+                if pieces.iter().all(|p| !road.overlaps(p)) {
+                    continue;
+                }
+                let mut next = Vec::new();
+                for polygon in pieces {
+                    if road.overlaps(&polygon) {
+                        clipped |= road.split(polygon, Some(&mut next)).len() >= 3;
+                    } else {
+                        next.push(polygon);
+                    }
+                }
+                pieces = next;
+                if pieces.is_empty() {
+                    return;
+                }
+            }
+            if clipped {
+                for polygon in pieces {
+                    self.drape(mesh, &polygon, colour, false, grade.as_ref());
+                }
+                return;
+            }
+        }
+        // Ground streets are authoritative. A nearby off-centre GPX sample
+        // must never slice a hole through a mapped street.
+        let joins = strip.joins && !(self.road_ride && motor);
+        if strip.cap {
+            let round = round();
+            return match joins.then(|| (self.route)(strip.a)).flatten() {
                 Some(kerb) => self.lay_beside(mesh, &round, strip.a, (0.0, 0.0), strip.half, &kerb, surface, grade.as_ref()),
                 None => self.drape(mesh, &round, colour, false, grade.as_ref()),
             };
         }
-        if !strip.joins {
+        if !joins {
             return self.drape(mesh, &piece(0.0, 1.0), colour, false, grade.as_ref());
         }
         // Near the route: in short slices, each cut to fit against the route's own tarmac.
@@ -248,8 +385,9 @@ impl Ground<'_> {
                 // The cell's two triangles, as the renderer splits it: by which side of the diagonal u + v = 1.
                 for lower in [true, false] {
                     let corners = if lower { [at(0, 0), at(1, 0), at(0, 1)] } else { [at(1, 1), at(0, 1), at(1, 0)] };
-                    // Not into a tunnel's trench, nor along the bottom of a lake.
-                    if corners.iter().any(|&c| self.trench[c]) || corners.iter().all(|&c| self.wet[c]) {
+                    // A profiled paved way can pass between three wet lattice
+                    // points. Its actual footprint is already cut out of the water.
+                    if corners.iter().any(|&c| self.trench[c]) || (grade.is_none() && corners.iter().all(|&c| self.wet[c])) {
                         continue;
                     }
                     let sign = if lower { 1.0 } else { -1.0 };
@@ -362,7 +500,7 @@ mod tests {
             road_ride: true,
         };
         let mut mesh = TriMesh::default();
-        ground.lay(&mut mesh, &strip);
+        ground.lay(&mut mesh, &strip, &[]);
         let (mut paved, mut support) = (0, 0);
         for (point, normal) in mesh.positions.chunks_exact(3).zip(mesh.normals.chunks_exact(3)) {
             if normal[1] > 0.99 {
@@ -375,5 +513,33 @@ mod tests {
             }
         }
         assert!(paved > 0 && support > 0);
+
+        // A footway crossing the same street is clipped up to both kerbs,
+        // including its vertical support. Only marked crossings add paint.
+        let path = RoadStrip {
+            a: (1.0, 15.0),
+            b: (12.0, 15.0),
+            corners: [(1.0, 14.0), (1.0, 16.0), (12.0, 16.0), (12.0, 14.0)],
+            half: 1.0,
+            kind: super::super::RoadKind::Footway,
+            profile_segment: Some((1, 0)),
+            ..strip
+        };
+        let mut unmarked = TriMesh::default();
+        ground.lay_network(&mut unmarked, [&path, &strip].into_iter(), &[]);
+        let path_vertices = unmarked.positions.len() - mesh.positions.len();
+        assert!(path_vertices > 0);
+        for triangle in unmarked.positions[..path_vertices].chunks_exact(9) {
+            assert!(triangle.chunks_exact(3).all(|p| p[0] <= 3.0) || triangle.chunks_exact(3).all(|p| p[0] >= 9.0));
+        }
+
+        let mut marked = TriMesh::default();
+        ground.lay_network(&mut marked, [&path, &strip].into_iter(), &[vec![path.a, (6.0, 15.0), path.b]]);
+        let paint = &marked.positions[unmarked.positions.len()..];
+        assert!(!paint.is_empty());
+        for point in paint.chunks_exact(3) {
+            assert!((3.0..=9.0).contains(&point[0]));
+            assert!((point[1] - (100.0 + 0.025 * point[2])).abs() < 1e-4);
+        }
     }
 }

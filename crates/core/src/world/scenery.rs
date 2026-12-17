@@ -317,11 +317,13 @@ pub(super) struct Kerb {
     pub heading: (f64, f64),
 }
 
-/// A bridge on some other road, clear of the route.
+/// A separate mapped span, possibly sharing the ridden bridge.
 pub struct Deck {
     /// Centre line in local metres, with points close enough together to follow the ground at each end.
     pub line: Vec<(f64, f64)>,
     pub kind: RoadKind,
+    pub(super) width: f64,
+    pub(super) shared_span: Option<(usize, usize)>,
 }
 
 /// Something carried over the route: a road or railway on a bridge, or the
@@ -361,6 +363,7 @@ pub struct Scene {
     pub(super) water: Mask,
     pub(super) strips: HashMap<(i32, i32), Vec<Strip>>,
     road_strips: Vec<RoadStrip>,
+    pub(super) marked_crossings: Vec<Vec<(f64, f64)>>,
     pub(super) profile_junctions: Vec<(f64, f64)>,
     pub(super) profile_lines: Vec<Vec<(f64, f64)>>,
     /// Per chunk, the road strips that reach into it, in painting order.
@@ -964,8 +967,8 @@ const OFF_MAP_WIDTH: f64 = 3.0;
 const ROUNDABOUT_M: f64 = 450.0;
 const CORNER_M: f64 = 4.0;
 /// Gauge of a railway, and the width its rails are drawn (generously, so they show).
-const GAUGE: f64 = 1.435;
-const RAIL_HEAD: f64 = 0.16;
+pub(super) const GAUGE: f64 = 1.435;
+pub(super) const RAIL_HEAD: f64 = 0.16;
 /// Width of the line painted along each edge of a main road.
 const EDGE_LINE: f64 = 0.18;
 
@@ -1131,6 +1134,9 @@ impl Scene {
         let local = |line: &[[f64; 2]]| line.iter().map(|p| route.to_local(p[0], p[1])).collect::<Vec<_>>();
         let mut scene = Scene { road_ride, tiles: scenery.tiles.iter().map(|t| (t[0], t[1])).collect(), ..Default::default() };
 
+        if road_ride {
+            scene.marked_crossings = scenery.ways.iter().filter(|way| way.street.is_some_and(|s| s.marked_crossing)).map(|way| local(&way.line)).collect();
+        }
         for area in &scenery.areas {
             let rings: Vec<Vec<(f64, f64)>> = area.rings.iter().map(|r| local(r)).collect();
             match area.kind {
@@ -1275,15 +1281,42 @@ impl Scene {
                 scene.add_cap(&beside, tip, kind, kind.width() / 2.0, kind.marked());
             }
         }
+        // Parallel carriageways, tram tracks and sidewalks can all be inside a
+        // single bridge's width. Only the closest non-rail way supplies the ride.
+        let mut spans = vec![None; route.n];
+        if road_ride {
+            for (kind, from, to) in runs(&scene.kinds) {
+                if kind == BRIDGE {
+                    spans[from..=to].fill(Some((from, to)));
+                }
+            }
+        }
+        let mut ridden = HashMap::new();
         for (bridge, line) in spare {
             let line = resample(&line, 6.0);
-            // Not the bridge the route itself is on, nor the footways and tram tracks that share it,
-            // nor one that crosses the route too obliquely to have been made sense of above.
-            let on_route = line.windows(2).any(|w| beside.same_road(w[0], w[1], 14.0) || beside.crosses(w[0], w[1]));
-            let by_structure = line.iter().any(|&p| beside.nearest(p, 14.0).is_some_and(|i| scene.kinds[i] != OPEN));
-            if line.len() >= 2 && !on_route && !by_structure {
-                scene.decks.push(Deck { line, kind: bridge.kind });
+            let Some(middle) = line.windows(2).nth((line.len() - 1) / 2) else { continue };
+            let mid = ((middle[0].0 + middle[1].0) / 2.0, (middle[0].1 + middle[1].1) / 2.0);
+            let shared_span = beside.nearest(mid, 20.0).and_then(|i| spans[i]).filter(|_| beside.along(middle[0], middle[1], 20.0, MATCH_COS));
+            if let Some((from, to)) = shared_span {
+                let i = (from + to) / 2;
+                let distance = line.windows(2).map(|w| to_segment((route.x[i], route.z[i]), w[0], w[1])).fold(f64::INFINITY, f64::min);
+                if !bridge.kind.is_rail() && distance < MATCH_M && ridden.get(&from).is_none_or(|&(d, _)| distance < d) {
+                    ridden.insert(from, (distance, scene.decks.len()));
+                }
+            } else {
+                let on_route = line.windows(2).any(|w| beside.same_road(w[0], w[1], 14.0) || beside.crosses(w[0], w[1]));
+                let by_structure = line.iter().any(|&p| beside.nearest(p, 14.0).is_some_and(|i| scene.kinds[i] != OPEN));
+                if on_route || by_structure {
+                    continue;
+                }
             }
+            let width = nearby.find(bridge.kind, middle[0], middle[1]).and_then(|d| d.width).unwrap_or_else(|| bridge.kind.width());
+            scene.decks.push(Deck { line, kind: bridge.kind, width, shared_span });
+        }
+        let mut replaced: Vec<_> = ridden.into_values().map(|(_, index)| index).collect();
+        replaced.sort_unstable();
+        for index in replaced.into_iter().rev() {
+            scene.decks.swap_remove(index);
         }
         scene.counts.road_bridges = scene.decks.len();
         scene.route_cells = beside.cells;
