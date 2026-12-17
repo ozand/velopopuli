@@ -661,7 +661,7 @@ impl<'a> Beside<'a> {
         let mut k = 0;
         while k < n {
             let run = (k..n).take_while(|&j| found[j].is_some()).count();
-            let min_run = if roundabout { 15.0 } else { SAME_FOR_M };
+            let min_run = if roundabout { 0.0 } else { SAME_FOR_M };
             if run > 0 && (k..k + run).map(length).sum::<f64>() < min_run {
                 found[k..k + run].fill(None);
             }
@@ -1207,7 +1207,8 @@ impl Scene {
             ribbons.extend([(-GAUGE / 2.0, RAIL_HEAD / 2.0, true, false), (GAUGE / 2.0, RAIL_HEAD / 2.0, true, false)]);
         }
         // The stretches that are the road the route is on are drawn already.
-        let same: Vec<bool> = beside.shadowed(road, &points, self.road_ride).into_iter().map(|claim| claim.is_some_and(|(i, d)| d <= nearest_road[i] + 1.0)).collect();
+        let ridden_ring = self.road_ride && road.closed && road.oneway;
+        let same: Vec<bool> = beside.shadowed(road, &points, self.road_ride).into_iter().map(|claim| claim.is_some_and(|(i, d)| ridden_ring || d <= nearest_road[i] + 1.0)).collect();
         let length = |i: usize| (points[i + 1].0 - points[i].0).hypot(points[i + 1].1 - points[i].1);
         let mut along = 0.0;
         for i in 0..n - 1 {
