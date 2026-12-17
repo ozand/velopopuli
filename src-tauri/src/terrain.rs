@@ -32,6 +32,17 @@ fn decode_png(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
 /// in which case the world falls back to procedurally generated hills.
 pub async fn load_dem(client: &reqwest::Client, route: &Route) -> Option<Dem> {
     let (zoom, keys) = Dem::plan(route)?;
+    if let Some(height) = std::env::var_os("VP_SMOKE").and_then(|_| std::env::var("VP_SMOKE_FLAT_DEM").ok()).and_then(|value| value.parse::<i16>().ok()) {
+        // Synthetic scenes can exercise water rendering without a network or variable real terrain.
+        let encoded = (i32::from(height) + 32_768) as u16;
+        let [red, green] = encoded.to_be_bytes();
+        let pixels = [red, green, 0].repeat(TILE * TILE);
+        let mut dem = Dem::new(zoom);
+        for key in keys {
+            dem.insert_rgb(key, &pixels, 3);
+        }
+        return Some(dem);
+    }
     let fetch = |(x, y): (i64, i64)| async move {
         let res = client.get(format!("{TILE_URL}/{zoom}/{x}/{y}.png")).send().await.ok()?;
         if !res.status().is_success() {

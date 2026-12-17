@@ -629,6 +629,12 @@ impl<'a> Beside<'a> {
         (tx * dx + tz * dz).abs() >= cos * tx.hypot(tz) * dx.hypot(dz)
     }
 
+    fn within_ridden_line(&self, p: (f64, f64), reach: f64) -> bool {
+        let Some(i) = self.nearest(p, (reach + self.route.step).min(Self::CELL)) else { return false };
+        let at = |i| (self.route.x[i], self.route.z[i]);
+        (i.saturating_sub(1)..(i + 1).min(self.route.n - 1)).any(|j| to_segment(p, at(j), at(j + 1)) < reach)
+    }
+
     /// For each piece of a road (between consecutive `points`): if it is part of a stretch that
     /// keeps close beside the route for some way — and so may be the road the route is on — the
     /// route sample it is beside and its distance from it. A road that merely merges with the
@@ -651,6 +657,9 @@ impl<'a> Beside<'a> {
         let mut found: Vec<Option<(usize, f64)>> = (0..n)
             .map(|k| {
                 let (a, b) = (points[k], points[k + 1]);
+                if roundabout && !(self.within_ridden_line(a, 3.0) && self.within_ridden_line(b, 3.0)) {
+                    return None;
+                }
                 let middle = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
                 let cosine = if roundabout { 0.8 } else { SAME_COS };
                 let i = self.nearest(middle, reach).filter(|_| self.along(a, b, reach, cosine))?;
@@ -705,8 +714,9 @@ struct Chain {
 
 impl Chain {
     /// The line with points no more than twenty metres apart, and no two in the same place.
-    fn points(&self) -> Vec<(f64, f64)> {
-        let mut points = resample(&self.line, 20.0);
+    fn points(&self, road_ride: bool) -> Vec<(f64, f64)> {
+        let stride = if road_ride && self.closed && self.oneway { 4.0 } else { 20.0 };
+        let mut points = resample(&self.line, stride);
         points.dedup_by(|a, b| (a.0 - b.0).hypot(a.1 - b.1) < 1e-6);
         points
     }
@@ -1054,7 +1064,7 @@ impl Scene {
         let mut nearest_kind: Vec<Option<RoadKind>> = vec![None; route.n];
         let mut roundabout = vec![false; route.n];
         for road in &roads {
-            for (i, d) in beside.shadowed(road, &road.points(), road_ride).into_iter().flatten() {
+            for (i, d) in beside.shadowed(road, &road.points(road_ride), road_ride).into_iter().flatten() {
                 let range = i.saturating_sub(3)..(i + 4).min(route.n);
                 for j in range {
                     if d < nearest_road[j] {
@@ -1160,7 +1170,7 @@ impl Scene {
     /// Lays out one road as strips.
     fn add_road(&mut self, beside: &Beside, road: &Chain, nearest_road: &[f64]) {
         let kind = road.kind;
-        let points = road.points();
+        let points = road.points(self.road_ride);
         if points.len() < 2 {
             return;
         }
@@ -1368,5 +1378,23 @@ impl Scene {
         let rad = lat.to_radians();
         let tile = ((lon + 180.0) / 360.0 * n, (1.0 - (rad.tan() + 1.0 / rad.cos()).ln() / PI) / 2.0 * n);
         self.tiles.contains(&(tile.0.floor() as u32, tile.1.floor() as u32))
+    }
+}
+
+#[cfg(test)]
+mod roundabout_tests {
+    use super::*;
+    use crate::gpx::{build_route, RawPoint};
+
+    #[test]
+    fn keeps_an_unridden_arc_at_a_tangent_exit() {
+        let route = build_route("tangent exit", &[RawPoint { lat: 45.0, lon: 7.0, ele: None }, RawPoint { lat: 45.0, lon: 7.006, ele: None }]).unwrap();
+        let points = [(-10.0, 0.5), (0.0, 0.0), (10.0, 2.0), (20.0, 8.5)];
+        let ring = Chain { kind: RoadKind::Main, oneway: true, line: points.to_vec(), closed: true };
+        let beside = Beside::new(&route);
+        let matches = beside.shadowed(&ring, &points, true);
+        assert!(matches[0].is_some());
+        assert!(matches[1].is_some());
+        assert!(matches[2].is_none());
     }
 }
