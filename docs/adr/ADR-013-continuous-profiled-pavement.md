@@ -1,6 +1,6 @@
 # ADR-013: Render a single profiled pavement network at mapped junctions
 
-**Status**: Proposed
+**Status**: Accepted
 **Date**: 2026-12-17
 **Authors**: Codex
 **Related**: ADR-003, ADR-008, ADR-012
@@ -11,7 +11,7 @@ The earlier Road Ride built a separate ribbon even on mapped pavement. At a turn
 
 ## Decision
 
-For Road Ride, retain mapped surface roads as part of the continuous network. Where a paved mapped surface confidently covers a route section, use that surface instead of drawing a second ribbon. Render ordinary pavement from its longitudinal profile and fit the terrain to it rather than inheriting the terrain triangles. Preserve the special-route mesh on bridges, tunnels, fords and unresolved stretches. Align the visual rider to the same pavement while keeping ride distance, GPS and fitness records on the existing route. Keep lane placement separate from painted markings.
+For Road Ride, retain mapped surface roads as part of the continuous network. Where a paved mapped surface confidently covers a route section, use that surface instead of drawing a second ribbon. Render ordinary pavement from its longitudinal profile and fit the terrain to it rather than inheriting the terrain triangles. Preserve the special-route mesh on bridges, tunnels, fords and unresolved stretches. Align the visual rider to the same pavement while keeping ride distance, GPS and fitness records on the existing route. Keep lane placement separate from painted markings. Without terrain data, use the same local estimate from the route elevations for exposed ground and the visual ribbon through mapping gaps, while preserving the deck and bore grades.
 
 ## Alternatives Considered
 

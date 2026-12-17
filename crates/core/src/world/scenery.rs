@@ -823,7 +823,7 @@ impl Chain {
 /// bend and each stretch of painted line can be drawn in one piece. At a junction the road that
 /// goes most nearly straight on is the one that continues; a roundabout comes out as one ring.
 /// Also returns the ends that are left at junctions, where a corner will want filling.
-fn chains(ways: Vec<(RoadKind, bool, Vec<(f64, f64)>)>) -> (Vec<Chain>, Vec<((f64, f64), RoadKind)>) {
+fn chains(ways: Vec<(RoadKind, bool, Vec<(f64, f64)>)>, junction_nodes: &HashSet<(i64, i64)>) -> (Vec<Chain>, Vec<((f64, f64), RoadKind)>) {
     type End = (usize, bool);
     let tip = |(w, tail): End| if tail { ways[w].2[ways[w].2.len() - 1] } else { ways[w].2[0] };
     // Unit direction in which the way leaves its end.
@@ -901,14 +901,14 @@ fn chains(ways: Vec<(RoadKind, bool, Vec<(f64, f64)>)>) -> (Vec<Chain>, Vec<((f6
         let length: f64 = line.windows(2).map(|w| (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1)).sum();
         // A small ring is a roundabout, whatever the map says about which way traffic goes round it.
         let oneway = ways[start].1 || (closed && length < ROUNDABOUT_M);
-        out.push(Chain { kind: ways[start].0, oneway, line: rounded(&line, closed), closed });
+        out.push(Chain { kind: ways[start].0, oneway, line: rounded(&line, closed, junction_nodes), closed });
     }
     (out, loose)
 }
 
 /// Rounds the corners of a mapped line a little (two rounds of corner-cutting, never taking more
 /// than a few metres off a corner), so that a bend drawn with a handful of points becomes a curve.
-fn rounded(line: &[(f64, f64)], closed: bool) -> Vec<(f64, f64)> {
+fn rounded(line: &[(f64, f64)], closed: bool, junction_nodes: &HashSet<(i64, i64)>) -> Vec<(f64, f64)> {
     let mut line = line.to_vec();
     for _ in 0..2 {
         let n = line.len();
@@ -926,7 +926,7 @@ fn rounded(line: &[(f64, f64)], closed: bool) -> Vec<(f64, f64)> {
             let (la, lc) = ((p.0 - q.0).hypot(p.1 - q.1), (r.0 - q.0).hypot(r.1 - q.1));
             let straight = ((q.0 - p.0) * (r.0 - q.0) + (q.1 - p.1) * (r.1 - q.1)) / (la * lc).max(1e-9);
             // Leave alone what is already straight, and corners that are meant: a turn at a junction.
-            if !(0.3..0.996).contains(&straight) || la < 0.5 || lc < 0.5 {
+            if junction_nodes.contains(&node(q)) || !(0.3..0.996).contains(&straight) || la < 0.5 || lc < 0.5 {
                 out.push(q);
                 continue;
             }
@@ -1197,7 +1197,8 @@ impl Scene {
             scene.profile_junctions = nodes.into_values().filter_map(|(_, shared, point)| shared.then_some(point)).collect();
             scene.profile_junctions.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
         }
-        let (roads, loose) = chains(ways);
+        let junction_nodes = scene.profile_junctions.iter().copied().map(node).collect();
+        let (roads, loose) = chains(ways, &junction_nodes);
         scene.counts.roads = roads.len();
         let nearby = if road_ride { NearbyRoadDetails::new(route, &scenery.ways, &scenery.roads) } else { NearbyRoadDetails::default() };
         let lines: Vec<_> = roads

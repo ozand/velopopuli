@@ -236,6 +236,15 @@ impl World {
         world.junctions = world.find_junctions(junction_points);
         world.ride_pavement = world.ride_pavement();
         world.mapped_intervals = world.mapped_intervals();
+        if road_ride && !world.field.has_dem() {
+            // The regional height also joins unmapped gaps back to the mapped asphalt.
+            // Keep the GPX height for simulation and for structures with their own grade.
+            for (i, elevation) in world.ride_pavement.iter_mut().enumerate() {
+                if elevation.is_none() && world.field.kinds()[i] == OPEN && !world.scene.fords.iter().any(|&f| f.abs_diff(i) <= 1) {
+                    *elevation = Some(world.field.roadbed_ground(world.route.x[i], world.route.z[i]) + ROAD_LIFT);
+                }
+            }
+        }
         world.with_buildings(footprints)
     }
 
@@ -354,6 +363,7 @@ impl World {
         let scene = &self.scene;
         // Water needs real terrain to lie in: on generated hills a lake would be draped over the slopes.
         let watery = self.field.has_dem() && scene.water.touches(cx, cz);
+        let regional_ground = self.road_ride && !self.field.has_dem() && !self.ride_pavement.is_empty();
         // Heights on a grid padded by a margin: one cell so that normals match across chunk
         // seams, and more where there is water, whose level is settled between neighbours.
         let m = if watery { 3 } else { 1 };
@@ -412,9 +422,15 @@ impl World {
                 let mapped_water = watery && scene.water.get(li, lj);
                 // The fine roughness of the ground is left out at the water's edge, or the shoreline would wander with it.
                 let shore = watery && (mapped_water || (-1..=1).any(|di| (-1..=1).any(|dj| scene.water.get(li + di, lj + dj))));
-                let p = self.field.probe(x0 + (i as f64 - m as f64) * cell, z0 + (j as f64 - m as f64) * cell, if shore { 0.0 } else { roughness[j * pad + i] });
+                let at = (x0 + (i as f64 - m as f64) * cell, z0 + (j as f64 - m as f64) * cell);
                 let k = j * pad + i;
-                h[k] = p.ground;
+                let p = self.field.probe(at.0, at.1, if shore { 0.0 } else { roughness[k] });
+                h[k] = if regional_ground && p.road == p.open && p.open < BLEND && !p.trench && !scene.fords.iter().any(|&f| (self.route.x[f] - at.0).hypot(self.route.z[f] - at.1) <= FORD_REACH) {
+                    let regional = self.field.roadbed_ground(at.0, at.1) - 0.20;
+                    regional + (p.ground - regional) * smoothstep(25.0, BLEND, p.open)
+                } else {
+                    p.ground
+                };
                 near[k] = p.road;
                 open[k] = p.open;
                 trench[k] = p.trench;
@@ -464,15 +480,26 @@ impl World {
                     let at = (x0 + (i as f64 - m as f64) * cell, z0 + (j as f64 - m as f64) * cell);
                     let weight = if self.road_ride {
                         let fallback = ((near[k] - self.route.step * 0.5).max(0.0), surface::MAX_WIDTH * 0.5);
-                        let (distance, edge) = match scene.beside_route(&self.route, at) {
-                            Some(kerb) if self.road_follows_map(kerb.segment) => (f64::INFINITY, 0.0),
-                            Some(kerb) => (kerb.d, kerb.half),
-                            None => fallback,
-                        };
-                        // A shared terrain vertex can feed a triangle up to one cell diagonal
-                        // away. Do not lift or lower an incident triangle beneath the tarmac.
-                        let protected = edge + cell * std::f64::consts::SQRT_2;
-                        smoothstep(protected, protected + 7.0, distance)
+                        // A vertex near the end of a mapped road can still feed a triangle
+                        // beneath an adjacent fallback interval up to one cell diagonal away.
+                        let diagonal = cell * std::f64::consts::SQRT_2;
+                        let influence = |distance, half| smoothstep(half + diagonal, half + diagonal + 7.0, distance);
+                        match scene.beside_route(&self.route, at) {
+                            Some(kerb) if self.road_follows_map(kerb.segment) => {
+                                let steps = ((surface::MAX_WIDTH * 0.5 + diagonal + 7.0) / self.route.step).ceil() as usize + 1;
+                                let from = kerb.segment.saturating_sub(steps);
+                                let to = (kerb.segment + steps).min(self.route.n - 2);
+                                (from..=to)
+                                    .filter(|&j| !self.road_follows_map(j) && self.field.kinds()[j] == OPEN && self.field.kinds()[j + 1] == OPEN)
+                                    .map(|j| {
+                                        let (a, b) = ((self.route.x[j], self.route.z[j]), (self.route.x[j + 1], self.route.z[j + 1]));
+                                        influence(scenery::to_segment(at, a, b), self.half_width(j).max(self.half_width(j + 1)))
+                                    })
+                                    .fold(1.0, f64::min)
+                            }
+                            Some(kerb) => influence(kerb.d, kerb.half),
+                            None => influence(fallback.0, fallback.1),
+                        }
                     } else {
                         smoothstep(18.0, 40.0, near[k])
                     };

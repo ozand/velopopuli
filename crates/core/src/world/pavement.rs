@@ -325,10 +325,10 @@ mod tests {
     }
 
     #[test]
-    fn chains_retain_the_shared_node_of_a_four_way_junction() {
+    fn chains_retain_the_shared_node_of_a_bending_four_way_junction() {
         let at = (0.0, 0.0);
         let route = route(&[(-120.0, 0.0), (120.0, 0.0)]);
-        let roads = [(-180.0, 0.0), (180.0, 0.0), (0.0, -180.0), (0.0, 180.0)].into_iter().map(|end| way(RoadKind::Main, &[at, end])).collect();
+        let roads = [(-180.0, 0.0), (180.0, 150.0), (0.0, -180.0), (0.0, 180.0)].into_iter().map(|end| way(RoadKind::Main, &[at, end])).collect();
         let scenery = Scenery { roads, ..Default::default() };
         let [lat, lon] = point(at.0, at.1);
         let at = route.to_local(lat, lon);
@@ -345,6 +345,23 @@ mod tests {
         let world = World::with_map_course(route, None, 0.0, None, &[], true);
         for (x, z) in [(0.0, 20.0), (20.0, 35.0), (40.0, 55.0), (-70.0, -55.0)] {
             assert!((world.field.roadbed_ground(x, z) - 100.0).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn no_dem_uses_one_visual_grade_across_a_gap_in_the_map() {
+        let mut route = route(&[(-120.0, 0.0), (120.0, 0.0)]);
+        // A short recorded height error should not form a step at the edge of map coverage.
+        Arc::make_mut(&mut route).ele[20..28].fill(104.0);
+        let scenery = Scenery { roads: vec![way(RoadKind::Main, &[(-120.0, 0.0), (-22.0, 0.0)]), way(RoadKind::Main, &[(22.0, 0.0), (120.0, 0.0)])], ..Default::default() };
+        let world = World::with_map_course(route.clone(), None, 0.0, Some(&scenery), &[], true);
+        let looks = world.road().looks;
+        assert_eq!(looks[12], ROAD_ON_MAP);
+        assert_ne!(looks[22], ROAD_ON_MAP);
+        assert_eq!(route.ele[22], 104.0);
+        let visual = |i| route.ele[i] as f64 + world.rider_lift(i);
+        for i in 15..32 {
+            assert!((visual(i + 1) - visual(i)).abs() < 0.15);
         }
     }
 
