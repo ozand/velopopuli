@@ -46,15 +46,15 @@ pub struct MappedBoundary {
 /// The hedges, walls and fences in an Overpass reply to [`super::way_query`].
 pub fn parse_boundaries(json: &str) -> Result<Vec<MappedBoundary>, String> {
     let reply: super::surface::Reply = serde_json::from_str(json).map_err(|e| format!("Unexpected reply from the OpenStreetMap server: {e}"))?;
-    Ok(reply
-        .elements
-        .into_iter()
-        .filter(|e| e.geometry.len() >= 2)
-        .filter_map(|e| {
-            let kind = Boundary::from_osm(e.tags.get("barrier")?, e.tags.get("wall").map(String::as_str))?;
-            Some(MappedBoundary { kind, line: e.geometry.iter().map(|p| [p.lat, p.lon]).collect() })
-        })
-        .collect())
+    Ok(reply.elements.iter().filter_map(mapped_boundary).collect())
+}
+
+pub(super) fn mapped_boundary(element: &super::surface::Element) -> Option<MappedBoundary> {
+    if element.geometry.len() < 2 {
+        return None;
+    }
+    let kind = Boundary::from_osm(element.tags.get("barrier")?, element.tags.get("wall").map(String::as_str))?;
+    Some(MappedBoundary { kind, line: element.geometry.iter().map(|p| [p.lat, p.lon]).collect() })
 }
 
 /// Boundaries are drawn in pieces this long at most, each standing on the ground at its ends.

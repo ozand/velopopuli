@@ -12,11 +12,15 @@ Two routes are always there: the **Demo Loop**, and **Herne Hill Velodrome** (se
 
 Press **Import GPX…**, or drag files onto the window. Any GPX works: exports from Strava, Komoot, RideWithGPS, Garmin Connect or a bike computer. If the file has no heights (many planners leave them out), they're filled in for you.
 
+If a timed recording is missing a stretch, **Review GPX gaps** shows the recorded pieces separately. **Plan repair** asks BRouter for a cycling route between the two ends of a gap and previews the proposal as a dashed line. You can undo a proposal, then **Import repaired route** once every gap has a repair. This saves a separate route in VeloPopuli and leaves the original GPX file intact.
+
 ### Plan one on the map
 
 > **New in 0.4.0:** routing styles, sections, dragging the route, **Make a loop** and the route breakdown below are in the [0.4.0 release candidates](https://github.com/pepperstm/velopopuli/releases), for testing, and not yet in a full release.
 
 Open **Find a route**.
+
+Choose **CyclOSM** in the top-right corner of the map to see mapped cycle lanes, paths and other cycling infrastructure. Switch back to **Standard** at any time, including if cycling tiles fail to load. Changing the map keeps the current route and waypoints. CyclOSM tiles are hosted by [OpenStreetMap France](https://www.openstreetmap.fr/usage/).
 
 1. Search for a place, or move the map there.
 2. Pick a **Style for new sections**:

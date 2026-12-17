@@ -71,11 +71,13 @@ VP_DATA_DIR=/tmp/vp VP_SMOKE=/tmp/vp/shot.png target/debug/velopopuli
 | `VP_SMOKE_SHIFT` | Shift this many virtual gears (negative: easier), one every 0.4 s from 3 s in |
 | `VP_SMOKE_LAP` | Press Lap this many seconds into the ride |
 | `VP_SMOKE_COAST` | The demo rider stops pedalling this many seconds into the ride, to see freewheeling |
+| `VP_SMOKE_COURSE` | `road` for Road ride or `race` for Closed race |
 | `VP_SMOKE_DIRECTION` | Ride the route `reverse` or `outAndBack` |
 | `VP_SMOKE_RESUME` | Carry on the ride cut short instead of starting one (`VP_SMOKE_CHECKPOINT=1` keeps checkpoints in an automated run, which normally doesn't write them) |
 | `VP_SMOKE_SURFACE` | Lay the whole route in one surface: 0 tarmac, 1 concrete, 2 cobbles, 3 gravel, 4 dirt |
 | `VP_SMOKE_CLIP` | Save this many seconds of window frames (15 fps) to `<name>.frames/`, for demo clips |
 | `VP_SMOKE_REPORT` | Also save a diagnostics report here |
+| `VP_SMOKE_FLAT_DEM` | Synthetic level terrain elevation in integer metres for offline water and road fixtures. Use with `VP_SMOKE` and Real terrain enabled. |
 | `VP_SKIP_OVERPASS` | Don't ask the Overpass API: tests the fallbacks |
 
 The ride uses the simulated demo rider. With `"nativeRenderer": true` in the data folder's `settings.json`, the native renderer's own frame is saved too, as `<name>.native.png`. That's the only way to see it, since window snapshots capture just the web view.

@@ -435,6 +435,13 @@ textarea:focus {
 .modal .row {
   margin-top: 6px;
 }
+.modal.gpx-review {
+  max-height: 85vh;
+  overflow: auto;
+}
+.gpx-review li + li {
+  margin-top: 6px;
+}
 .modal.resume-ride h2 {
   margin-top: 0;
 }
@@ -1317,6 +1324,10 @@ button.small {
   border-radius: 12px;
   border: 1px solid var(--line);
   min-height: 400px;
+}
+.explore-map .leaflet-control-layers-selector {
+  width: auto;
+  padding: 0;
 }
 .explore .classics {
   max-height: none;

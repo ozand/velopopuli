@@ -48,8 +48,12 @@ pub struct Waterway {
 pub enum RoadKind {
     /// An unsurfaced footpath or bridleway.
     Path,
-    /// A made-up footway, cycleway or flight of steps.
+    /// A pedestrian footway.
     Footway,
+    /// A flight of steps.
+    Steps,
+    /// A separately mapped bicycle path.
+    Cycleway,
     /// A farm or forest track.
     Track,
     /// A pedestrian street.
@@ -71,7 +75,8 @@ impl RoadKind {
     pub fn width(self) -> f64 {
         match self {
             RoadKind::Path => 1.2,
-            RoadKind::Footway => 1.8,
+            RoadKind::Footway | RoadKind::Steps => 1.8,
+            RoadKind::Cycleway => 2.5,
             RoadKind::Track => 2.8,
             RoadKind::Pedestrian => 4.0,
             RoadKind::Service => 3.6,
@@ -85,6 +90,10 @@ impl RoadKind {
 
     pub fn is_rail(self) -> bool {
         matches!(self, RoadKind::Tram | RoadKind::Rail)
+    }
+
+    pub fn is_path(self) -> bool {
+        matches!(self, RoadKind::Path | RoadKind::Footway | RoadKind::Steps | RoadKind::Cycleway)
     }
 
     /// Whether it is built level across, cut into a hillside and carried on embankments. Paths,
@@ -103,6 +112,8 @@ impl RoadKind {
         match self {
             RoadKind::Path => [0.56, 0.50, 0.38],
             RoadKind::Footway => [0.60, 0.59, 0.56],
+            RoadKind::Steps => [0.51, 0.50, 0.48],
+            RoadKind::Cycleway => [0.30, 0.31, 0.33],
             RoadKind::Track => [0.53, 0.48, 0.38],
             RoadKind::Pedestrian => [0.64, 0.62, 0.58],
             RoadKind::Service => [0.29, 0.30, 0.32],
@@ -120,6 +131,8 @@ pub struct Road {
     /// One carriageway of a divided road, a slip road, or part of a roundabout.
     #[serde(default)]
     pub oneway: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bicycle: Option<super::surface::BicycleAccess>,
     pub line: Vec<[f64; 2]>,
 }
 
@@ -161,6 +174,9 @@ pub struct Scenery {
     /// `WAY_TAGS` once `ways` was asked for successfully (an empty answer is then a real one); 0 if not.
     #[serde(default)]
     pub way_tags: u32,
+    /// Explicitly mapped ford locations from the same Overpass data as the road tags.
+    #[serde(default)]
+    pub mapped_fords: Vec<[f64; 2]>,
 }
 
 impl Scenery {
@@ -334,6 +350,7 @@ pub struct SceneryCounts {
 /// Scenery placed in a route's local frame.
 #[derive(Default)]
 pub struct Scene {
+    road_ride: bool,
     pub(super) forest: Mask,
     pub(super) water: Mask,
     pub(super) strips: HashMap<(i32, i32), Vec<Strip>>,
@@ -353,6 +370,8 @@ pub struct Scene {
     pub widths: Vec<f64>,
     /// Whether the route's road is a main road with a centre line, per route sample.
     pub marked: Vec<bool>,
+    /// Reserved lane widths on the left and right in the direction of the ride.
+    pub(super) cycle_lanes: Vec<[Option<f64>; 2]>,
     /// Where the route is on a trail rather than a road, per route sample.
     pub trails: Vec<Option<super::surface::Trail>>,
     /// The trail's cross-slope (rise per metre across) per route sample: berms on tight turns.
@@ -421,10 +440,12 @@ pub(super) fn runs(kinds: &[u8]) -> Vec<(u8, usize, usize)> {
     out
 }
 
+type MappedStructure = (u8, RoadKind, Vec<(f64, f64)>);
+
 /// Marks which route samples are on a mapped bridge or in a mapped tunnel.
-fn classify(route: &Route, lines: &[(bool, Vec<(f64, f64)>)]) -> Vec<u8> {
+fn classify(route: &Route, lines: &[MappedStructure]) -> (Vec<u8>, Vec<Option<RoadKind>>) {
     let mut hash: HashMap<(i32, i32), Vec<(usize, usize)>> = HashMap::new();
-    for (l, (_, line)) in lines.iter().enumerate() {
+    for (l, (_, _, line)) in lines.iter().enumerate() {
         for s in 0..line.len().saturating_sub(1) {
             let (a, b) = (bucket(line[s].0, line[s].1), bucket(line[s + 1].0, line[s + 1].1));
             for ix in a.0.min(b.0)..=a.0.max(b.0) {
@@ -435,8 +456,9 @@ fn classify(route: &Route, lines: &[(bool, Vec<(f64, f64)>)]) -> Vec<u8> {
         }
     }
     let mut kinds = vec![OPEN; route.n];
+    let mut road_kinds = vec![None; route.n];
     if hash.is_empty() {
-        return kinds;
+        return (kinds, road_kinds);
     }
     for i in 0..route.n {
         let (before, after) = (i.saturating_sub(1), (i + 1).min(route.n - 1));
@@ -447,13 +469,15 @@ fn classify(route: &Route, lines: &[(bool, Vec<(f64, f64)>)]) -> Vec<u8> {
         for ix in cx - 1..=cx + 1 {
             for iz in cz - 1..=cz + 1 {
                 for &(l, s) in hash.get(&(ix, iz)).map_or(&[][..], |v| v) {
-                    let (a, b) = (lines[l].1[s], lines[l].1[s + 1]);
+                    let (kind, road_kind, line) = &lines[l];
+                    let (a, b) = (line[s], line[s + 1]);
                     let (dx, dz) = (b.0 - a.0, b.1 - a.1);
                     let parallel = (tx * dx + tz * dz).abs() / (tx.hypot(tz) * dx.hypot(dz)).max(1e-9);
                     let d = to_segment(p, a, b);
                     if parallel >= MATCH_COS && d < best {
                         best = d;
-                        kinds[i] = if lines[l].0 { TUNNEL } else { BRIDGE };
+                        kinds[i] = *kind;
+                        road_kinds[i] = Some(*road_kind);
                     }
                 }
             }
@@ -464,14 +488,19 @@ fn classify(route: &Route, lines: &[(bool, Vec<(f64, f64)>)]) -> Vec<u8> {
     for w in found.windows(3) {
         if w[1].0 == OPEN && w[0].0 == w[2].0 && w[1].2 - w[1].1 < 3 {
             kinds[w[1].1..=w[1].2].fill(w[0].0);
+            let before = road_kinds[w[0].2];
+            if before == road_kinds[w[2].1] {
+                road_kinds[w[1].1..=w[1].2].fill(before);
+            }
         }
     }
     for (k, from, to) in runs(&kinds) {
         if k != OPEN && to == from {
             kinds[from] = OPEN;
+            road_kinds[from] = None;
         }
     }
-    kinds
+    (kinds, road_kinds)
 }
 
 /// Joins lines that meet end to end. Tiles cut a bridge that spans their border in two.
@@ -516,8 +545,16 @@ fn join(mut lines: Vec<(Crossing, Vec<(f64, f64)>)>) -> Vec<(Crossing, Vec<(f64,
 /// Which route samples run along a mapped bridge (`BRIDGE`) or tunnel (`TUNNEL`), from
 /// their position alone — usable before the route has any elevation.
 pub fn route_structures(route: &Route, scenery: &Scenery) -> Vec<u8> {
-    let roads: Vec<(bool, Vec<(f64, f64)>)> =
-        scenery.crossings.iter().filter(|c| !c.kind.is_rail() && c.line.len() >= 2).map(|c| (c.tunnel, c.line.iter().map(|p| route.to_local(p[0], p[1])).collect())).collect();
+    classified_structures(route, scenery).0
+}
+
+fn classified_structures(route: &Route, scenery: &Scenery) -> (Vec<u8>, Vec<Option<RoadKind>>) {
+    let roads: Vec<_> = scenery
+        .crossings
+        .iter()
+        .filter(|c| !c.kind.is_rail() && c.line.len() >= 2)
+        .map(|c| (if c.tunnel { TUNNEL } else { BRIDGE }, c.kind, c.line.iter().map(|p| route.to_local(p[0], p[1])).collect()))
+        .collect();
     classify(route, &roads)
 }
 
@@ -592,18 +629,27 @@ impl<'a> Beside<'a> {
         (tx * dx + tz * dz).abs() >= cos * tx.hypot(tz) * dx.hypot(dz)
     }
 
+    fn within_ridden_line(&self, p: (f64, f64), reach: f64) -> bool {
+        let Some(i) = self.nearest(p, (reach + self.route.step).min(Self::CELL)) else { return false };
+        let at = |i| (self.route.x[i], self.route.z[i]);
+        (i.saturating_sub(1)..(i + 1).min(self.route.n - 1)).any(|j| to_segment(p, at(j), at(j + 1)) < reach)
+    }
+
     /// For each piece of a road (between consecutive `points`): if it is part of a stretch that
     /// keeps close beside the route for some way — and so may be the road the route is on — the
     /// route sample it is beside and its distance from it. A road that merely merges with the
     /// route, or leaves it, is close only briefly.
-    fn shadowed(&self, road: &Chain, points: &[(f64, f64)]) -> Vec<Option<(usize, f64)>> {
+    fn shadowed(&self, road: &Chain, points: &[(f64, f64)], road_ride: bool) -> Vec<Option<(usize, f64)>> {
         let n = points.len().max(1) - 1;
         if road.kind.is_rail() {
             return vec![None; n];
         }
-        let reach = if road.oneway {
+        let roundabout = road_ride && road.closed && road.oneway;
+        let reach = if roundabout {
+            SAME_ROAD_M
+        } else if road.oneway {
             SAME_ONEWAY_M
-        } else if matches!(road.kind, RoadKind::Path | RoadKind::Footway) {
+        } else if road.kind.is_path() {
             SAME_PATH_M
         } else {
             SAME_ROAD_M
@@ -611,8 +657,12 @@ impl<'a> Beside<'a> {
         let mut found: Vec<Option<(usize, f64)>> = (0..n)
             .map(|k| {
                 let (a, b) = (points[k], points[k + 1]);
+                if roundabout && !(self.within_ridden_line(a, 3.0) && self.within_ridden_line(b, 3.0)) {
+                    return None;
+                }
                 let middle = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
-                let i = self.nearest(middle, reach).filter(|_| self.along(a, b, reach, SAME_COS))?;
+                let cosine = if roundabout { 0.8 } else { SAME_COS };
+                let i = self.nearest(middle, reach).filter(|_| self.along(a, b, reach, cosine))?;
                 Some((i, (self.route.x[i] - middle.0).hypot(self.route.z[i] - middle.1)))
             })
             .collect();
@@ -620,7 +670,8 @@ impl<'a> Beside<'a> {
         let mut k = 0;
         while k < n {
             let run = (k..n).take_while(|&j| found[j].is_some()).count();
-            if run > 0 && (k..k + run).map(length).sum::<f64>() < SAME_FOR_M {
+            let min_run = if roundabout { 0.0 } else { SAME_FOR_M };
+            if run > 0 && (k..k + run).map(length).sum::<f64>() < min_run {
                 found[k..k + run].fill(None);
             }
             k += run.max(1);
@@ -663,8 +714,9 @@ struct Chain {
 
 impl Chain {
     /// The line with points no more than twenty metres apart, and no two in the same place.
-    fn points(&self) -> Vec<(f64, f64)> {
-        let mut points = resample(&self.line, 20.0);
+    fn points(&self, road_ride: bool) -> Vec<(f64, f64)> {
+        let stride = if road_ride && self.closed && self.oneway { 4.0 } else { 20.0 };
+        let mut points = resample(&self.line, stride);
         points.dedup_by(|a, b| (a.0 - b.0).hypot(a.1 - b.1) < 1e-6);
         points
     }
@@ -825,6 +877,7 @@ struct RouteRoad {
     surfaces: Vec<super::surface::Surface>,
     widths: Vec<f64>,
     marked: Vec<bool>,
+    cycle_lanes: Vec<[Option<f64>; 2]>,
     trails: Vec<Option<super::surface::Trail>>,
 }
 
@@ -851,6 +904,7 @@ fn route_road(route: &Route, beside: &Beside, kinds: &[Option<RoadKind>], mapped
             Some(RoadKind::Pedestrian) => 4.5,
             Some(RoadKind::Service) => 3.5,
             Some(RoadKind::Track) => 3.0,
+            Some(kind @ (RoadKind::Cycleway | RoadKind::Steps)) => kind.width(),
             Some(RoadKind::Footway) => 2.5,
             Some(RoadKind::Path) => TRAIL_WIDTH,
             // Nothing mapped alongside: a recorded track off the map, or no map at all.
@@ -860,6 +914,7 @@ fn route_road(route: &Route, beside: &Beside, kinds: &[Option<RoadKind>], mapped
     // The tiles don't say whether a path is paved; the tags below do, where they can be had.
     let mut trails: Vec<Option<Trail>> = kinds.iter().map(|k| matches!(k, Some(RoadKind::Path)).then(Trail::default)).collect();
     // Mapped tags, on the stretches of road that run along the route (not ones crossing it).
+    let mut cycle_lanes = vec![[None; 2]; route.n];
     let mut best = vec![f64::INFINITY; route.n];
     for way in mapped {
         let trail = is_trail(&way.highway, way.surface, way.mtb, way.hiking).then(|| match way.mtb {
@@ -875,9 +930,12 @@ fn route_road(route: &Route, beside: &Beside, kinds: &[Option<RoadKind>], mapped
             }
             let mid = ((w[0].0 + w[1].0) / 2.0, (w[0].1 + w[1].1) / 2.0);
             let Some(i) = beside.nearest(mid, SAME_ROAD_M) else { continue };
-            let d = (route.x[i] - mid.0).hypot(route.z[i] - mid.1);
-            if d < best[i] {
-                best[i] = d;
+            let at = (route.x[i], route.z[i]);
+            let nearest = nearest_on_segment(at, w[0], w[1]);
+            let d = (at.0 - nearest.0).hypot(at.1 - nearest.1);
+            let score = d + way.bicycle.map_or(0.0, super::surface::BicycleAccess::match_penalty);
+            if score < best[i] {
+                best[i] = score;
                 match (way.surface, trail) {
                     (Some(s), _) => surfaces[i] = s,
                     // An untagged trail is earth.
@@ -889,11 +947,31 @@ fn route_road(route: &Route, beside: &Beside, kinds: &[Option<RoadKind>], mapped
                 }
                 marked[i] = highway_marked(&way.highway);
                 trails[i] = trail;
+                let mut lanes = way.cycle_lanes.unwrap_or([None; 2]);
+                let (a, b) = (i.saturating_sub(1), (i + 1).min(route.n - 1));
+                if (route.x[b] - route.x[a]) * (w[1].0 - w[0].0) + (route.z[b] - route.z[a]) * (w[1].1 - w[0].1) < 0.0 {
+                    lanes.swap(0, 1);
+                }
+                cycle_lanes[i] = lanes;
             }
         }
     }
     // Off the mapped network: a dirt track, where the map is loaded and neither it nor the tags have a road.
     let off_map: Vec<bool> = (0..route.n).map(|i| covered[i] && kinds[i].is_none() && best[i].is_infinite()).collect();
+    for (from, to, missing) in super::surface::runs(&off_map) {
+        let length = (to - from) as f64 * route.step;
+        if !missing || from == 0 || to == route.n || length > 30.0 {
+            continue;
+        }
+        let before = from - 1;
+        if trails[before].is_some() || trails[to].is_some() || surfaces[before] != surfaces[to] || (widths[before] - widths[to]).abs() > 0.75 {
+            continue;
+        }
+        let (surface, width, centre_line) = (surfaces[before], widths[before], marked[before]);
+        surfaces[from..to].fill(surface);
+        widths[from..to].fill(width);
+        marked[from..to].fill(centre_line);
+    }
     for (from, to, off) in super::surface::runs(&off_map) {
         if off && (to - from) as f64 * route.step >= OFF_MAP_M {
             surfaces[from..to].fill(Surface::Dirt);
@@ -906,19 +984,24 @@ fn route_road(route: &Route, beside: &Beside, kinds: &[Option<RoadKind>], mapped
     tidy(&mut surfaces, min_run);
     // A trail for less than a short stretch (a path's end at a junction) is mapping noise too.
     tidy(&mut trails, min_run);
-    for (w, trail) in widths.iter_mut().zip(&trails) {
-        *w = w.clamp(if trail.is_some() { TRAIL_MIN_WIDTH } else { MIN_WIDTH }, MAX_WIDTH);
+    for (i, (w, trail)) in widths.iter_mut().zip(&trails).enumerate() {
+        let minimum = if trail.is_some() || kinds[i].is_some_and(RoadKind::is_path) { TRAIL_MIN_WIDTH } else { MIN_WIDTH };
+        *w = w.clamp(minimum, MAX_WIDTH);
     }
     smooth_widths(&mut widths, ((40.0 / route.step).round() as usize) | 1);
     // Like surfaces, a change of markings for less than a short stretch is mapping noise.
     tidy(&mut marked, min_run);
-    RouteRoad { surfaces, widths, marked, trails }
+    RouteRoad { surfaces, widths, marked, cycle_lanes, trails }
 }
 
 impl Scene {
     pub fn new(route: &Route, scenery: &Scenery) -> Self {
+        Self::for_course(route, scenery, false)
+    }
+
+    pub(super) fn for_course(route: &Route, scenery: &Scenery, road_ride: bool) -> Self {
         let local = |line: &[[f64; 2]]| line.iter().map(|p| route.to_local(p[0], p[1])).collect::<Vec<_>>();
-        let mut scene = Scene { tiles: scenery.tiles.iter().map(|t| (t[0], t[1])).collect(), ..Default::default() };
+        let mut scene = Scene { road_ride, tiles: scenery.tiles.iter().map(|t| (t[0], t[1])).collect(), ..Default::default() };
 
         for area in &scenery.areas {
             let rings: Vec<Vec<(f64, f64)>> = area.rings.iter().map(|r| local(r)).collect();
@@ -945,7 +1028,8 @@ impl Scene {
         }
 
         // Roads only: a cyclist is never on the railway that happens to run alongside.
-        scene.kinds = route_structures(route, scenery);
+        let (structures, structure_roads) = classified_structures(route, scenery);
+        scene.kinds = structures;
 
         // Short tunnels become open road passing under a slab, with banks either side.
         for (kind, from, to) in runs(&scene.kinds.clone()) {
@@ -978,23 +1062,36 @@ impl Scene {
         let mut nearest_road = vec![f64::INFINITY; route.n];
         // … and what kind of road that is, for guessing its surface where it isn't mapped.
         let mut nearest_kind: Vec<Option<RoadKind>> = vec![None; route.n];
+        let mut roundabout = vec![false; route.n];
         for road in &roads {
-            for (i, d) in beside.shadowed(road, &road.points()).into_iter().flatten() {
+            for (i, d) in beside.shadowed(road, &road.points(road_ride), road_ride).into_iter().flatten() {
                 let range = i.saturating_sub(3)..(i + 4).min(route.n);
-                for (claim, kind) in nearest_road[range.clone()].iter_mut().zip(&mut nearest_kind[range]) {
-                    if d < *claim {
-                        *claim = d;
-                        *kind = Some(road.kind);
+                for j in range {
+                    if d < nearest_road[j] {
+                        nearest_road[j] = d;
+                        nearest_kind[j] = Some(road.kind);
+                        roundabout[j] = road_ride && road.closed && road.oneway;
                     }
                 }
             }
         }
+        // A matched structure is the road across the water. It does not appear in the ground-road layer.
+        for (ground, structure) in nearest_kind.iter_mut().zip(structure_roads) {
+            *ground = ground.or(structure);
+        }
         let covered: Vec<bool> = (0..route.n).map(|i| scene.covers(route, route.x[i], route.z[i])).collect();
-        let road = route_road(route, &beside, &nearest_kind, &scenery.ways, &covered);
+        let mut road = route_road(route, &beside, &nearest_kind, &scenery.ways, &covered);
+        for (marked, roundabout) in road.marked.iter_mut().zip(roundabout) {
+            if roundabout {
+                *marked = false;
+            }
+        }
         (scene.surfaces, scene.widths, scene.marked, scene.trails) = (road.surfaces, road.widths, road.marked, road.trails);
+        scene.cycle_lanes = road.cycle_lanes;
         scene.banks = super::berms::banks(route, &scene.trails, &scene.widths, &scene.kinds);
         let streams: Vec<Vec<(f64, f64)>> = scenery.waterways.iter().filter(|w| w.kind == WaterwayKind::Stream).map(|w| local(&w.line)).collect();
-        scene.fords = super::fords::fords(route, &streams, &scene.trails, &scene.kinds);
+        let mapped_fords: Vec<_> = scenery.mapped_fords.iter().filter_map(|p| beside.nearest(route.to_local(p[0], p[1]), SAME_PATH_M)).collect();
+        scene.fords = super::fords::fords(route, &streams, &mapped_fords, &scene.trails, &scene.kinds);
         scene.counts.fords = scene.fords.len();
         for road in &roads {
             scene.add_road(&beside, road, &nearest_road);
@@ -1073,7 +1170,7 @@ impl Scene {
     /// Lays out one road as strips.
     fn add_road(&mut self, beside: &Beside, road: &Chain, nearest_road: &[f64]) {
         let kind = road.kind;
-        let points = road.points();
+        let points = road.points(self.road_ride);
         if points.len() < 2 {
             return;
         }
@@ -1120,7 +1217,8 @@ impl Scene {
             ribbons.extend([(-GAUGE / 2.0, RAIL_HEAD / 2.0, true, false), (GAUGE / 2.0, RAIL_HEAD / 2.0, true, false)]);
         }
         // The stretches that are the road the route is on are drawn already.
-        let same: Vec<bool> = beside.shadowed(road, &points).into_iter().map(|claim| claim.is_some_and(|(i, d)| d <= nearest_road[i] + 1.0)).collect();
+        let ridden_ring = self.road_ride && road.closed && road.oneway;
+        let same: Vec<bool> = beside.shadowed(road, &points, self.road_ride).into_iter().map(|claim| claim.is_some_and(|(i, d)| ridden_ring || d <= nearest_road[i] + 1.0)).collect();
         let length = |i: usize| (points[i + 1].0 - points[i].0).hypot(points[i + 1].1 - points[i].1);
         let mut along = 0.0;
         for i in 0..n - 1 {
@@ -1280,5 +1378,23 @@ impl Scene {
         let rad = lat.to_radians();
         let tile = ((lon + 180.0) / 360.0 * n, (1.0 - (rad.tan() + 1.0 / rad.cos()).ln() / PI) / 2.0 * n);
         self.tiles.contains(&(tile.0.floor() as u32, tile.1.floor() as u32))
+    }
+}
+
+#[cfg(test)]
+mod roundabout_tests {
+    use super::*;
+    use crate::gpx::{build_route, RawPoint};
+
+    #[test]
+    fn keeps_an_unridden_arc_at_a_tangent_exit() {
+        let route = build_route("tangent exit", &[RawPoint { lat: 45.0, lon: 7.0, ele: None }, RawPoint { lat: 45.0, lon: 7.006, ele: None }]).unwrap();
+        let points = [(-10.0, 0.5), (0.0, 0.0), (10.0, 2.0), (20.0, 8.5)];
+        let ring = Chain { kind: RoadKind::Main, oneway: true, line: points.to_vec(), closed: true };
+        let beside = Beside::new(&route);
+        let matches = beside.shadowed(&ring, &points, true);
+        assert!(matches[0].is_some());
+        assert!(matches[1].is_some());
+        assert!(matches[2].is_none());
     }
 }

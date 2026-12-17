@@ -146,3 +146,59 @@ pub fn align_dem_with(route: &mut Route, dem: &Dem, structures: &[u8]) -> f64 {
     diffs.sort_by(|a, b| a.total_cmp(b));
     diffs[diffs.len() / 2]
 }
+
+/// Corrects short errors in recorded open-road elevations using the smoother terrain trend.
+pub fn reconcile_road_profile(route: &mut Route, dem: &Dem, offset: f64, supported: &[bool], structures: &[u8]) {
+    let terrain: Vec<f32> = (0..route.n).map(|i| (dem.height_at(route, route.x[i], route.z[i]) + offset) as f32).collect();
+    if terrain.iter().any(|e| !e.is_finite()) {
+        return;
+    }
+    let elevation = reconcile_profile(&route.ele, &terrain, supported, structures, route.step, route.closed);
+    route.apply_elevation(elevation, 0.0);
+}
+
+fn reconcile_profile(recorded: &[f32], terrain: &[f32], supported: &[bool], structures: &[u8], step: f64, closed: bool) -> Vec<f32> {
+    let smooth = |values: &[f32], radius_m: f64| crate::gpx::box_smooth(values, (radius_m / step).ceil() as usize, closed);
+    let terrain = smooth(terrain, 30.0);
+    let difference: Vec<_> = recorded.iter().zip(&terrain).map(|(a, b)| a - b).collect();
+    // Preserve sustained differences from a coarse DEM, such as a cut into a hillside.
+    let baseline = smooth(&difference, 120.0);
+    let open = |i| supported.get(i).copied().unwrap_or(false) && structures.get(i).copied().unwrap_or(super::OPEN) == super::OPEN;
+    let reach = (20.0 / step).ceil() as usize;
+    (0..recorded.len())
+        .map(|i| {
+            if !open(i) {
+                return recorded[i];
+            }
+            let clear = (1..=reach).find(|&at| i.checked_sub(at).is_some_and(|j| !open(j)) || (i + at < recorded.len() && !open(i + at)));
+            let weight = clear.map_or(1.0, |at| at as f32 / (reach + 1) as f32);
+            recorded[i] + weight * (baseline[i] - difference[i]).clamp(-12.0, 12.0)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+
+    #[test]
+    fn removes_a_short_recording_bump_on_flat_ground() {
+        let ground = vec![100.0; 101];
+        let mut recorded = ground.clone();
+        recorded[47..=53].fill(106.0);
+        let corrected = reconcile_profile(&recorded, &ground, &[true; 101], &[], 5.0, false);
+        assert!(corrected.iter().all(|e| (e - 100.0).abs() < 1.0));
+    }
+
+    #[test]
+    fn keeps_a_sustained_grade_and_preserves_a_bridge_deck() {
+        let terrain: Vec<_> = (0..101).map(|i| 100.0 + i as f32 / 4.0).collect();
+        let mut recorded: Vec<_> = terrain.iter().map(|e| e + 2.0).collect();
+        recorded[45..=55].fill(116.0);
+        let mut structure = vec![super::super::OPEN; recorded.len()];
+        structure[45..=55].fill(super::super::BRIDGE);
+        let corrected = reconcile_profile(&recorded, &terrain, &[true; 101], &structure, 5.0, false);
+        assert_eq!(&corrected[45..=55], &recorded[45..=55]);
+        assert!((corrected[85] - corrected[15] - 17.5).abs() < 0.5);
+    }
+}

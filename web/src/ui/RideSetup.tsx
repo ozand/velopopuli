@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { errorText } from '../bridge'
 import { fmtDist, fmtTime } from '../core/fmt'
 import { api, useSettings } from '../state'
-import type { ConnectorEntry, GhostMeta, RemoteRide, RideRequest, RideSearch, RouteDirection, RouteMeta, Segment, WorkoutMeta } from '../types'
+import type { ConnectorEntry, Course, GhostMeta, RemoteRide, RideRequest, RideSearch, RouteDirection, RouteMeta, Segment, WorkoutMeta } from '../types'
 import { WorkoutShape } from './Workouts'
 
 const hex = (c: number): string => `#${c.toString(16).padStart(6, '0')}`
@@ -31,7 +31,9 @@ export function RideSetup(props: { route: RouteMeta; room?: string; onCancel: ()
   const isTrack = route.id === 'herne-hill'
   const [clockwise, setClockwise] = useState(false)
   // Any other route can be ridden backwards, or there and back (not in a group ride: everyone rides the same way).
+  const [course, setCourse] = useState<Course>('race')
   const [chosenDirection, setDirection] = useState<RouteDirection>('forward')
+  const remapRoad = course === 'road' && !isTrack && !group
   const rideId = isTrack && clockwise ? `${route.id}-clockwise` : route.id
   const segmentConnectors = connectors.filter((c) => c.findsSegments && c.status.connected)
   const nameOf = (id: string | undefined): string => connectors.find((c) => c.info.id === id)?.info.name ?? id ?? 'a service'
@@ -121,6 +123,16 @@ export function RideSetup(props: { route: RouteMeta; room?: string; onCancel: ()
           </>
         )}
 
+        {!isTrack && (
+          <label className="row">
+            The road
+            <select value={course} onChange={(e) => setCourse(e.target.value as Course)}>
+              <option value="race">Closed race</option>
+              <option value="road">Road ride</option>
+            </select>
+          </label>
+        )}
+
         {isLoop && (
           <>
             <h3>Laps</h3>
@@ -156,7 +168,7 @@ export function RideSetup(props: { route: RouteMeta; room?: string; onCancel: ()
           </>
         )}
 
-        {!isDemo && forward && (
+        {!isDemo && forward && !remapRoad && (
           <>
             {!lapRide && (
               <>
@@ -289,10 +301,11 @@ export function RideSetup(props: { route: RouteMeta; room?: string; onCancel: ()
               props.onStart({
                 routeId: rideId,
                 workoutId: workoutId || null,
-                ghostIds: lapRide || !forward ? [] : ghostIds,
+                ghostIds: lapRide || !forward || remapRoad ? [] : ghostIds,
                 groupRoom: group ? room : null,
                 laps: lapRide ? Number(laps) : null,
-                direction
+                direction,
+                course: isTrack ? 'race' : course
               })
             }
           >

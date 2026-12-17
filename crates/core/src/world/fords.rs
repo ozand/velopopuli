@@ -34,7 +34,7 @@ const CELL: f64 = 10.0;
 
 /// The route samples where a trail fords a stream: for each crossing of a stream line over
 /// the route, the nearest sample, if it is open trail and not by a bridge or tunnel.
-pub(super) fn fords(route: &Route, streams: &[Vec<(f64, f64)>], trails: &[Option<Trail>], kinds: &[u8]) -> Vec<usize> {
+pub(super) fn fords(route: &Route, streams: &[Vec<(f64, f64)>], mapped: &[usize], trails: &[Option<Trail>], kinds: &[u8]) -> Vec<usize> {
     let n = route.n;
     if n < 2 {
         return Vec::new();
@@ -53,7 +53,13 @@ pub(super) fn fords(route: &Route, streams: &[Vec<(f64, f64)>], trails: &[Option
         let near = i.saturating_sub(2)..(i + 3).min(n);
         trails.get(i).is_some_and(Option::is_some) && kinds.get(near).is_some_and(|k| k.iter().all(|&k| k == OPEN))
     };
+    // When multiple features describe one crossing, prefer the mapped position to geometry inference.
     let mut found: Vec<usize> = Vec::new();
+    for &at in mapped {
+        if open_trail(at) && !found.iter().any(|&f| f.abs_diff(at) < SAME_FORD) {
+            found.push(at);
+        }
+    }
     for line in streams {
         for w in line.windows(2) {
             let (a, b) = (w[0], w[1]);

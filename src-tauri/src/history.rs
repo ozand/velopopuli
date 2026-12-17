@@ -82,7 +82,7 @@ mod tests {
         for i in 0..900 {
             engine.tick(0.1, RideInput { power: 200.0, cadence: Some(90.0), hr: None }, 100 * i);
         }
-        let ride = crate::session::save_ride(&store, &engine, &settings, "demo", false, &[]).unwrap().unwrap();
+        let ride = crate::session::save_ride(&store, &engine, &settings, "demo", "demo", false, &[]).unwrap().unwrap();
         let older = RideSummary { id: "another-ride".into(), ..ride.clone() };
         // A crash before clearing a saved checkpoint could previously duplicate the ID.
         store.set("rides", &vec![ride.clone(), ride.clone(), older]).unwrap();

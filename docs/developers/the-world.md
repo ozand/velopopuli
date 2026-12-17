@@ -20,7 +20,7 @@ Map data is cached per route in the store (see [Data and diagnostics](data-and-d
 - `buildings-<route id>`: footprints, refreshed after 180 days. If only outlines came back (no Overpass detail), they're refreshed after 14 days.
 - `scenery-<route id>`: everything else, refreshed after 180 days.
 
-Each cache carries a format number: `FORMAT` (buildings, now 2) and `SCENERY_FORMAT` (now 4) in `mapdata.rs`. **Bump the number whenever the parsed shape or its meaning changes**, and old caches are dropped and fetched again. The route's own road tags have their own number, `WAY_TAGS` (now 4, in `world/surface.rs`). When it's out of date, only those tags are fetched again, at most once a day, without throwing away the rest.
+Each cache carries a format number: `FORMAT` (buildings, now 2) and `SCENERY_FORMAT` (now 5) in `mapdata.rs`. **Bump the number whenever the parsed shape or its meaning changes**. Compatible older caches can still be used offline until a refresh succeeds. The route's own road tags have their own number, `WAY_TAGS` (now 6, in `world/surface.rs`). When it's out of date, only those tags are fetched again, at most once a day, without throwing away the rest.
 
 ## The coordinate frame
 
@@ -66,11 +66,14 @@ The road ridden is a separate ribbon (`World::road` → `RoadMesh`) along the ro
 
 ### Matching the route to the map
 
+For a solo **Road ride**, the route first matches against nearby map segments using distance, heading and continuity through shared mapped nodes. Uncertain stretches keep their GPX geometry. The rebuilt route supplies the same profile to the rider and the road mesh. With a DEM, short elevation discrepancies at matched, open stretches are corrected before building the road and its approaches. Bridge decks and tunnel bores keep their distinct levels. Road ride blends the side roads into that profile and omits race barriers.
+
 [`scenery.rs`](../../crates/core/src/world/scenery.rs) works out which mapped road the route is on, sample by sample. A mapped way matches if it's within 6 m and runs the same way (direction cosine 0.94 or better) for at least 40 m. A match decides, for each sample:
 
 - **Surface** ([`surface.rs`](../../crates/core/src/world/surface.rs), `Surface::from_osm`): `surface=asphalt` and the like → tarmac; `concrete*` → concrete; `sett`, `cobblestone`, `paving_stones` and the like → cobbles; `gravel`, `fine_gravel`, `compacted` → gravel; `dirt`, `earth`, `ground`, `grass`, `mud` → dirt. With no tag, a track or path defaults to dirt or gravel and a road to tarmac. The route's own road tags come from Overpass: a 15 m strip round the route, sampled every 25 m, in stretches of 20 km.
 - **Width:** a `width` tag if there is one; otherwise `lanes × 3.25 + 0.5`; otherwise a figure for the road's class (`highway_width`: primary 7 m, residential 5 m, track 3 m, path 2 m, and so on). It's clamped to 2.4–11 m, and changes only after a run of at least 30 m.
 - **Centre line:** only on main roads (motorway, trunk, primary, secondary and tertiary, and their slip roads, `highway_marked`). Anything smaller is tarmac with no line (look 5).
+- **Cycling infrastructure:** Shortbread distinguishes dedicated cycleways, footways and steps. For matched roads, Overpass adds bicycle access and any explicit `cycleway:left/right/both=lane` tags. Lane dividers follow the mapped side and use a tagged width where available. Reversing the ride keeps the divider on the same geographic side. A generic lane tag without a side does not produce a divider.
 - **Trail grade:** a path or track counts as a trail (`is_trail`). Its grade comes from `mtb:scale` (or `mtb:scale:imba`), else is estimated from the hiking scale `sac_scale` (0–4). Steps count as S2. Trails narrower than 2.5 m are **singletrack**, 1.5 m wide unless tagged.
 - **Off the map:** a route more than 100 m from any mapped way (a field, a beach) becomes a 3 m dirt track.
 - **Roundabouts:** a closed ring of road under 450 m round is treated as a one-way roundabout, whatever the map says about its direction, so the route is matched to it the right way round.
@@ -83,7 +86,7 @@ On graded trails, tight turns are banked ([`berms.rs`](../../crates/core/src/wor
 
 ### Fords
 
-Where a trail crosses a mapped stream with no bridge, it goes through the water ([`fords.rs`](../../crates/core/src/world/fords.rs)). The trail dips 0.3 m at the crossing, easing back over a sample either side. Its bed is stones (look 8), and the stream runs across it a little below the trail's surface either side, so the water is deepest in the middle. Streams within 15 m are brought down to the ford's level. Riding through is heavier and slower (see [Physics](physics-and-trainer-control.md#the-road-surface)).
+A ford mapped in OpenStreetMap takes priority on a trail, and a trail crossing a stream away from a bridge or tunnel can also be interpreted as a ford. The trail goes through the water ([`fords.rs`](../../crates/core/src/world/fords.rs)). The trail dips 0.3 m at the crossing, easing back over a sample either side. Its bed is stones (look 8), and the stream runs across it a little below the trail's surface either side, so the water is deepest in the middle. Streams within 15 m are brought down to the ford's level. Riding through is heavier and slower (see [Physics](physics-and-trainer-control.md#the-road-surface)).
 
 ### Bridges and tunnels
 

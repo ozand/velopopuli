@@ -147,6 +147,19 @@ export interface Planned {
   estimate: { seconds: number; watts: number }
 }
 
+export interface RecordingReview {
+  name: string
+  text: string
+  outline: [number, number][][]
+  gaps: { from: [number, number]; to: [number, number]; distance: number; seconds: number | null }[]
+}
+
+export interface RouteImportResult {
+  added: RouteMeta[]
+  problems: string[]
+  reviews: RecordingReview[]
+}
+
 export interface RouteMeta {
   id: string
   name: string
@@ -314,7 +327,10 @@ export interface FitnessOverview {
   weeks: { day: number; km: number; tss: number; hours: number }[]
 }
 
+export type Course = 'race' | 'road'
+
 export interface RideRequest {
+  course?: Course
   routeId: string
   workoutId?: string | null
   ghostIds?: string[]

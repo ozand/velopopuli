@@ -271,7 +271,16 @@ export function Explore({ onSaved }: { onSaved: () => void }): React.JSX.Element
   useEffect(() => {
     const m = L.map(el.current!, { zoomControl: true }).setView([46.2, 7.2], 6)
     m.attributionControl.setPrefix(false)
-    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 18, attribution: '© OpenStreetMap contributors' }).addTo(m)
+    const osmCredit = '© <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap contributors</a>'
+    const standard = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 18, attribution: osmCredit }).addTo(m)
+    const cyclosm = L.tileLayer('https://a.tile-cyclosm.openstreetmap.fr/cyclosm/{z}/{x}/{y}.png', {
+      maxZoom: 18,
+      attribution:
+        osmCredit +
+        ' · <a href="https://www.cyclosm.org/" target="_blank" rel="noopener noreferrer">CyclOSM</a> by ' +
+        '<a href="https://www.openstreetmap.fr/open-data/" target="_blank" rel="noopener noreferrer">OpenStreetMap France</a> (CC BY-SA)'
+    })
+    L.control.layers({ Standard: standard, CyclOSM: cyclosm }, {}, { collapsed: false }).addTo(m)
     layer.current = L.layerGroup().addTo(m)
     m.on('click', (e: L.LeafletMouseEvent) => {
       if (inserting.current) {

@@ -12,6 +12,7 @@ mod height;
 mod landmarks;
 mod mesh;
 mod mvt;
+mod road_match;
 mod roads;
 mod scenery;
 mod structures;
@@ -21,18 +22,19 @@ mod venue;
 
 pub use barriers::{barrier_model, BANNER_COLOURS, FENCE as BARRIER_FENCE, LOOKS as BARRIER_LOOKS, SECTION_M as BARRIER_SECTION_M};
 pub use buildings::{overpass_query, parse_overpass, BuildingMesh, Buildings, Footprint};
-pub use dem::{align_dem, align_dem_with, Dem, TILE};
+pub use dem::{align_dem, align_dem_with, reconcile_road_profile, Dem, TILE};
 pub use fields::{parse_boundaries, Boundary, MappedBoundary};
 pub use fords::{FORD_DEPTH, FORD_MAX_SPEED, FORD_REACH, FORD_ROLLING};
 pub use height::{HeightField, Probe, BRIDGE, OPEN, TUNNEL};
 pub use landmarks::{landmarks, Landmark};
 pub use mesh::TriMesh;
 pub use mvt::{corridor_tiles, parse_building_tile, parse_tile, route_corridor, Label, MapTile, MAP_ZOOM};
+pub use road_match::match_road;
 pub use scenery::{route_structures, Area, AreaKind, Crossing, Deck, Overbridge, Road, RoadKind, Scene, Scenery, SceneryCounts, Waterway, WaterwayKind};
 pub use structures::Structures;
 pub use surface::{
-    highway_marked, highway_width, hiking_grade, is_trail, mtb_grade, parse_ways, runs as surface_runs, smooth_widths, tagged_width, way_query, MappedWay, Surface, Trail, FORD, SINGLETRACK,
-    SINGLETRACK_WIDTH, TIMBER, TRACK, UNMARKED, WAY_TAGS,
+    highway_marked, highway_width, hiking_grade, is_trail, mtb_grade, parse_way_details, parse_ways, runs as surface_runs, smooth_widths, tagged_width, way_query, BicycleAccess, MappedWay, Surface,
+    Trail, WayDetails, FORD, SINGLETRACK, SINGLETRACK_WIDTH, TIMBER, TRACK, UNMARKED, WAY_TAGS,
 };
 pub use trees::{sprite_frame, tree_model, Climate as TreeClimate, BIRCH, BROADLEAF, BUSH, COLUMN, KINDS as TREE_KINDS, PINE, SPRITES_FROM, SPRITE_SPREAD, SPRUCE, TREE_FLOATS};
 pub use venue::Venue;
@@ -120,6 +122,7 @@ pub struct World {
     pub buildings: Buildings,
     pub scene: Scene,
     tree_line: f64,
+    road_ride: bool,
     /// A velodrome round the route, when the route is a built-in track.
     pub venue: Option<Venue>,
 }
@@ -174,17 +177,26 @@ impl World {
         // Rough alpine tree line, falling with latitude.
         let tree_line = (3600.0 - route.lat0.abs() * 38.0).max(600.0);
         let field = HeightField::new(route.clone(), dem, dem_offset);
-        Self { route, field, buildings: Buildings::default(), scene: Scene::default(), tree_line, venue: None }
+        Self { route, field, buildings: Buildings::default(), scene: Scene::default(), tree_line, road_ride: false, venue: None }
     }
 
     /// A world with OpenStreetMap scenery (forests, water, bridges, tunnels) and buildings.
     /// The scenery comes first: bridges and tunnels reshape the ground the buildings stand on.
     pub fn with_map(route: Arc<Route>, dem: Option<Dem>, dem_offset: f64, scenery: Option<&Scenery>, footprints: &[Footprint]) -> Self {
-        let Some(scenery) = scenery else { return Self::new(route, dem, dem_offset).with_buildings(footprints) };
-        let scene = Scene::new(&route, scenery);
+        Self::with_map_course(route, dem, dem_offset, scenery, footprints, false)
+    }
+
+    pub fn with_map_course(route: Arc<Route>, dem: Option<Dem>, dem_offset: f64, scenery: Option<&Scenery>, footprints: &[Footprint], road_ride: bool) -> Self {
+        let Some(scenery) = scenery else { return Self::new(route, dem, dem_offset).with_road_ride(road_ride).with_buildings(footprints) };
+        let scene = Scene::for_course(&route, scenery, road_ride);
         let tree_line = (3600.0 - route.lat0.abs() * 38.0).max(600.0);
         let field = HeightField::with_kinds(route.clone(), dem, dem_offset, scene.kinds.clone());
-        Self { route, field, buildings: Buildings::default(), scene, tree_line, venue: None }.with_buildings(footprints)
+        Self { route, field, buildings: Buildings::default(), scene, tree_line, road_ride, venue: None }.with_buildings(footprints)
+    }
+
+    pub fn with_road_ride(mut self, road_ride: bool) -> Self {
+        self.road_ride = road_ride;
+        self
     }
 
     /// Makes the route a velodrome's track: banked, painted and as wide as the track, with its
@@ -255,22 +267,37 @@ impl World {
         let mut near = vec![0.0f64; pad * pad];
         let mut open = vec![0.0f64; pad * pad];
         let mut trench = vec![false; pad * pad];
-        // Where water stands (0 to 1: it shallows to nothing against a road), and the level of its surface.
-        let mut lake = vec![0.0f64; pad * pad];
+        // Water depth weight starts at 1 and is reduced near roads or cleared outside the water polygon.
+        let mut lake = vec![1.0f64; pad * pad];
         let mut level = vec![f64::INFINITY; pad * pad];
         // Under a road the ground loses its fine unevenness, or the road would ripple with it.
         let mut roughness = vec![1.0f64; pad * pad];
         for strip in scene.roads_in(cx, cz) {
             let reach = strip.half + scenery::CALM_TO;
+            let paved = watery && !strip.cap && !strip.casing && matches!(strip.kind, RoadKind::Service | RoadKind::Minor | RoadKind::Main | RoadKind::Major);
+            let dry_edge = strip.half + cell * std::f64::consts::SQRT_2;
+            let shore_edge = dry_edge + cell * 0.5;
+            let bounds = if paved { reach.max(shore_edge) } else { reach };
             let span = |a: f64, b: f64, origin: f64| {
-                ((((a.min(b) - reach - origin) / cell).ceil() + m as f64).max(0.0) as usize, ((((a.max(b) + reach - origin) / cell).floor() + m as f64 + 1.0).max(0.0) as usize).min(pad))
+                ((((a.min(b) - bounds - origin) / cell).ceil() + m as f64).max(0.0) as usize, ((((a.max(b) + bounds - origin) / cell).floor() + m as f64 + 1.0).max(0.0) as usize).min(pad))
             };
             let ((i0, i1), (j0, j1)) = (span(strip.a.0, strip.b.0, x0), span(strip.a.1, strip.b.1, z0));
+            let (dx, dz) = (strip.b.0 - strip.a.0, strip.b.1 - strip.a.1);
+            let length_sq = dx * dx + dz * dz;
             for j in j0..j1 {
                 for i in i0..i1 {
-                    let d = scenery::to_segment((x0 + (i as f64 - m as f64) * cell, z0 + (j as f64 - m as f64) * cell), strip.a, strip.b);
+                    let at = (x0 + (i as f64 - m as f64) * cell, z0 + (j as f64 - m as f64) * cell);
+                    let d = scenery::to_segment(at, strip.a, strip.b);
                     let k = j * pad + i;
                     roughness[k] = roughness[k].min(smoothstep(strip.half + scenery::CALM_FROM, reach, d));
+                    if paved {
+                        // Keep every terrain triangle under the carriageway dry. Stop at the
+                        // mapped segment ends so the approaches do not cover a bridge's span.
+                        let along = (at.0 - strip.a.0) * dx + (at.1 - strip.a.1) * dz;
+                        if (0.0..=length_sq).contains(&along) {
+                            lake[k] = lake[k].min(smoothstep(dry_edge, shore_edge, d));
+                        }
+                    }
                 }
             }
         }
@@ -288,8 +315,10 @@ impl World {
                 trench[k] = p.trench;
                 // A road that crosses water without a mapped bridge stays on a causeway.
                 if mapped_water && !p.trench {
-                    lake[k] = smoothstep(4.0, 12.0, p.open);
+                    lake[k] = lake[k].min(smoothstep(4.0, 12.0, p.open));
                     level[k] = p.surface - WATER_DROP;
+                } else {
+                    lake[k] = 0.0;
                 }
             }
         }
@@ -418,7 +447,7 @@ impl World {
 
         // The rest of the road network.
         let beside_route = |p: (f64, f64)| scene.beside_route(&self.route, p);
-        let ground = roads::Ground { x0, z0, cell, m, pad, h: &h, normals: &mesh.normals, wet: &wet, trench: &trench, route: &beside_route };
+        let ground = roads::Ground { x0, z0, cell, m, pad, h: &h, normals: &mesh.normals, wet: &wet, trench: &trench, route: &beside_route, road_ride: self.road_ride };
         let mut laid = TriMesh::default();
         for strip in scene.roads_in(cx, cz) {
             ground.lay(&mut laid, strip);
@@ -747,7 +776,14 @@ impl World {
             // section carries on a sample past each end, so the embankment narrows over firm ground.
             let slim = self.timber(i) || self.timber(i.saturating_sub(1)) || self.timber((i + 1).min(n - 1));
             let edge = self.half_width(i);
-            let (foot, beyond) = if slim { (edge + 0.3, 0.05) } else { (edge + 2.6, 0.4) };
+            let (foot, beyond) = if slim {
+                (edge + 0.3, 0.05)
+            } else if self.road_ride && kinds[i] == OPEN {
+                // The surround already provides a verge. A second shoulder overlaps side roads.
+                (edge, 0.0)
+            } else {
+                (edge + 2.6, 0.4)
+            };
             let mut offsets = [-foot - beyond, -foot, -edge, edge, foot, foot + beyond];
             // A velodrome's grass bank falls away from the raised outside edge as steeply as it
             // rises; on the inside the infield meets the track almost at once.

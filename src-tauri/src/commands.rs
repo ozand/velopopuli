@@ -10,7 +10,7 @@ use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 use velopopuli_core::gamify::{Badge, BADGES};
-use velopopuli_core::gpx::{build_route, demo_route, parse_gpx, Route};
+use velopopuli_core::gpx::{build_route, demo_route, inspect_recording, parse_gap_repair, parse_gpx, RawPoint, RecordingGap, Route};
 use velopopuli_core::types::{RideSummary, RouteMeta, Settings, UploadRecord};
 use velopopuli_core::world::GridMesh;
 
@@ -99,38 +99,86 @@ fn meta_for(id: String, route: &Route, added_at: u64) -> RouteMeta {
 /// Validates a GPX file and adds it to the library.
 fn import_gpx(state: &AppState, file_name: &str, text: &str) -> Res<RouteMeta> {
     let (name, points) = parse_gpx(text)?;
-    let name = if name.is_empty() { file_name.to_string() } else { name };
-    let route = build_route(&name, &points)?;
+    store_imported_gpx(state, file_name, &name, text, &points)
+}
+
+fn store_imported_gpx(state: &AppState, file_name: &str, name: &str, text: &str, points: &[RawPoint]) -> Res<RouteMeta> {
+    let name = if name.is_empty() { file_name } else { name };
+    let route = build_route(name, points)?;
     let meta = meta_for(uuid::Uuid::new_v4().to_string(), &route, now_ms());
     state.store.set(&format!("route-{}", meta.id), &serde_json::json!({ "name": name, "gpx": text }))?;
     Ok(meta)
 }
 
 #[derive(Serialize)]
+pub struct RecordingReview {
+    name: String,
+    text: String,
+    outline: Vec<Vec<[f64; 2]>>,
+    gaps: Vec<RecordingGap>,
+}
+
+#[derive(Default, Serialize)]
 pub struct ImportResult {
     added: Vec<RouteMeta>,
     problems: Vec<String>,
+    reviews: Vec<RecordingReview>,
+}
+
+fn review_or_import(state: &AppState, result: &mut ImportResult, name: String, text: String) -> Res<()> {
+    let recording = inspect_recording(&text)?;
+    if recording.gaps.is_empty() {
+        result.added.push(store_imported_gpx(state, &name, &recording.name, &text, &recording.points)?);
+    } else {
+        let outline = recording.outline();
+        let name = if recording.name.is_empty() { name } else { recording.name };
+        result.reviews.push(RecordingReview { name, text, outline, gaps: recording.gaps });
+    }
+    Ok(())
 }
 
 #[tauri::command]
 pub async fn routes_import_dialog(app: AppHandle, state: State<'_, AppState>) -> Res<ImportResult> {
     let picked =
         tauri::async_runtime::spawn_blocking(move || app.dialog().file().set_title("Import GPX routes").add_filter("GPX routes", &["gpx"]).blocking_pick_files()).await.map_err(blocking_err)?;
-    let mut result = ImportResult { added: Vec::new(), problems: Vec::new() };
+    let mut result = ImportResult::default();
     for file in picked.unwrap_or_default() {
         let Ok(path) = file.into_path() else { continue };
         let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Route").to_string();
-        match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|text| import_gpx(&state, &stem, &text)) {
-            Ok(meta) => result.added.push(meta),
-            Err(e) => result.problems.push(format!("{stem}: {e}")),
+        if let Err(e) = std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|text| review_or_import(&state, &mut result, stem.clone(), text)) {
+            result.problems.push(format!("{stem}: {e}"));
         }
     }
     Ok(result)
 }
 
 #[tauri::command]
+pub fn routes_review_text(state: State<AppState>, name: String, text: String) -> Res<ImportResult> {
+    let mut result = ImportResult::default();
+    review_or_import(&state, &mut result, name, text)?;
+    Ok(result)
+}
+
+#[tauri::command]
+pub async fn routes_plan_gap(state: State<'_, AppState>, from: [f64; 2], to: [f64; 2]) -> Res<Planned> {
+    let planned = geo_plan(state, vec![from, to], Vec::new()).await?;
+    parse_gap_repair(&planned.gpx, from, to)?;
+    Ok(planned)
+}
+
+#[tauri::command]
+pub fn routes_save_repaired_gpx(state: State<AppState>, name: String, text: String, repairs: Vec<String>) -> Res<RouteMeta> {
+    let gpx = inspect_recording(&text)?.repaired_gpx(&name, &repairs)?;
+    import_gpx(&state, &name, &gpx)
+}
+
+#[tauri::command]
 pub fn routes_import_text(state: State<AppState>, name: String, text: String) -> Res<RouteMeta> {
-    import_gpx(&state, &name, &text)
+    let recording = inspect_recording(&text)?;
+    if !recording.gaps.is_empty() {
+        return Err("This recording has gaps. Open it with Import GPX to review them before importing.".into());
+    }
+    store_imported_gpx(&state, &name, &recording.name, &text, &recording.points)
 }
 
 #[tauri::command]
@@ -274,7 +322,7 @@ pub async fn ride_start(app: AppHandle, state: State<'_, AppState>, request: Rid
     // Carrying on a ride cut short: its own request, and where it got to.
     let (request, progress) = if request.resume {
         let saved = checkpoint::load(&state.store).ok_or("That ride can't be carried on any more.")?;
-        (saved.request, Some(saved.progress))
+        (saved.request, Some((saved.progress, saved.road_profile)))
     } else {
         (request, None)
     };
@@ -469,10 +517,16 @@ pub async fn ride_checkpoint_save(app: AppHandle, state: State<'_, AppState>) ->
     }
     let prepared = Session::prepare(&app, &state.store, &state.http, &saved.request).await?;
     let mut engine = prepared.engine;
-    engine.resume(saved.progress);
+    let mut progress = saved.progress;
+    if prepared.road_profile.is_some() && saved.road_profile != prepared.road_profile {
+        progress.finished = false;
+        progress.climb_times.clear();
+        progress.new_segment_bests.clear();
+    }
+    engine.resume(progress);
     let group = saved.request.group_room.as_deref().is_some_and(|r| !r.trim().is_empty());
     let _lock = history::lock(&state.store)?;
-    let summary = session::save_ride(&state.store, &engine, &prepared.settings, &prepared.ride_key, group, &prepared.imported_ghosts)?;
+    let summary = session::save_ride(&state.store, &engine, &prepared.settings, &prepared.route_id, &prepared.record_key, group, &prepared.imported_ghosts)?;
     checkpoint::clear(&state.store);
     Ok(summary)
 }
@@ -1180,6 +1234,7 @@ pub struct SmokeConfig {
     resume: bool,
     /// Ride the route this way: `reverse` or `outAndBack` (VP_SMOKE_DIRECTION).
     direction: Option<String>,
+    course: Option<String>,
 }
 
 /// Automated check only: saves window frame `index` as `<name>.frames/NNNN.png`, for demo clips.
@@ -1217,6 +1272,7 @@ pub fn smoke_config() -> Option<SmokeConfig> {
         overlay: std::env::var_os("VP_SMOKE_OVERLAY").is_some(),
         resume: std::env::var_os("VP_SMOKE_RESUME").is_some(),
         direction: std::env::var("VP_SMOKE_DIRECTION").ok(),
+        course: std::env::var("VP_SMOKE_COURSE").ok(),
     })
 }
 
