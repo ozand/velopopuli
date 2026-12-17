@@ -304,6 +304,8 @@ impl RoadStrip {
 
 /// What `Scene::beside_route` finds: the nearest point of the route's centre line.
 pub(super) struct Kerb {
+    pub segment: usize,
+    pub progress: f64,
     /// Distance from the centre line.
     pub d: f64,
     /// Half the route's road width there.
@@ -359,6 +361,7 @@ pub struct Scene {
     pub(super) water: Mask,
     pub(super) strips: HashMap<(i32, i32), Vec<Strip>>,
     road_strips: Vec<RoadStrip>,
+    pub(super) profile_junctions: Vec<(f64, f64)>,
     pub(super) profile_lines: Vec<Vec<(f64, f64)>>,
     /// Per chunk, the road strips that reach into it, in painting order.
     road_index: HashMap<(i32, i32), Vec<u32>>,
@@ -600,7 +603,7 @@ impl<'a> Beside<'a> {
         ((x / Self::CELL).floor() as i32, (z / Self::CELL).floor() as i32)
     }
 
-    /// The route sample nearest `p`, if one is within `reach` metres (at most a cell's width).
+    /// The route sample nearest `p`, if one is within `reach` metres.
     fn nearest(&self, p: (f64, f64), reach: f64) -> Option<usize> {
         self.nearest_in(&self.cells, p, reach)
     }
@@ -608,8 +611,9 @@ impl<'a> Beside<'a> {
     fn nearest_in(&self, cells: &HashMap<(i32, i32), Vec<u32>>, p: (f64, f64), reach: f64) -> Option<usize> {
         let (cx, cz) = Self::cell(p.0, p.1);
         let mut best = (reach * reach, None);
-        for ix in cx - 1..=cx + 1 {
-            for iz in cz - 1..=cz + 1 {
+        let cells_out = (reach / Self::CELL).ceil() as i32;
+        for ix in cx - cells_out..=cx + cells_out {
+            for iz in cz - cells_out..=cz + cells_out {
                 for &i in cells.get(&(ix, iz)).map_or(&[][..], |v| v) {
                     let d2 = (self.route.x[i as usize] - p.0).powi(2) + (self.route.z[i as usize] - p.1).powi(2);
                     if d2 < best.0 {
@@ -820,7 +824,7 @@ impl Chain {
 /// bend and each stretch of painted line can be drawn in one piece. At a junction the road that
 /// goes most nearly straight on is the one that continues; a roundabout comes out as one ring.
 /// Also returns the ends that are left at junctions, where a corner will want filling.
-fn chains(ways: Vec<(RoadKind, bool, Vec<(f64, f64)>)>) -> (Vec<Chain>, Vec<((f64, f64), RoadKind)>) {
+fn chains(ways: Vec<(RoadKind, bool, Vec<(f64, f64)>)>, junction_nodes: &HashSet<(i64, i64)>) -> (Vec<Chain>, Vec<((f64, f64), RoadKind)>) {
     type End = (usize, bool);
     let tip = |(w, tail): End| if tail { ways[w].2[ways[w].2.len() - 1] } else { ways[w].2[0] };
     // Unit direction in which the way leaves its end.
@@ -898,14 +902,14 @@ fn chains(ways: Vec<(RoadKind, bool, Vec<(f64, f64)>)>) -> (Vec<Chain>, Vec<((f6
         let length: f64 = line.windows(2).map(|w| (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1)).sum();
         // A small ring is a roundabout, whatever the map says about which way traffic goes round it.
         let oneway = ways[start].1 || (closed && length < ROUNDABOUT_M);
-        out.push(Chain { kind: ways[start].0, oneway, line: rounded(&line, closed), closed });
+        out.push(Chain { kind: ways[start].0, oneway, line: rounded(&line, closed, junction_nodes), closed });
     }
     (out, loose)
 }
 
 /// Rounds the corners of a mapped line a little (two rounds of corner-cutting, never taking more
 /// than a few metres off a corner), so that a bend drawn with a handful of points becomes a curve.
-fn rounded(line: &[(f64, f64)], closed: bool) -> Vec<(f64, f64)> {
+fn rounded(line: &[(f64, f64)], closed: bool, junction_nodes: &HashSet<(i64, i64)>) -> Vec<(f64, f64)> {
     let mut line = line.to_vec();
     for _ in 0..2 {
         let n = line.len();
@@ -923,7 +927,7 @@ fn rounded(line: &[(f64, f64)], closed: bool) -> Vec<(f64, f64)> {
             let (la, lc) = ((p.0 - q.0).hypot(p.1 - q.1), (r.0 - q.0).hypot(r.1 - q.1));
             let straight = ((q.0 - p.0) * (r.0 - q.0) + (q.1 - p.1) * (r.1 - q.1)) / (la * lc).max(1e-9);
             // Leave alone what is already straight, and corners that are meant: a turn at a junction.
-            if !(0.3..0.996).contains(&straight) || la < 0.5 || lc < 0.5 {
+            if junction_nodes.contains(&node(q)) || !(0.3..0.996).contains(&straight) || la < 0.5 || lc < 0.5 {
                 out.push(q);
                 continue;
             }
@@ -972,7 +976,7 @@ struct RouteRoad {
     marked: Vec<bool>,
     cycle_lanes: Vec<[Option<f64>; 2]>,
     sidewalks: Vec<[Option<super::Sidewalk>; 2]>,
-    two_lane: Vec<bool>,
+    placement_lanes: Vec<Option<u8>>,
     trails: Vec<Option<super::surface::Trail>>,
 }
 
@@ -1011,7 +1015,7 @@ fn route_road(route: &Route, beside: &Beside, kinds: &[Option<RoadKind>], mapped
     // Mapped tags, on the stretches of road that run along the route (not ones crossing it).
     let mut cycle_lanes = vec![[None; 2]; route.n];
     let mut sidewalks = vec![[None; 2]; route.n];
-    let mut two_lane = vec![false; route.n];
+    let mut placement_lanes = vec![None; route.n];
     let mut explicit_markings = vec![None; route.n];
     let mut path_width: Vec<bool> = kinds.iter().map(|kind| kind.is_some_and(|k| k.is_path() || k == RoadKind::Track)).collect();
     let mut best = vec![f64::INFINITY; route.n];
@@ -1055,7 +1059,7 @@ fn route_road(route: &Route, beside: &Beside, kinds: &[Option<RoadKind>], mapped
                 // A GPS line already riding near the edge must not receive another lane shift.
                 let centred = d <= (widths[i] * 0.18).min(1.2);
                 let mut walks = street.filter(|_| centred).map_or([None; 2], |s| s.sidewalks);
-                two_lane[i] = centred && street.is_some_and(|s| s.two_way_two_lane) && !matches!(way.bicycle, Some(super::BicycleAccess::Prohibited | super::BicycleAccess::UseSidepath));
+                placement_lanes[i] = street.filter(|_| centred && !matches!(way.bicycle, Some(super::BicycleAccess::Prohibited | super::BicycleAccess::UseSidepath))).and_then(|s| s.placement_lanes());
                 let (a, b) = (i.saturating_sub(1), (i + 1).min(route.n - 1));
                 if (route.x[b] - route.x[a]) * (w[1].0 - w[0].0) + (route.z[b] - route.z[a]) * (w[1].1 - w[0].1) < 0.0 {
                     lanes.swap(0, 1);
@@ -1115,7 +1119,7 @@ fn route_road(route: &Route, beside: &Beside, kinds: &[Option<RoadKind>], mapped
             *marked = value;
         }
     }
-    RouteRoad { surfaces, widths, marked, cycle_lanes, sidewalks, two_lane, trails }
+    RouteRoad { surfaces, widths, marked, cycle_lanes, sidewalks, placement_lanes, trails }
 }
 
 impl Scene {
@@ -1180,7 +1184,22 @@ impl Scene {
         // The rest of the road network. The route's own road is in the map too, and is left out.
         let beside = Beside::new(route);
         let ways: Vec<_> = scenery.roads.iter().filter(|r| r.line.len() >= 2).map(|r| (r.kind, r.oneway, local(&r.line))).collect();
-        let (roads, loose) = chains(ways);
+        if road_ride {
+            // Chaining can put an intersection in the interior of both resulting lines.
+            let mut nodes = HashMap::new();
+            for (index, (kind, _, line)) in ways.iter().enumerate() {
+                if super::pavement::profile_kind(*kind) {
+                    for &point in line {
+                        let (first, shared, _) = nodes.entry(node(point)).or_insert((index, false, point));
+                        *shared |= *first != index;
+                    }
+                }
+            }
+            scene.profile_junctions = nodes.into_values().filter_map(|(_, shared, point)| shared.then_some(point)).collect();
+            scene.profile_junctions.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+        }
+        let junction_nodes = scene.profile_junctions.iter().copied().map(node).collect();
+        let (roads, loose) = chains(ways, &junction_nodes);
         scene.counts.roads = roads.len();
         let nearby = if road_ride { NearbyRoadDetails::new(route, &scenery.ways, &scenery.roads) } else { NearbyRoadDetails::default() };
         let lines: Vec<_> = roads
@@ -1220,10 +1239,10 @@ impl Scene {
         for (i, roundabout) in roundabout.into_iter().enumerate() {
             if roundabout {
                 road.marked[i] = false;
-                road.two_lane[i] = false;
+                road.placement_lanes[i] = None;
             }
         }
-        let eligible: Vec<_> = (0..route.n).map(|i| road.two_lane[i] && scene.kinds[i] == OPEN && road.trails[i].is_none()).collect();
+        let eligible: Vec<_> = (0..route.n).map(|i| road.placement_lanes[i].is_some() && scene.kinds[i] == OPEN && road.trails[i].is_none()).collect();
         scene.rider_offsets = vec![0.0; route.n];
         for (from, to, on) in super::surface::runs(&eligible) {
             if !on {
@@ -1232,7 +1251,10 @@ impl Scene {
             for i in from..to {
                 let entry = if from == 0 { 1.0 } else { (i - from) as f64 * route.step / 12.0 };
                 let exit = if to == route.n { 1.0 } else { (to - i - 1) as f64 * route.step / 12.0 };
-                scene.rider_offsets[i] = road.widths[i] * 0.25 * entry.min(exit).min(1.0);
+                if let Some(lanes) = road.placement_lanes[i] {
+                    let half_lane = road.widths[i] / (2.0 * f64::from(lanes));
+                    scene.rider_offsets[i] = (road.widths[i] * 0.5 - half_lane) * entry.min(exit).min(1.0);
+                }
             }
         }
         scene.sidewalks = road.sidewalks;
@@ -1376,7 +1398,7 @@ impl Scene {
             let len = length(i);
             let ends = (along, along + len);
             along += len;
-            if same[i] {
+            if same[i] && !(self.road_ride && super::pavement::profile_kind(kind)) {
                 continue;
             }
             let (na, nb) = (side(i), side(i + 1));
@@ -1469,7 +1491,11 @@ impl Scene {
     /// For a point on another road: the nearest point of the route's centre line, where the
     /// route runs on the ground. `None` if the route isn't near.
     pub(super) fn beside_route(&self, route: &Route, p: (f64, f64)) -> Option<Kerb> {
-        let i = Beside { route, cells: HashMap::new() }.nearest_in(&self.route_cells, p, Beside::CELL)?;
+        self.beside_route_within(route, p, Beside::CELL)
+    }
+
+    pub(super) fn beside_route_within(&self, route: &Route, p: (f64, f64), reach: f64) -> Option<Kerb> {
+        let i = Beside { route, cells: HashMap::new() }.nearest_in(&self.route_cells, p, reach)?;
         if self.kinds[i] != OPEN {
             return None;
         }
@@ -1484,7 +1510,7 @@ impl Scene {
             if best.as_ref().is_none_or(|b| d < b.d) {
                 let width = |j: usize| self.widths.get(j).copied().unwrap_or(super::ROAD_WIDTH);
                 let half = (width(k) + (width(k + 1) - width(k)) * t) / 2.0;
-                best = Some(Kerb { d, half, level: route.ele[k] as f64 + (route.ele[k + 1] as f64 - route.ele[k] as f64) * t, foot, heading: (dx / len, dz / len) });
+                best = Some(Kerb { segment: k, progress: t, d, half, level: route.ele[k] as f64 + (route.ele[k + 1] as f64 - route.ele[k] as f64) * t, foot, heading: (dx / len, dz / len) });
             }
         }
         best

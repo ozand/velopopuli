@@ -273,6 +273,9 @@ export function surfaceTexture(surface: number): THREE.CanvasTexture {
   return texture
 }
 
+// Matches the Rust road mesh sentinel. The section starting at this sample uses mapped pavement.
+export const ROAD_ON_MAP = 255
+
 /** `[first sample, one past the last, surface]` for each stretch of one surface. */
 export function surfaceRuns(surfaces: ArrayLike<number>): [number, number, number][] {
   const runs: [number, number, number][] = []
