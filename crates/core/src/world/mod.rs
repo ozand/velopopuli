@@ -469,7 +469,7 @@ impl World {
         // Let the visible pavement grade shape its shoulders. A visible fallback
         // ribbon still protects its own cross-section.
         let banked: Vec<&scenery::RoadStrip> = scene.roads_in(cx, cz).filter(|s| (s.kind.banked() || s.profile_segment.is_some()) && !s.steel && !s.casing && !s.cap).collect();
-        if !banked.is_empty() {
+        if !banked.is_empty() || !self.ride_pavement.is_empty() {
             for j in 0..pad {
                 for i in 0..pad {
                     let k = j * pad + i;
@@ -483,20 +483,29 @@ impl World {
                         // beneath an adjacent fallback interval up to one cell diagonal away.
                         let diagonal = cell * std::f64::consts::SQRT_2;
                         let influence = |distance, half| smoothstep(half + diagonal, half + diagonal + 7.0, distance);
-                        match scene.beside_route(&self.route, at) {
-                            Some(kerb) if self.road_follows_map(kerb.segment) => {
-                                let steps = ((surface::MAX_WIDTH * 0.5 + diagonal + 7.0) / self.route.step).ceil() as usize + 1;
+                        let reach = surface::MAX_WIDTH * 0.5 + diagonal + 7.0;
+                        let kerb = (fallback.0 < reach).then(|| scene.beside_route_within(&self.route, at, reach + self.route.step * 0.5)).flatten();
+                        match kerb {
+                            Some(kerb) => {
+                                let steps = (reach / self.route.step).ceil() as usize + 1;
                                 let from = kerb.segment.saturating_sub(steps);
                                 let to = (kerb.segment + steps).min(self.route.n - 2);
-                                (from..=to)
-                                    .filter(|&j| !self.road_follows_map(j) && self.field.kinds()[j] == OPEN && self.field.kinds()[j + 1] == OPEN)
-                                    .map(|j| {
-                                        let (a, b) = ((self.route.x[j], self.route.z[j]), (self.route.x[j + 1], self.route.z[j + 1]));
-                                        influence(scenery::to_segment(at, a, b), self.half_width(j).max(self.half_width(j + 1)))
-                                    })
-                                    .fold(1.0, f64::min)
+                                let mut bank_weight = if self.road_follows_map(kerb.segment) { 1.0 } else { influence(kerb.d, kerb.half) };
+                                for j in (from..=to).filter(|&j| !self.road_follows_map(j)) {
+                                    let [Some(start), Some(end)] = [self.ride_pavement.get(j).copied().flatten(), self.ride_pavement.get(j + 1).copied().flatten()] else { continue };
+                                    let (a, b) = ((self.route.x[j], self.route.z[j]), (self.route.x[j + 1], self.route.z[j + 1]));
+                                    let q = scenery::nearest_on_segment(at, a, b);
+                                    let distance = (at.0 - q.0).hypot(at.1 - q.1);
+                                    let half = self.half_width(j).max(self.half_width(j + 1));
+                                    bank_weight = f64::min(bank_weight, influence(distance, half));
+                                    if distance < half + diagonal {
+                                        let length = (a.0 - b.0).hypot(a.1 - b.1).max(1e-6);
+                                        let t = (a.0 - q.0).hypot(a.1 - q.1) / length;
+                                        h[k] = h[k].min(start + (end - start) * t - 0.20);
+                                    }
+                                }
+                                bank_weight
                             }
-                            Some(kerb) => influence(kerb.d, kerb.half),
                             None => influence(fallback.0, fallback.1),
                         }
                     } else {

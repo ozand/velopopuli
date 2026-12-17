@@ -603,7 +603,7 @@ impl<'a> Beside<'a> {
         ((x / Self::CELL).floor() as i32, (z / Self::CELL).floor() as i32)
     }
 
-    /// The route sample nearest `p`, if one is within `reach` metres (at most a cell's width).
+    /// The route sample nearest `p`, if one is within `reach` metres.
     fn nearest(&self, p: (f64, f64), reach: f64) -> Option<usize> {
         self.nearest_in(&self.cells, p, reach)
     }
@@ -611,8 +611,9 @@ impl<'a> Beside<'a> {
     fn nearest_in(&self, cells: &HashMap<(i32, i32), Vec<u32>>, p: (f64, f64), reach: f64) -> Option<usize> {
         let (cx, cz) = Self::cell(p.0, p.1);
         let mut best = (reach * reach, None);
-        for ix in cx - 1..=cx + 1 {
-            for iz in cz - 1..=cz + 1 {
+        let cells_out = (reach / Self::CELL).ceil() as i32;
+        for ix in cx - cells_out..=cx + cells_out {
+            for iz in cz - cells_out..=cz + cells_out {
                 for &i in cells.get(&(ix, iz)).map_or(&[][..], |v| v) {
                     let d2 = (self.route.x[i as usize] - p.0).powi(2) + (self.route.z[i as usize] - p.1).powi(2);
                     if d2 < best.0 {
@@ -1490,7 +1491,11 @@ impl Scene {
     /// For a point on another road: the nearest point of the route's centre line, where the
     /// route runs on the ground. `None` if the route isn't near.
     pub(super) fn beside_route(&self, route: &Route, p: (f64, f64)) -> Option<Kerb> {
-        let i = Beside { route, cells: HashMap::new() }.nearest_in(&self.route_cells, p, Beside::CELL)?;
+        self.beside_route_within(route, p, Beside::CELL)
+    }
+
+    pub(super) fn beside_route_within(&self, route: &Route, p: (f64, f64), reach: f64) -> Option<Kerb> {
+        let i = Beside { route, cells: HashMap::new() }.nearest_in(&self.route_cells, p, reach)?;
         if self.kinds[i] != OPEN {
             return None;
         }

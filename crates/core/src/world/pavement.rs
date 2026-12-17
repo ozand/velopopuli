@@ -369,6 +369,17 @@ mod tests {
     }
 
     #[test]
+    fn fallback_ribbon_stays_above_higher_terrain_samples() {
+        let route = route(&[(-120.0, 0.0), (120.0, 0.0)]);
+        let mut world = World::with_map_course(route, None, 0.0, Some(&Scenery::default()), &[], true);
+        world.ride_pavement[20..=28].fill(Some(98.0));
+        let ground = world.chunk(0, 0);
+        // This vertex feeds terrain under the fallback ribbon even though the
+        // raw terrain and GPS profile are both 100 m.
+        assert!((ground.positions[3 * (super::super::CELLS + 1) + 1] - 97.8).abs() < 0.02);
+    }
+
+    #[test]
     fn bridge_and_unmapped_intervals_keep_the_ridden_ribbon() {
         let route = route(&[(-150.0, 0.0), (150.0, 0.0)]);
         let bridge = Crossing { tunnel: false, kind: RoadKind::Main, line: vec![point(-55.0, 0.0), point(55.0, 0.0)] };
