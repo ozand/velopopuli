@@ -51,27 +51,64 @@ struct LatLon {
 }
 
 /// Reads the number at the start of a tag value such as `"12"`, `"7.5 m"` or `"3;4"`.
-fn leading_number(s: &str) -> Option<f32> {
+pub(super) fn leading_number(s: &str) -> Option<f32> {
     let s = s.trim();
     let end = s.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(s.len());
     s[..end].parse().ok()
 }
 
-/// Height in metres from the mapped tags, falling back to a typical height for the building type.
-fn height_from_tags(tags: &HashMap<String, String>) -> f32 {
-    if let Some(h) = tags.get("height").and_then(|v| leading_number(v)) {
-        return h.clamp(2.5, 150.0);
+/// A measured height wins over the number of storeys, including in tile data.
+pub(super) fn mapped_height(height: Option<f32>, levels: Option<f32>) -> Option<f32> {
+    let valid = |v: &f32| v.is_finite() && *v > 0.0;
+    height.filter(valid).or_else(|| levels.filter(valid).map(|n| n * STOREY as f32 + 1.0)).map(|h| h.clamp(2.5, 150.0))
+}
+
+impl Footprint {
+    /// Estimate an untagged outline once on import. The location seed also
+    /// keeps a building stable when a tile is reissued in a different order.
+    pub fn estimated_height(&self) -> f32 {
+        let Some(&[lat, lon]) = self.ring.first() else { return 7.0 };
+        let east = 111_195.0 * lat.to_radians().cos();
+        let local = |p: [f64; 2]| ((p[1] - lon) * east, (p[0] - lat) * 111_195.0);
+        let mut area = 0.0;
+        let mut perimeter = 0.0;
+        let mut anchor = (lat, lon);
+        for pair in self.ring.windows(2) {
+            let (a, b) = (local(pair[0]), local(pair[1]));
+            area += a.0 * b.1 - b.0 * a.1;
+            perimeter += (b.0 - a.0).hypot(b.1 - a.1);
+            anchor = (anchor.0.min(pair[1][0]), anchor.1.min(pair[1][1]));
+        }
+        let area = area.abs() / 2.0;
+        // Narrow apartment blocks and broad, hall-like roofs can cover the
+        // same area. Use a rotation-independent width proxy to distinguish them.
+        let width = 2.0 * area / perimeter.max(1.0);
+        let (low, high) = match area {
+            a if a < 45.0 || width < 2.0 => (1, 1),
+            a if a < 180.0 => (1, 2),
+            _ if width >= 18.0 => (2, 3),
+            a if a < 400.0 => (2, 4),
+            a if a < 750.0 => (3, 7),
+            _ => (4, 12),
+        };
+        let roll = hash2((anchor.0 * 100_000.0).round() as i32, (anchor.1 * 100_000.0).round() as i32);
+        let floors = low + (roll * f64::from(high - low + 1)) as i32;
+        (f64::from(floors) * STOREY + 1.0) as f32
     }
-    if let Some(levels) = tags.get("building:levels").and_then(|v| leading_number(v)) {
-        return (levels * 3.0 + 1.0).clamp(2.5, 150.0);
+}
+
+fn height_from_tags(tags: &HashMap<String, String>, footprint: &Footprint) -> f32 {
+    let number = |name| tags.get(name).and_then(|v| leading_number(v));
+    if let Some(height) = mapped_height(number("height"), number("building:levels")) {
+        return height;
     }
     match tags.get("building").map(String::as_str).unwrap_or("yes") {
         "garage" | "garages" | "shed" | "hut" | "cabin" | "carport" | "kiosk" | "greenhouse" | "static_caravan" => 3.0,
         "house" | "detached" | "semidetached_house" | "bungalow" | "farm" | "terrace" | "chalet" => 6.5,
-        "residential" | "barn" | "farm_auxiliary" | "retail" | "supermarket" | "industrial" | "warehouse" | "school" => 8.0,
-        "apartments" | "hotel" | "office" | "commercial" | "hospital" | "university" | "public" | "civic" => 13.0,
+        "barn" | "farm_auxiliary" | "retail" | "supermarket" | "industrial" | "warehouse" | "school" => 8.0,
+        "apartments" | "hotel" | "office" | "commercial" | "hospital" | "university" | "public" | "civic" => footprint.estimated_height().max(13.0),
         "church" | "cathedral" | "chapel" | "mosque" | "temple" => 14.0,
-        _ => 7.0,
+        _ => footprint.estimated_height(),
     }
 }
 
@@ -92,14 +129,18 @@ pub fn parse_overpass(json: &str) -> Result<Vec<Footprint>, String> {
         if underground || e.tags.get("building").is_some_and(|v| v == "roof" || v == "no") {
             continue;
         }
-        let height = height_from_tags(&e.tags);
+        let building = |id, ring| {
+            let mut item = Footprint { id, height: 0.0, ring };
+            item.height = height_from_tags(&e.tags, &item);
+            item
+        };
         if let Some(ring) = closed_ring(&e.geometry) {
-            out.push(Footprint { id: e.id, height, ring });
+            out.push(building(e.id, ring));
         }
         // Multipolygons: each closed outer ring becomes a block; courtyards are ignored.
         for (k, m) in e.members.iter().enumerate().filter(|(_, m)| m.role == "outer") {
             if let Some(ring) = closed_ring(&m.geometry) {
-                out.push(Footprint { id: e.id.wrapping_mul(31).wrapping_add(k as u64), height, ring });
+                out.push(building(e.id.wrapping_mul(31).wrapping_add(k as u64), ring));
             }
         }
     }
@@ -427,11 +468,31 @@ mod height_tests {
     #[test]
     fn three_storeys_and_measured_height_take_precedence_over_the_industrial_default() {
         let mut tags = HashMap::from([("building".to_string(), "industrial".to_string())]);
-        assert_eq!(height_from_tags(&tags), 8.0);
+        let footprint = Footprint { id: 42, height: 0.0, ring: Vec::new() };
+        assert_eq!(height_from_tags(&tags, &footprint), 8.0);
         tags.insert("building:levels".into(), "3".into());
-        assert_eq!(height_from_tags(&tags), 10.0);
+        assert_eq!(height_from_tags(&tags, &footprint), 10.0);
         tags.insert("height".into(), "12.5 m".into());
-        assert_eq!(height_from_tags(&tags), 12.5);
+        assert_eq!(height_from_tags(&tags, &footprint), 12.5);
+    }
+
+    #[test]
+    fn outline_estimates_vary_by_shape_and_are_stable_across_tile_order() {
+        let building = |width: f64, depth: f64, east: f64| {
+            let ring = [(0., 0.), (width, 0.), (width, depth), (0., depth), (0., 0.)].map(|(x, z)| [z / 111_195., (x + east) / 111_195.]).to_vec();
+            Footprint { id: 8, ring, height: 0. }
+        };
+        let mut block = building(15., 100., 125.);
+        let expected = block.estimated_height();
+        block.id = 42;
+        block.ring.reverse();
+        assert_eq!(block.estimated_height(), expected);
+        assert!(expected > building(40., 40., 125.).estimated_height());
+        assert_eq!(building(5., 6., 0.).estimated_height(), 4.);
+        let mut heights: Vec<_> = (0..20).map(|i| building(15., 100., f64::from(i) * 30.).estimated_height() as i32).collect();
+        heights.sort_unstable();
+        heights.dedup();
+        assert!(heights.len() >= 4);
     }
 
     #[test]

@@ -1,13 +1,11 @@
 //! OpenStreetMap's vector tiles (Mapbox Vector Tile format, "Shortbread"
 //! schema): the source for forests, water, roads, bridges and tunnels, and the
 //! fallback for buildings when the Overpass API is unavailable. The tiles
-//! carry building outlines but no heights, so those are estimated from
-//! footprint size.
+//! usually carry building outlines only; retain explicit heights when available.
 
 use std::f64::consts::PI;
 
-use super::buildings::Footprint;
-use super::height::hash2;
+use super::buildings::{leading_number, mapped_height, Footprint};
 use super::scenery::{Area, AreaKind, Crossing, Road, RoadKind, Waterway, WaterwayKind};
 use crate::gpx::Route;
 
@@ -110,17 +108,6 @@ fn ring_area(ring: &[(i64, i64)]) -> f64 {
     (0..n).map(|i| (ring[i].0 * ring[(i + 1) % n].1 - ring[(i + 1) % n].0 * ring[i].1) as f64).sum::<f64>() / 2.0
 }
 
-/// With no mapped height to go on, bigger footprints are assumed to be taller buildings.
-fn estimated_height(area_m2: f64, seed: i32) -> f32 {
-    let base = match area_m2 {
-        a if a < 40.0 => 3.0,
-        a if a < 220.0 => 6.5,
-        a if a < 700.0 => 8.5,
-        _ => 10.0,
-    };
-    (base * (0.88 + hash2(seed, 11) * 0.24)) as f32
-}
-
 /// Everything of interest in one vector tile.
 #[derive(Debug, Default, PartialEq)]
 pub struct MapTile {
@@ -168,6 +155,7 @@ fn poi_kind(amenity: &str, tourism: &str, shop: &str, historic: &str) -> Option<
 enum Value<'a> {
     Text(&'a str),
     Signed(i64),
+    Decimal(f64),
     Flag(bool),
     Other,
 }
@@ -178,7 +166,17 @@ fn value(bytes: &[u8]) -> Option<Value<'_>> {
     while !r.done() {
         match r.key()? {
             (1, 2) => out = Value::Text(std::str::from_utf8(r.bytes()?).ok()?),
-            (4, 0) => out = Value::Signed(r.varint()? as i64),
+            (2, 5) => {
+                let bytes = r.buf.get(r.pos..r.pos + 4)?.try_into().ok()?;
+                out = Value::Decimal(f32::from_le_bytes(bytes) as f64);
+                r.advance(4)?;
+            }
+            (3, 1) => {
+                let bytes = r.buf.get(r.pos..r.pos + 8)?.try_into().ok()?;
+                out = Value::Decimal(f64::from_le_bytes(bytes));
+                r.advance(8)?;
+            }
+            (4 | 5, 0) => out = Value::Signed(r.varint()? as i64),
             (6, 0) => out = Value::Signed(zigzag(r.varint()?)),
             (7, 0) => out = Value::Flag(r.varint()? != 0),
             (_, wire) => r.skip(wire)?,
@@ -370,6 +368,13 @@ pub fn parse_tile(bytes: &[u8], zoom: u32, tx: u32, ty: u32) -> Option<MapTile> 
         for (index, f) in layer.features.iter().enumerate() {
             match (layer.name, f.kind) {
                 ("buildings", POLYGON) => {
+                    let number = |name| match layer.attr(f, name) {
+                        Value::Signed(n) => Some(n as f32),
+                        Value::Decimal(n) => Some(n as f32),
+                        Value::Text(value) => leading_number(value),
+                        _ => None,
+                    };
+                    let height = mapped_height(number("height"), number("building:levels").or_else(|| number("levels")));
                     for (k, ring) in rings(f.geometry)?.into_iter().enumerate() {
                         // Outer rings have positive area in tile coordinates; negative ones are courtyards.
                         let area = ring_area(&ring);
@@ -386,7 +391,9 @@ pub fn parse_tile(bytes: &[u8], zoom: u32, tx: u32, ty: u32) -> Option<MapTile> 
                         let id = ((tx as u64) << 40) ^ ((ty as u64) << 20) ^ ((index as u64) << 4) ^ k as u64;
                         let mut outline: Vec<[f64; 2]> = float(&ring).into_iter().map(to_lat_lon).collect();
                         outline.push(outline[0]);
-                        found.footprints.push(Footprint { id, height: estimated_height(area * unit_m * unit_m, (id ^ (id >> 32)) as i32), ring: outline });
+                        let mut footprint = Footprint { id, height: 0.0, ring: outline };
+                        footprint.height = height.unwrap_or_else(|| footprint.estimated_height());
+                        found.footprints.push(footprint);
                     }
                 }
                 ("land" | "water_polygons", POLYGON) => {
@@ -521,6 +528,28 @@ mod tests {
         message.push((field << 3) | 2);
         message.push(data.len().try_into().unwrap());
         message.extend(data);
+    }
+
+    #[test]
+    fn tile_height_and_levels_override_outline_estimates() {
+        let mut layer = Vec::new();
+        nested(&mut layer, 1, b"buildings");
+        nested(&mut layer, 3, b"height");
+        nested(&mut layer, 3, b"building:levels");
+        let mut metres = vec![(2 << 3) | 5];
+        metres.extend(43.5_f32.to_le_bytes());
+        nested(&mut layer, 4, &metres);
+        nested(&mut layer, 4, &[5 << 3, 8]);
+        for tags in [&[0, 0, 1, 1][..], &[1, 1]] {
+            let mut feature = vec![3 << 3, POLYGON as u8];
+            nested(&mut feature, 2, tags);
+            nested(&mut feature, 4, &[9, 20, 20, 26, 40, 0, 0, 40, 39, 0, 15]);
+            nested(&mut layer, 2, &feature);
+        }
+        let mut tile = Vec::new();
+        nested(&mut tile, 3, &layer);
+        let buildings = parse_building_tile(&tile, MAP_ZOOM, 9904, 5112).unwrap();
+        assert_eq!(buildings.iter().map(|b| b.height).collect::<Vec<_>>(), [43.5, 25.]);
     }
 
     fn waterline(kind: &str, signed_layer: u8, tunnel: bool, bridge: bool) -> Vec<u8> {
