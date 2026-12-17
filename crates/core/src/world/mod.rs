@@ -14,6 +14,7 @@ mod mesh;
 mod mvt;
 mod pavement;
 mod profiles;
+mod quays;
 mod road_match;
 mod roads;
 mod scenery;
@@ -36,8 +37,8 @@ pub use road_match::match_road;
 pub use scenery::{route_structures, Area, AreaKind, Crossing, Deck, Overbridge, Road, RoadKind, Scene, Scenery, SceneryCounts, Waterway, WaterwayKind};
 pub use structures::Structures;
 pub use surface::{
-    highway_marked, highway_width, hiking_grade, is_trail, mtb_grade, parse_way_details, parse_ways, runs as surface_runs, smooth_widths, tagged_width, way_query, BicycleAccess, MappedWay, Sidewalk,
-    StreetDetail, Surface, Trail, WayDetails, FORD, PLAIN_ASPHALT, SINGLETRACK, SINGLETRACK_WIDTH, TIMBER, TRACK, UNMARKED, WAY_TAGS,
+    highway_marked, highway_width, hiking_grade, is_trail, mtb_grade, parse_way_details, parse_ways, runs as surface_runs, smooth_widths, tagged_width, way_query, BicycleAccess, Infrastructure,
+    InfrastructureKind, MappedWay, Sidewalk, StreetDetail, Surface, Trail, WayDetails, FORD, PLAIN_ASPHALT, SINGLETRACK, SINGLETRACK_WIDTH, TIMBER, TRACK, UNMARKED, WAY_TAGS,
 };
 pub use trees::{sprite_frame, tree_model, Climate as TreeClimate, BIRCH, BROADLEAF, BUSH, COLUMN, KINDS as TREE_KINDS, PINE, SPRITES_FROM, SPRITE_SPREAD, SPRUCE, TREE_FLOATS};
 pub use venue::Venue;
@@ -249,6 +250,7 @@ impl World {
                     *elevation = Some(gap_grade[i] + ROAD_LIFT);
                 }
             }
+            world.scene.quays = quays::Quays::new(&world, scenery);
         }
         world.with_buildings(footprints)
     }
@@ -332,7 +334,7 @@ impl World {
         let mut footprints: Vec<_> = self
             .scene
             .roads_in(cx, cz)
-            .filter(|s| !s.cap && pavement::profiled(s) && (s.casing || !s.kind.marked() || s.lanes == Some(1)))
+            .filter(|s| !s.cap && !s.steel && ((pavement::profiled(s) && (s.casing || !s.kind.marked() || s.lanes == Some(1))) || (s.kind == RoadKind::Tram && self.bridge_approach(s.a).is_some())))
             .map(|s| {
                 // Leave a narrow bank along walking paths. Both sides share the
                 // same mitred section so the margin is continuous around bends.
@@ -369,6 +371,14 @@ impl World {
                 footprints.push([a0, a1, b1, b0]);
             }
         }
+        for platform in &self.scene.platforms {
+            for apron in &platform.approaches {
+                if water_clip::overlaps_cell([x0 as f32, 0., z0 as f32], [(x0 + CHUNK) as f32, 0., (z0 + CHUNK) as f32], std::slice::from_ref(apron)) {
+                    footprints.push(*apron);
+                }
+            }
+        }
+        self.scene.quays.clip_land(cx, cz, &mut footprints);
         footprints
     }
 
@@ -443,6 +453,10 @@ impl World {
                         lake[k] = lake[k].min(smoothstep(4.0, 12.0, p.open));
                     }
                     level[k] = p.surface - WATER_DROP;
+                    if let Some((deck, weight)) = self.bridge_approach(at) {
+                        let clearance = deck - DECK_DEPTH - WATER_DROP;
+                        level[k] -= weight * (level[k] - clearance).max(0.0);
+                    }
                 } else {
                     lake[k] = 0.0;
                 }
@@ -542,6 +556,21 @@ impl World {
             }
         }
         if self.road_ride {
+            // Fit only dry approach ground. The channel and the bore keep their
+            // own levels beneath the structure.
+            if !scene.platforms.is_empty() {
+                for k in 0..h.len() {
+                    if wet[k] || trench[k] {
+                        continue;
+                    }
+                    let at = (x0 + ((k % pad) as f64 - m as f64) * cell, z0 + ((k / pad) as f64 - m as f64) * cell);
+                    if let Some((deck, weight)) = self.bridge_approach(at) {
+                        if !scene.platforms.iter().any(|p| p.ridden.is_some() && buildings::inside(&p.ring, at.0, at.1)) {
+                            h[k] += weight * (deck - height::SHOULDER_DROP - h[k]);
+                        }
+                    }
+                }
+            }
             // The piecewise-linear ground can only pierce a paved strip at a grid
             // vertex or where its perimeter meets a grid edge. Lower the incident
             // triangles by their actual excess, preserving the longitudinal grade.
@@ -602,6 +631,7 @@ impl World {
                 }
             }
         }
+        scene.quays.grade(cx, cz, m, pad, &mut h, &mut level, &trench);
         let row = CELLS + 1;
         let mut mesh = GridMesh {
             positions: Vec::with_capacity(row * row * 3),
@@ -684,6 +714,7 @@ impl World {
                     let (u, v) = ((x - x0) / cell + m as f64, (z - z0) / cell + m as f64);
                     let ground = on_mesh(&h, pad, u, v);
                     let y = if river && watery { (ground + 0.06).max(on_mesh(&level, pad, u, v)) } else { ground + 0.3 };
+                    let y = if let Some((deck, weight)) = self.bridge_approach((x, z)) { y - weight * (y - (deck - DECK_DEPTH - WATER_DROP)).max(0.0) } else { y };
                     [x as f32, y.min(cap) as f32, z as f32]
                 };
                 let (a0, a1, b0, b1) = (corner(s.a, s.na, -1.0), corner(s.a, s.na, 1.0), corner(s.b, s.nb, -1.0), corner(s.b, s.nb, 1.0));
@@ -704,6 +735,8 @@ impl World {
             }
         }
 
+        scene.quays.water_edge(cx, cz, &mut mesh.water, &mut mesh.water_colors);
+
         // The rest of the road network.
         let beside_route = |p: (f64, f64)| {
             let mut kerb = scene.beside_route(&self.route, p)?;
@@ -714,7 +747,7 @@ impl World {
             Some(kerb)
         };
         let profile = |s: &scenery::RoadStrip, p| self.road_top(s, p);
-        let covered_edge = |s: &scenery::RoadStrip, p| self.covered_road_edge(s, p);
+        let covered_edge = |s: &scenery::RoadStrip, p| self.covered_road_edge(s, p) || (s.kind.is_path() && scene.quays.covers_verge(p));
         let ground = roads::Ground {
             x0,
             z0,
@@ -728,6 +761,7 @@ impl World {
             route: &beside_route,
             road_ride: self.road_ride,
             profile: &profile,
+            on_apron: &|at| scene.at_tram_merge(at),
             covered_edge: &covered_edge,
         };
         let mut laid = TriMesh::default();
@@ -1027,6 +1061,7 @@ impl World {
         let looks = (0..n)
             .map(|i| match self.scene.surfaces.get(i) {
                 _ if self.road_follows_map(i) => ROAD_ON_MAP,
+                Some(Surface::Asphalt) if self.road_ride && self.scene.at_tram_merge((r.x[i], r.z[i])) => PLAIN_ASPHALT,
                 _ if venue.is_some() => TRACK,
                 _ if self.timber(i) => TIMBER,
                 // Stones under the water, from a sample before the crossing to one after.
@@ -1065,7 +1100,7 @@ impl World {
             let edge = self.half_width(i);
             let (foot, beyond) = if slim {
                 (edge + 0.3, 0.05)
-            } else if self.road_ride && kinds[i] == OPEN {
+            } else if self.road_ride && (kinds[i] == OPEN || (kinds[i] == BRIDGE && self.scene.common_deck(i))) {
                 // The surround already provides a verge. A second shoulder overlaps side roads.
                 (edge, 0.0)
             } else {

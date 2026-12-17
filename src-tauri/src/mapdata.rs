@@ -123,6 +123,11 @@ async fn ways_from_overpass(http: &reqwest::Client, route: &Route) -> Result<Way
             let next = way_request(http, server, query).await?.0;
             all.roads.extend(next.roads);
             all.boundaries.extend(next.boundaries);
+            for item in next.infrastructure {
+                if !all.infrastructure.contains(&item) {
+                    all.infrastructure.push(item);
+                }
+            }
             all.fords.extend(next.fords);
         }
         Ok::<_, String>(all)
@@ -199,6 +204,7 @@ fn scenery_with_cached_details(cached: Option<CachedScenery>) -> Scenery {
     cached.map_or_else(Scenery::default, |entry| Scenery {
         ways: entry.scenery.ways,
         boundaries: entry.scenery.boundaries,
+        infrastructure: entry.scenery.infrastructure,
         mapped_fords: entry.scenery.mapped_fords,
         way_tags: entry.scenery.way_tags,
         ..Scenery::default()
@@ -297,6 +303,7 @@ pub async fn load(http: &reqwest::Client, store: &Store, route_id: &str, route: 
             crate::diag::event("map", format!("road tags: {} mapped ways, {} field boundaries, {} fords", ways.roads.len(), ways.boundaries.len(), ways.fords.len()));
             s.ways = ways.roads;
             s.boundaries = ways.boundaries;
+            s.infrastructure = ways.infrastructure;
             s.mapped_fords = ways.fords;
             s.way_tags = WAY_TAGS;
             save(s);
@@ -369,15 +376,17 @@ mod tests {
     #[test]
     fn tile_refresh_keeps_previously_mapped_fords() {
         let ford = [45.0, 7.0];
+        let wall = velopopuli_core::world::Infrastructure { kind: velopopuli_core::world::InfrastructureKind::RetainingWall, layer: 0, line: vec![[45., 7.], [45.001, 7.]] };
         let cached = CachedScenery {
             format: SCENERY_FORMAT,
             fetched_at: 0,
             surfaces_tried_at: 0,
             surfaces_tried_version: 0,
-            scenery: Scenery { mapped_fords: vec![ford], way_tags: WAY_TAGS, tiles: vec![[1, 2]], ..Default::default() },
+            scenery: Scenery { infrastructure: vec![wall.clone()], mapped_fords: vec![ford], way_tags: WAY_TAGS, tiles: vec![[1, 2]], ..Default::default() },
         };
         let refreshed = scenery_with_cached_details(Some(cached));
         assert_eq!(refreshed.mapped_fords, vec![ford]);
+        assert_eq!(refreshed.infrastructure, vec![wall]);
         assert_eq!(refreshed.way_tags, WAY_TAGS);
         assert!(refreshed.tiles.is_empty());
     }

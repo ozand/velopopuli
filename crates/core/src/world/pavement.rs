@@ -124,6 +124,16 @@ impl World {
     }
 
     pub(super) fn road_top(&self, strip: &RoadStrip, at: Point) -> Option<f64> {
+        // Tramway rails embedded at the bridge mouth must keep their gauge
+        // and grade through the bank, even when terrain data drops into water.
+        if strip.kind == RoadKind::Tram && !self.scene.platforms.is_empty() {
+            let (top, weight) = self.bridge_approach(at)?;
+            let (line, i) = strip.profile_segment?;
+            let profile = &self.road_profiles[line];
+            let t = strip_progress(strip.corners, strip.a, strip.b, at);
+            let level = profile[i] + (profile[i + 1] - profile[i]) * t + PAVEMENT_LIFT;
+            return Some(level + (top - level) * weight + if strip.steel { 0.035 } else { 0.0 });
+        }
         // Junction fill caps use the level of the adjoining paved pieces.
         let surface = if strip.cap {
             self.strips_at(at).filter(|s| s.kind == strip.kind && to_segment(at, s.a, s.b) <= s.half).min_by(|a, b| to_segment(at, a.a, a.b).total_cmp(&to_segment(at, b.a, b.b)))
@@ -148,11 +158,12 @@ impl World {
                 }
             }
         }
-        Some(correction.1.map_or(level, |junction| level + (junction - level) * correction.0))
+        let level = correction.1.map_or(level, |junction| level + (junction - level) * correction.0);
+        Some(self.bridge_approach(at).map_or(level, |(top, weight)| level + (top - level) * weight))
     }
 
     pub(super) fn covered_road_edge(&self, strip: &RoadStrip, at: Point) -> bool {
-        self.strips_at(at).any(|other| other.profile_segment.map(|p| p.0) != strip.profile_segment.map(|p| p.0) && contains(&other.corners, at))
+        self.scene.at_tram_merge(at) || self.strips_at(at).any(|other| other.profile_segment.map(|p| p.0) != strip.profile_segment.map(|p| p.0) && contains(&other.corners, at))
     }
 
     /// Level all incident road polygons round a genuine surface connection.

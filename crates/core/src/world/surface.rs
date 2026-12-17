@@ -244,7 +244,7 @@ pub struct MappedWay {
 
 /// Version of what `MappedWay` holds, and of the boundaries asked for with them; caches from
 /// older versions are fetched again.
-pub const WAY_TAGS: u32 = 10;
+pub const WAY_TAGS: u32 = 11;
 
 /// Usual carriageway width in metres for an OpenStreetMap `highway` class.
 pub fn highway_width(highway: &str) -> Option<f64> {
@@ -316,6 +316,10 @@ pub fn way_query(route: &Route, from: usize, to: usize, radius_m: f64, spacing_m
             "way[\"highway\"~\"^((motorway|trunk|primary|secondary|tertiary)(_link)?|residential|unclassified)$\"]",
             "[~\"^(lanes|width|est_width|lane_markings)$\"~\".+\"](around:{nearby:.0},{line});",
             "node[\"highway\"=\"crossing\"][~\"^(crossing|crossing:markings)$\"~\"^(unmarked|no|none)$\"](around:{radius:.0},{line});",
+            "way[\"man_made\"~\"^(bridge|embankment|quay)$\"](around:{nearby:.0},{line});",
+            "way[\"bridge\"][\"bridge\"!=\"no\"](around:{nearby:.0},{line});",
+            "way[\"barrier\"~\"^(retaining_wall|railing|guard_rail)$\"](around:{nearby:.0},{line});",
+            "way[\"footway\"=\"sidewalk\"](around:{nearby:.0},{line});",
             "nw[\"ford\"][\"ford\"!=\"no\"](around:{radius:.0},{line});",
             "way[\"barrier\"~\"^(hedge|hedge_bank|wall|fence)$\"](around:{boundary:.0},{line}););out tags geom;"
         ),
@@ -433,8 +437,49 @@ pub fn parse_ways(json: &str) -> Result<Vec<MappedWay>, String> {
     Ok(parse_way_details(json)?.roads)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InfrastructureKind {
+    Bridge,
+    Span,
+    Embankment,
+    RetainingWall,
+    Railing,
+    Sidewalk,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Infrastructure {
+    pub kind: InfrastructureKind,
+    pub layer: i32,
+    pub line: Vec<[f64; 2]>,
+}
+
+fn infrastructure(e: &Element) -> Option<Infrastructure> {
+    use InfrastructureKind::*;
+    let tag = |key: &str| e.tags.get(key).map(String::as_str);
+    let kind = match (tag("man_made"), tag("barrier")) {
+        (Some("bridge"), _) => Bridge,
+        (Some("embankment" | "quay"), _) => Embankment,
+        (_, Some("retaining_wall")) => RetainingWall,
+        (_, Some("railing" | "guard_rail")) => Railing,
+        _ if tag("bridge").is_some_and(|v| v != "no") && (tag("highway").is_some() || matches!(tag("railway"), Some("rail" | "tram" | "light_rail"))) => Span,
+        _ if tag("footway") == Some("sidewalk") && tag("tunnel").is_none_or(|v| v == "no") => Sidewalk,
+        _ => return None,
+    };
+    let layer = match tag("layer") {
+        Some(value) => value.parse().ok()?,
+        None => i32::from(matches!(kind, Bridge | Span)),
+    };
+    let line: Vec<_> = e.geometry.iter().map(|p| [p.lat, p.lon]).collect();
+    if line.len() < 2 || (kind == Bridge && (line.len() < 4 || line.first() != line.last())) {
+        return None;
+    }
+    Some(Infrastructure { kind, layer, line })
+}
+
 #[derive(Default)]
 pub struct WayDetails {
+    pub infrastructure: Vec<Infrastructure>,
     pub roads: Vec<MappedWay>,
     pub boundaries: Vec<MappedBoundary>,
     pub fords: Vec<[f64; 2]>,
@@ -461,6 +506,7 @@ pub fn parse_way_details(json: &str) -> Result<WayDetails, String> {
             }
             details.roads.push(way);
         }
+        details.infrastructure.extend(infrastructure(&element));
         details.boundaries.extend(mapped_boundary(&element));
         details.fords.extend(mapped_ford(&element));
     }
@@ -572,6 +618,36 @@ mod tests {
         assert!(query.contains(r#"way["highway"~"^((motorway|trunk|primary|secondary|tertiary)(_link)?|residential|unclassified)$"][~"^(lanes|width|est_width|lane_markings)$"~".+"](around:65,"#));
         assert!(query.contains(r#"nw["ford"]["ford"!="no"](around:15,"#));
         assert!(query.contains(r#"way["barrier"~"^(hedge|hedge_bank|wall|fence)$"](around:120,"#));
+    }
+
+    #[test]
+    fn infrastructure_preserves_layers_and_rejects_open_outlines() {
+        use InfrastructureKind::*;
+        let a = serde_json::json!({"lat": 45., "lon": 7.});
+        let b = serde_json::json!({"lat": 45.01, "lon": 7.});
+        let c = serde_json::json!({"lat": 45., "lon": 7.01});
+        let reply = serde_json::json!({"elements": [
+            {"tags":{"man_made":"bridge","layer":"2"},"geometry":[a,b,c,a]},
+            {"tags":{"man_made":"bridge"},"geometry":[a,b,c]},
+            {"tags":{"railway":"tram","bridge":"yes","layer":"2"},"geometry":[b,a]},
+            {"tags":{"man_made":"embankment"},"geometry":[a,b]},
+            {"tags":{"barrier":"retaining_wall"},"geometry":[a,b]},
+            {"tags":{"barrier":"railing"},"geometry":[a,b]},
+            {"tags":{"highway":"footway","footway":"sidewalk"},"geometry":[a,b]},
+            {"tags":{"highway":"footway","footway":"sidewalk","tunnel":"yes"},"geometry":[a,b]},
+            {"tags":{"highway":"primary","bridge":"no"},"geometry":[a,b]}
+        ]});
+        let details = parse_way_details(&reply.to_string()).unwrap();
+        let layers: Vec<_> = details.infrastructure.iter().map(|w| (w.kind, w.layer)).collect();
+        assert_eq!(layers, [(Bridge, 2), (Span, 2), (Embankment, 0), (RetainingWall, 0), (Railing, 0), (Sidewalk, 0)]);
+    }
+
+    #[test]
+    fn infrastructure_is_optional_in_cached_scenery() {
+        let old = r#"{"tiles":[],"areas":[],"waterways":[],"crossings":[],"way_tags":10}"#;
+        let scene: crate::world::Scenery = serde_json::from_str(old).unwrap();
+        assert!(scene.infrastructure.is_empty());
+        assert_ne!(scene.way_tags, WAY_TAGS);
     }
 
     #[test]
