@@ -61,6 +61,7 @@ pub(super) struct Ground<'a> {
     /// Surface elevation (including road lift) on a profiled pavement strip.
     pub profile: &'a dyn Fn(&RoadStrip, (f64, f64)) -> Option<f64>,
     /// A separate paved strip also covers this edge at a same-level joint.
+    pub on_apron: &'a dyn Fn((f64, f64)) -> bool,
     pub covered_edge: &'a dyn Fn(&RoadStrip, (f64, f64)) -> bool,
     pub road_ride: bool,
 }
@@ -204,7 +205,9 @@ impl Ground<'_> {
         let marked = (strip.kind.marked() || panel.is_some()) && !strip.casing && !strip.cap;
         let surface = if strip.steel {
             STEEL
-        } else if strip.casing {
+        } else if strip.kind == super::RoadKind::Tram && grade.is_some() {
+            super::RoadKind::Main.colour()
+        } else if strip.casing && !(self.on_apron)(strip.a) && !(self.on_apron)(strip.b) {
             PAINT
         } else {
             strip.kind.colour()
@@ -276,7 +279,7 @@ impl Ground<'_> {
         }
         // Ground streets are authoritative. A nearby off-centre GPX sample
         // must never slice a hole through a mapped street.
-        let joins = strip.joins && !(self.road_ride && motor);
+        let joins = strip.joins && !(self.road_ride && (motor || grade.is_some()));
         if strip.cap {
             let round = round();
             return match joins.then(|| (self.route)(strip.a)).flatten() {
@@ -512,6 +515,7 @@ mod tests {
             trench: &dry,
             route: &|_| None,
             profile: &grade,
+            on_apron: &|_| false,
             covered_edge: &|_, (x, _)| x < 6.0,
             road_ride: true,
         };

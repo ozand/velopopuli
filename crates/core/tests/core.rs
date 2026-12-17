@@ -1441,6 +1441,7 @@ mod scenery {
     fn world() -> (Arc<Route>, World) {
         let route = Arc::new(build_route("scenic", &straight(3000.0, |_| Some(100.0))).unwrap());
         let scenery = Scenery {
+            infrastructure: Vec::new(),
             tiles: Vec::new(),
             areas: vec![
                 Area { kind: AreaKind::Forest, rings: vec![geo(&route, &[(40.0, 100.0), (200.0, 100.0), (200.0, 300.0), (40.0, 300.0)])] },
@@ -2442,6 +2443,7 @@ mod scenery {
         let route = Arc::new(route);
         let lane = Road { kind: RoadKind::Minor, oneway: false, bicycle: None, line: geo(&route, &[(150.0, 1000.0), (150.0, 2000.0)]) };
         let scenery = Scenery {
+            infrastructure: Vec::new(),
             tiles: Vec::new(),
             areas: Vec::new(),
             waterways: Vec::new(),

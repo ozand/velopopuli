@@ -168,6 +168,8 @@ pub struct Scenery {
     /// The roads along the route with their surface and width tags (from the Overpass API, not the tiles).
     #[serde(default)]
     pub ways: Vec<super::surface::MappedWay>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub infrastructure: Vec<super::Infrastructure>,
     /// Hedges, walls and fences mapped near the route (from the Overpass API, with the road tags).
     #[serde(default)]
     pub boundaries: Vec<super::fields::MappedBoundary>,
@@ -324,6 +326,16 @@ pub struct Deck {
     pub kind: RoadKind,
     pub(super) width: f64,
     pub(super) shared_span: Option<(usize, usize)>,
+    pub(super) platform: Option<usize>,
+}
+
+/// An OSM bridge outline and the axis carrying its longitudinal grade.
+pub(super) struct BridgePlatform {
+    pub ring: Vec<(f64, f64)>,
+    pub axis: [(f64, f64); 2],
+    pub ridden: Option<(usize, usize)>,
+    pub reach: f64,
+    pub approaches: Vec<[(f64, f64); 4]>,
 }
 
 /// Something carried over the route: a road or railway on a bridge, or the
@@ -358,6 +370,7 @@ pub struct SceneryCounts {
 /// Scenery placed in a route's local frame.
 #[derive(Default)]
 pub struct Scene {
+    pub(super) quays: super::quays::Quays,
     road_ride: bool,
     pub(super) forest: Mask,
     pub(super) water: Mask,
@@ -371,6 +384,7 @@ pub struct Scene {
     /// Route samples on a fine grid, for finding where other roads meet the route.
     route_cells: HashMap<(i32, i32), Vec<u32>>,
     pub decks: Vec<Deck>,
+    pub(super) platforms: Vec<BridgePlatform>,
     tiles: HashSet<(u32, u32)>,
     pub overbridges: Vec<Overbridge>,
     /// `OPEN`, `BRIDGE` or `TUNNEL` per route sample.
@@ -1311,9 +1325,12 @@ impl Scene {
                 }
             }
             let width = nearby.find(bridge.kind, middle[0], middle[1]).and_then(|d| d.width).unwrap_or_else(|| bridge.kind.width());
-            scene.decks.push(Deck { line, kind: bridge.kind, width, shared_span });
+            scene.decks.push(Deck { line, kind: bridge.kind, width, shared_span, platform: None });
         }
         let mut replaced: Vec<_> = ridden.into_values().map(|(_, index)| index).collect();
+        if road_ride {
+            scene.assemble_platforms(route, scenery, &replaced);
+        }
         replaced.sort_unstable();
         for index in replaced.into_iter().rev() {
             scene.decks.swap_remove(index);
@@ -1369,6 +1386,188 @@ impl Scene {
             let (a, b) = (points[i], points[i + 1]);
             let key = (((a.0 + b.0) / 2.0 / CHUNK).floor() as i32, ((a.1 + b.1) / 2.0 / CHUNK).floor() as i32);
             self.strips.entry(key).or_default().push(Strip { a, b, na: side(i), nb: side(i + 1), half });
+        }
+    }
+
+    pub(super) fn at_tram_merge(&self, at: (f64, f64)) -> bool {
+        self.platforms.iter().any(|p| {
+            !p.approaches.is_empty()
+                && to_segment(at, p.axis[0], p.axis[1]) <= p.reach + 32.0
+                && p.approaches.iter().any(|q| super::pavement::contains(q, at) || to_segment(at, q[0], q[3]) < 1.0 || to_segment(at, q[1], q[2]) < 1.0)
+        })
+    }
+
+    pub(super) fn common_deck(&self, sample: usize) -> bool {
+        self.platforms.iter().any(|p| p.ridden.is_some_and(|(from, to)| (from..=to).contains(&sample)))
+    }
+
+    /// Trace the two road edges bounding embedded tram tracks from the
+    /// abutment to their junction. A divided corridor that keeps going has
+    /// only a short taper at the bridge, leaving its median clear.
+    fn tram_approaches(&self, members: &[usize], axis: [(f64, f64); 2]) -> Vec<[(f64, f64); 4]> {
+        type Point = (f64, f64);
+        let distance = |a: Point, b: Point| (a.0 - b.0).hypot(a.1 - b.1);
+        let mut result = Vec::new();
+        let length = distance(axis[0], axis[1]);
+        if length < 1.0 {
+            return result;
+        }
+        for (start, end) in [(axis[0], axis[1]), (axis[1], axis[0])] {
+            let out = ((start.0 - end.0) / length, (start.1 - end.1) / length);
+            let across = |p: Point| (p.0 - start.0) * out.1 - (p.1 - start.1) * out.0;
+            let station = |p: Point| (p.0 - start.0) * out.0 + (p.1 - start.1) * out.1;
+            let mut roads = Vec::new();
+            let mut trams = Vec::new();
+            for &i in members {
+                let deck = &self.decks[i];
+                let p = [deck.line[0], *deck.line.last().unwrap()].into_iter().max_by(|a, b| station(*a).total_cmp(&station(*b))).unwrap();
+                match deck.kind {
+                    RoadKind::Tram => trams.push(across(p)),
+                    RoadKind::Main | RoadKind::Major | RoadKind::Minor => roads.push(p),
+                    _ => {}
+                }
+            }
+            roads.sort_by(|a, b| across(*a).total_cmp(&across(*b)));
+            for pair in roads.windows(2) {
+                let width = across(pair[1]) - across(pair[0]);
+                if width > 24.0 || !trams.iter().any(|&x| x > across(pair[0]) && x < across(pair[1])) {
+                    continue;
+                }
+                let trace = |tip: Point| {
+                    let mut line = vec![tip];
+                    let mut p = tip;
+                    while station(p) < 30.0 {
+                        let chunk = |x: f64| (x / CHUNK).floor() as i32;
+                        let next = self
+                            .roads_in(chunk(p.0), chunk(p.1))
+                            .filter(|s| !s.cap && !s.casing && matches!(s.kind, RoadKind::Main | RoadKind::Major | RoadKind::Minor))
+                            .filter_map(|s| {
+                                let q = if distance(p, s.a) < 0.6 {
+                                    s.b
+                                } else if distance(p, s.b) < 0.6 {
+                                    s.a
+                                } else {
+                                    return None;
+                                };
+                                let advance = station(q) - station(p);
+                                let alignment = advance / distance(p, q).max(1e-6);
+                                (advance > 0.1 && alignment > 0.5).then_some((alignment, q))
+                            })
+                            .max_by(|a, b| a.0.total_cmp(&b.0));
+                        let Some((_, q)) = next else { break };
+                        line.push(q);
+                        p = q;
+                    }
+                    line
+                };
+                let (left, right) = (trace(pair[0]), trace(pair[1]));
+                let limit = station(*left.last().unwrap()).min(station(*right.last().unwrap())).min(30.0);
+                let mut previous = [pair[0], pair[1]];
+                let point = |line: &[Point], d: f64| {
+                    let Some(w) = line.windows(2).find(|w| station(w[1]) >= d) else { return *line.last().unwrap() };
+                    let t = ((d - station(w[0])) / (station(w[1]) - station(w[0]))).clamp(0.0, 1.0);
+                    (w[0].0 + (w[1].0 - w[0].0) * t, w[0].1 + (w[1].1 - w[0].1) * t)
+                };
+                let converges = (1..=limit as usize).any(|s| distance(point(&left, s as f64), point(&right, s as f64)) < 3.0);
+                let reach = if converges { limit } else { limit.min(width) };
+                for i in 1..=reach.ceil() as usize {
+                    let d = (i as f64).min(reach);
+                    let (l, r) = (point(&left, d), point(&right, d));
+                    if across(r) - across(l) > width + 2.0 {
+                        break;
+                    }
+                    let taper = if converges { 0.0 } else { 0.5 * super::height::smoothstep(1.5, reach.max(1.6), d) };
+                    let inset = |a: Point, b: Point| (a.0 + (b.0 - a.0) * taper, a.1 + (b.1 - a.1) * taper);
+                    let next = [inset(l, r), inset(r, l)];
+                    result.push([previous[0], previous[1], next[1], next[0]]);
+                    previous = next;
+                    if distance(l, r) < 2.0 {
+                        break;
+                    }
+                }
+            }
+        }
+        result
+    }
+
+    /// Keep close but separate parallel bridges independent. Vector tiles can
+    /// omit the layer, so match their centre lines to tagged spans first.
+    fn assemble_platforms(&mut self, route: &Route, scenery: &Scenery, ridden: &[usize]) {
+        use super::buildings::{inside, signed_area};
+        use super::InfrastructureKind;
+
+        let local = |line: &[[f64; 2]]| line.iter().map(|p| route.to_local(p[0], p[1])).collect::<Vec<_>>();
+        let spans: Vec<_> = scenery.infrastructure.iter().filter(|w| w.kind == InfrastructureKind::Span).map(|w| (w.layer, local(&w.line))).collect();
+        let layers: Vec<_> = self
+            .decks
+            .iter()
+            .map(|deck| {
+                let at = deck.line[deck.line.len() / 2];
+                let (a, b) = (deck.line[0], *deck.line.last().unwrap());
+                let (dx, dz) = (b.0 - a.0, b.1 - a.1);
+                spans
+                    .iter()
+                    .flat_map(|(layer, line)| line.windows(2).map(move |w| (*layer, w)))
+                    .filter_map(|(layer, w)| {
+                        let (tx, tz) = (w[1].0 - w[0].0, w[1].1 - w[0].1);
+                        let d = to_segment(at, w[0], w[1]);
+                        (d < 1.5 && (dx * tx + dz * tz).abs() > 0.9 * dx.hypot(dz) * tx.hypot(tz)).then_some((d, layer))
+                    })
+                    .min_by(|a, b| a.0.total_cmp(&b.0))
+                    .map(|(_, layer)| layer)
+            })
+            .collect();
+
+        for outline in scenery.infrastructure.iter().filter(|w| w.kind == InfrastructureKind::Bridge) {
+            if outline.line.len() < 4 || outline.line.first() != outline.line.last() {
+                continue;
+            }
+            let mut ring = local(&outline.line[..outline.line.len() - 1]);
+            ring.dedup();
+            let area = signed_area(&ring);
+            if area.abs() < 1.0 {
+                continue;
+            }
+            if area < 0.0 {
+                ring.reverse();
+            }
+            let members: Vec<_> = self
+                .decks
+                .iter()
+                .enumerate()
+                .filter(|(i, deck)| {
+                    if deck.platform.is_some() || layers[*i].is_some_and(|l| l != outline.layer) {
+                        return false;
+                    }
+                    let line = &deck.line;
+                    // Both banks must belong to this polygon. A single intersection
+                    // with a structure overhead does not make it part of the deck.
+                    let covers = |p: (f64, f64)| inside(&ring, p.0, p.1) || (0..ring.len()).any(|i| to_segment(p, ring[i], ring[(i + 1) % ring.len()]) <= 0.6);
+                    covers(line[0]) && covers(*line.last().unwrap()) && covers(line[line.len() / 2])
+                })
+                .map(|(i, _)| i)
+                .collect();
+            if members.len() < 2 {
+                continue;
+            }
+            let own = members.iter().copied().find(|i| ridden.contains(i));
+            let reference = &self.decks[own.unwrap_or(members[0])];
+            let axis = [reference.line[0], *reference.line.last().unwrap()];
+            let shared = own.and_then(|i| self.decks[i].shared_span);
+            let approaches = self.tram_approaches(&members, axis);
+            for i in members {
+                self.decks[i].platform = Some(self.platforms.len());
+                self.decks[i].shared_span = shared;
+            }
+            let reach = ring.iter().map(|&p| to_segment(p, axis[0], axis[1])).fold(0.0, f64::max);
+            self.platforms.push(BridgePlatform { ring, axis, ridden: shared, reach, approaches });
+        }
+        // A neighbouring span across a different structure must not inherit
+        // the route grade just because its centre line is within 20 metres.
+        for deck in &mut self.decks {
+            if deck.platform.is_none() && deck.shared_span.is_some() && self.platforms.iter().any(|p| p.ridden == deck.shared_span) {
+                deck.shared_span = None;
+            }
         }
     }
 

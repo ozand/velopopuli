@@ -128,7 +128,7 @@ struct Building {
     seed: i32,
 }
 
-fn signed_area(ring: &[(f64, f64)]) -> f64 {
+pub(super) fn signed_area(ring: &[(f64, f64)]) -> f64 {
     let n = ring.len();
     (0..n).map(|i| ring[i].0 * ring[(i + 1) % n].1 - ring[(i + 1) % n].0 * ring[i].1).sum::<f64>() / 2.0
 }
@@ -163,7 +163,7 @@ pub(super) fn triangulate(ring: &[(f64, f64)]) -> Vec<[usize; 3]> {
     out
 }
 
-fn inside(ring: &[(f64, f64)], x: f64, z: f64) -> bool {
+pub(super) fn inside(ring: &[(f64, f64)], x: f64, z: f64) -> bool {
     let n = ring.len();
     let mut hit = false;
     for i in 0..n {

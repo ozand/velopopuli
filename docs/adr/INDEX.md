@@ -15,3 +15,4 @@
 | [ADR-011](ADR-011-nearby-carriageway-detail.md) Apply OSM carriageway detail to nearby road strips | Proposed |
 | [ADR-012](ADR-012-road-corridor-profiles.md) Use corridor profiles for roads on the terrain | Proposed |
 | [ADR-013](ADR-013-continuous-profiled-pavement.md) Render a single profiled pavement network at mapped junctions | Proposed |
+| [ADR-014](ADR-014-mapped-bridge-and-bank-geometry.md) Associate bridge outlines and river edges with local street geometry | Accepted |

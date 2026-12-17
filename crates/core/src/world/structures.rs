@@ -4,7 +4,7 @@
 
 use super::height::{smoothstep, BLEND, BRIDGE, TUNNEL};
 use super::mesh::TriMesh;
-use super::scenery::{runs, Deck, Overbridge, GAUGE, RAIL_HEAD};
+use super::scenery::{runs, BridgePlatform, Deck, Overbridge, GAUGE, RAIL_HEAD};
 use super::{World, DECK_DEPTH, ROAD_LIFT, ROAD_SECTION};
 
 /// One mesh for the whole route, like the road.
@@ -81,14 +81,22 @@ impl World {
         for over in &self.scene.overbridges {
             self.overbridge(&mut out.lit, over);
         }
+        for platform in &self.scene.platforms {
+            self.platform(&mut out.lit, platform);
+        }
         for deck in &self.scene.decks {
-            self.deck(&mut out.lit, deck);
+            if let Some(index) = deck.platform {
+                self.platform_way(&mut out.lit, &self.scene.platforms[index], deck);
+            } else {
+                self.deck(&mut out.lit, deck);
+            }
         }
         if let Some(venue) = &self.venue {
             venue.dress(self, &mut out.lit);
         } else {
             self.paint_cycle_lanes(&mut out);
             self.build_sidewalks(&mut out.lit);
+            self.scene.quays.draw(&mut out.lit);
         }
         out
     }
@@ -189,15 +197,17 @@ impl World {
     /// The parts of a bridge the road ribbon doesn't supply: underside, parapets and piers.
     fn bridge(&self, mesh: &mut TriMesh, from: usize, to: usize) {
         let (concrete, dark) = (rgb(CONCRETE), rgb(CONCRETE_DARK));
-        for i in from..to {
-            let (h0, h1) = (self.half_width(i) + DECK_BEYOND, self.half_width(i + 1) + DECK_BEYOND);
-            let under = [self.beside(i, -h0, -DECK_DEPTH), self.beside(i, h0, -DECK_DEPTH), self.beside(i + 1, h1, -DECK_DEPTH), self.beside(i + 1, -h1, -DECK_DEPTH)];
-            mesh.quad(under, [0.0, -1.0, 0.0], [dark; 4]);
-            for side in [-1.0, 1.0] {
-                let (a0, a1) = (side * (h0 - 0.25), side * (h1 - 0.25));
-                let (tx, tz) = self.heading(i);
-                let wall = [self.beside(i, a0, -0.25), self.beside(i + 1, a1, -0.25), self.beside(i + 1, a1, 0.85), self.beside(i, a0, 0.85)];
-                mesh.quad(wall, [-tz * side, 0.0, tx * side], [dark, dark, concrete, concrete]);
+        if !self.scene.common_deck(from) {
+            for i in from..to {
+                let (h0, h1) = (self.half_width(i) + DECK_BEYOND, self.half_width(i + 1) + DECK_BEYOND);
+                let under = [self.beside(i, -h0, -DECK_DEPTH), self.beside(i, h0, -DECK_DEPTH), self.beside(i + 1, h1, -DECK_DEPTH), self.beside(i + 1, -h1, -DECK_DEPTH)];
+                mesh.quad(under, [0.0, -1.0, 0.0], [dark; 4]);
+                for side in [-1.0, 1.0] {
+                    let (a0, a1) = (side * (h0 - 0.25), side * (h1 - 0.25));
+                    let (tx, tz) = self.heading(i);
+                    let wall = [self.beside(i, a0, -0.25), self.beside(i + 1, a1, -0.25), self.beside(i + 1, a1, 0.85), self.beside(i, a0, 0.85)];
+                    mesh.quad(wall, [-tz * side, 0.0, tx * side], [dark, dark, concrete, concrete]);
+                }
             }
         }
         // Piers under longer bridges, wherever the ground is far enough below to need one.
@@ -373,6 +383,116 @@ impl World {
         }
     }
 
+    /// One longitudinal plane for the slab, recessed from the ride ribbon by
+    /// two centimetres. Its direction is independent of each mapped way's order.
+    fn platform_grade(&self, platform: &BridgePlatform) -> impl Fn((f64, f64)) -> f64 {
+        let ([a, b], [first, last]) = if let Some((from, to)) = platform.ridden {
+            // Classification can extend past the abutments by a sample or two.
+            // Use each height at its real station to avoid a step at the bank.
+            let ends = [from, to];
+            (ends.map(|i| (self.route.x[i], self.route.z[i])), ends.map(|i| self.route.ele[i] as f64 + ROAD_LIFT - 0.02))
+        } else {
+            (platform.axis, platform.axis.map(|p| self.profiled_pavement_at(p).unwrap_or_else(|| self.field.surface(p.0, p.1).0 + 0.25)))
+        };
+        let (dx, dz) = (b.0 - a.0, b.1 - a.1);
+        let length2 = (dx * dx + dz * dz).max(1e-6);
+        move |p| first + (last - first) * ((p.0 - a.0) * dx + (p.1 - a.1) * dz) / length2
+    }
+
+    /// One grade across all approaches to the ridden platform. For a separate
+    /// bridge, retain its own bank levels even when it runs nearby.
+    pub(super) fn bridge_approach(&self, at: (f64, f64)) -> Option<(f64, f64)> {
+        let mut nearest = 25.0;
+        let mut target = None;
+        for platform in self.scene.platforms.iter().filter(|p| p.ridden.is_some()) {
+            let [a, b] = platform.axis;
+            if super::scenery::to_segment(at, a, b) > platform.reach + nearest {
+                continue;
+            }
+            let ring = &platform.ring;
+            let d = if super::buildings::inside(ring, at.0, at.1) || platform.approaches.iter().any(|q| super::pavement::contains(q, at)) {
+                0.0
+            } else {
+                (0..ring.len()).map(|i| super::scenery::to_segment(at, ring[i], ring[(i + 1) % ring.len()])).fold(f64::INFINITY, f64::min)
+            };
+            if d < nearest {
+                nearest = d;
+                target = Some((self.platform_grade(platform)(at), 1.0 - smoothstep(4.0, 25.0, d)));
+            }
+        }
+        target
+    }
+
+    /// The common pavement covers the OSM polygon, including the small spaces
+    /// between independently surveyed road, rail and sidewalk centre lines.
+    fn platform(&self, mesh: &mut TriMesh, platform: &BridgePlatform) {
+        let ring = &platform.ring;
+        let grade = self.platform_grade(platform);
+        let at = |i: usize, dy: f64| [ring[i].0, grade(ring[i]) + dy, ring[i].1];
+        let (paving, dark, edge) = (rgb(super::RoadKind::Main.colour()), rgb(CONCRETE_DARK), rgb(CONCRETE));
+        for apron in &platform.approaches {
+            // Cover internal road paint, keeping the rails proud of the shared surface.
+            mesh.quad(apron.map(|p| [p.0, grade(p) + 0.01, p.1]), [0., 1., 0.], [paving; 4]);
+        }
+        for triangle in super::buildings::triangulate(ring) {
+            mesh.triangle(triangle.map(|i| at(i, 0.0)), [0.0, 1.0, 0.0], [paving; 3], [[0.0; 2]; 3]);
+            mesh.triangle(triangle.map(|i| at(i, -DECK_DEPTH)), [0.0, -1.0, 0.0], [dark; 3], [[0.0; 2]; 3]);
+        }
+        let [a, b] = platform.axis;
+        let (tx, tz) = (b.0 - a.0, b.1 - a.1);
+        for i in 0..ring.len() {
+            let j = (i + 1) % ring.len();
+            let (dx, dz) = (ring[j].0 - ring[i].0, ring[j].1 - ring[i].1);
+            let normal = [dz, 0.0, -dx];
+            mesh.quad([at(i, -DECK_DEPTH), at(j, -DECK_DEPTH), at(j, 0.0), at(i, 0.0)], normal, [dark, dark, edge, edge]);
+            // Open both transverse abutments. Only lateral edges have a parapet.
+            if (dx * tx + dz * tz).abs() > 0.8 * dx.hypot(dz) * tx.hypot(tz) {
+                let wall = [at(i, 0.0), at(j, 0.0), at(j, 0.9), at(i, 0.9)];
+                for sign in [-1.0, 1.0] {
+                    mesh.quad(wall, normal.map(|v| sign * v), [dark, dark, edge, edge]);
+                }
+            } else if platform.ridden.is_some() {
+                // Vector-tile endpoints and the detailed outline can be slightly
+                // offset. Tuck a short apron under the bank at both open ends.
+                let scale = 1.5 * (dz * tx - dx * tz).signum() / tx.hypot(tz).max(1e-6);
+                let apron = |k: usize| {
+                    let p = (ring[k].0 + tx * scale, ring[k].1 + tz * scale);
+                    [p.0, grade(p) - 0.025, p.1]
+                };
+                mesh.quad([at(i, 0.), at(j, 0.), apron(j), apron(i)], [0., 1., 0.], [paving; 4]);
+            }
+        }
+    }
+
+    /// Paint only the features above a shared slab. No independent beams,
+    /// interior concrete walls or ballast beneath embedded rails.
+    fn platform_way(&self, mesh: &mut TriMesh, platform: &BridgePlatform, deck: &Deck) {
+        if !(deck.kind.is_path() || deck.kind.is_rail() || deck.kind == super::RoadKind::Pedestrian) {
+            return;
+        }
+        let grade = self.platform_grade(platform);
+        let point = |i: usize, offset: f64, lift: f64| {
+            let (a, b) = (deck.line[i.saturating_sub(1)], deck.line[(i + 1).min(deck.line.len() - 1)]);
+            let scale = offset / (b.0 - a.0).hypot(b.1 - a.1).max(1e-6);
+            let p = (deck.line[i].0 + (b.1 - a.1) * scale, deck.line[i].1 - (b.0 - a.0) * scale);
+            [p.0, grade(p) + lift, p.1]
+        };
+        for i in 0..deck.line.len() - 1 {
+            let mut strip = |centre: f64, width: f64, lift: f64, colour: Rgb| {
+                let left = |j| point(j, centre - width * 0.5, lift);
+                let right = |j| point(j, centre + width * 0.5, lift);
+                mesh.quad([left(i), right(i), right(i + 1), left(i + 1)], [0.0, 1.0, 0.0], [colour; 4]);
+            };
+            if deck.kind.is_rail() {
+                for side in [-0.5, 0.5] {
+                    strip(side * GAUGE, RAIL_HEAD, 0.035, rgb([0.20, 0.19, 0.19]));
+                }
+            } else {
+                strip(0.0, deck.width, 0.04, rgb(deck.kind.colour()));
+            }
+        }
+    }
+
     /// A bridge on another road: a deck from bank to bank, wherever the ground between falls away.
     fn deck(&self, mesh: &mut TriMesh, deck: &Deck) {
         let line = &deck.line;
@@ -519,6 +639,86 @@ mod bridge_tests {
     use crate::gpx::{build_route, RawPoint};
     use crate::world::{Crossing, RoadKind, Scenery};
     use std::sync::Arc;
+
+    #[test]
+    fn outline_unites_reversed_spans_without_concrete_between_traffic_and_tracks() {
+        use crate::world::{Infrastructure, InfrastructureKind};
+        let route = Arc::new(build_route("shared platform", &[RawPoint { lat: 45.0, lon: 7.0, ele: Some(100.) }, RawPoint { lat: 45.006, lon: 7.0, ele: Some(100.) }]).unwrap());
+        let geo = |x, z| {
+            let (lat, lon) = route.to_lat_lon(x, z);
+            [lat, lon]
+        };
+        let outline = |west, east| Infrastructure { kind: InfrastructureKind::Bridge, layer: 1, line: vec![geo(west, -25.), geo(west, 25.), geo(east, 25.), geo(east, -25.), geo(west, -25.)] };
+        let mut infrastructure = vec![outline(-2., 12.), outline(14., 21.)];
+        let mut crossings = Vec::new();
+        for (x, kind, layer) in
+            [(0., RoadKind::Main, 1), (3., RoadKind::Tram, 1), (6., RoadKind::Tram, 1), (10., RoadKind::Footway, 1), (8., RoadKind::Major, 2), (15., RoadKind::Minor, 1), (18., RoadKind::Cycleway, 1)]
+        {
+            let mut line = vec![geo(x, -25.), geo(x, 25.)];
+            if x == 3. || x == 0. {
+                line.reverse();
+            }
+            infrastructure.push(Infrastructure { kind: InfrastructureKind::Span, layer, line: line.clone() });
+            crossings.push(Crossing { kind, tunnel: false, line });
+        }
+        let scenery = Scenery { crossings, infrastructure, ..Default::default() };
+        let world = World::with_map_course(route, None, 0., Some(&scenery), &[], true);
+        assert_eq!(world.scene.platforms.len(), 2);
+        let platform = &world.scene.platforms[0];
+        let (from, to) = platform.ridden.unwrap();
+        assert!(world.scene.common_deck((from + to) / 2));
+        for z in [-26., 0., 26.] {
+            let (top, weight) = world.bridge_approach((3., z)).unwrap();
+            assert!((top - 100.05).abs() < 0.001 && weight == 1.0);
+        }
+        assert!(world.bridge_approach((0., 60.)).is_none());
+
+        assert!(world.scene.platforms[1].ridden.is_none());
+        let upper = world.scene.decks.iter().find(|d| d.kind == RoadKind::Major).unwrap();
+        assert!(upper.platform.is_none() && upper.shared_span.is_none());
+        let mut mesh = TriMesh::default();
+        world.platform(&mut mesh, platform);
+        // The entire 14 x 50 m outline, including the gaps between ways.
+        let area: f32 = mesh
+            .positions
+            .chunks_exact(9)
+            .filter(|t| [t[1], t[4], t[7]].iter().all(|h| (*h - 100.05).abs() < 0.01))
+            .map(|t| ((t[3] - t[0]) * (t[8] - t[2]) - (t[5] - t[2]) * (t[6] - t[0])).abs() / 2.)
+            .sum();
+        assert!((area - 700.).abs() < 0.1);
+        assert!(mesh.positions.chunks_exact(3).filter(|v| v[1] > 100.5).all(|p| (p[0] + 2.).abs() < 0.01 || (p[0] - 12.).abs() < 0.01));
+        for deck in world.scene.decks.iter().filter(|d| d.kind == RoadKind::Tram) {
+            assert_eq!(deck.platform, Some(0));
+            let mut rails = TriMesh::default();
+            world.platform_way(&mut rails, platform, deck);
+            assert!(rails.vertices() > 0);
+            assert!(rails.positions.chunks_exact(3).all(|p| (p[1] - 100.085).abs() < 0.01));
+        }
+    }
+
+    #[test]
+    fn embedded_tracks_fill_the_approach_only_until_the_mapped_junction() {
+        use crate::world::{Infrastructure, InfrastructureKind, Road};
+        let route = Arc::new(build_route("inclined apron", &[RawPoint { lat: 45.0, lon: 7.0, ele: Some(100.) }, RawPoint { lat: 45.006, lon: 7.0, ele: Some(113.) }]).unwrap());
+        let geo = |x, z| {
+            let (lat, lon) = route.to_lat_lon(x, z);
+            [lat, lon]
+        };
+        let outline = Infrastructure { kind: InfrastructureKind::Bridge, layer: 1, line: vec![geo(-2., -25.), geo(-2., 25.), geo(12., 25.), geo(12., -25.), geo(-2., -25.)] };
+        let span = |x, kind| Crossing { kind, tunnel: false, line: vec![geo(x, -25.), geo(x, 25.)] };
+        let crossings = vec![span(0., RoadKind::Main), span(5., RoadKind::Tram), span(10., RoadKind::Main)];
+        let arm = |x, sign, to| Road { kind: RoadKind::Main, oneway: false, bicycle: None, line: vec![geo(x, 25. * sign), geo(to, 45. * sign)] };
+        let roads = vec![arm(0., 1., 0.), arm(10., 1., 10.), arm(0., -1., 5.), arm(10., -1., 5.)];
+        let scenery = Scenery { crossings, roads, infrastructure: vec![outline], ..Default::default() };
+        let world = World::with_map_course(route, None, 0., Some(&scenery), &[], true);
+        let platform = &world.scene.platforms[0];
+        let filled = |x, z| platform.approaches.iter().any(|q| super::super::pavement::contains(q, (x, z)));
+        assert!(filled(5., -39.) && filled(5., 27.));
+        assert!(!filled(5., 40.) && !filled(5., -48.) && !filled(12., 28.));
+        let plane = world.platform_grade(platform);
+        assert!(plane((5., -25.)) > plane((5., 25.)) + 0.5);
+        assert_eq!(world.bridge_approach((5., -39.)), Some((plane((5., -39.)), 1.0)));
+    }
 
     #[test]
     fn parallel_bridge_retains_both_tracks_and_the_other_carriageway() {
