@@ -198,6 +198,7 @@ export const api = {
         overlay: boolean
         resume: boolean
         direction: RouteDirection | null
+        course: RideRequest['course'] | null
       } | null>('smoke_config'),
     frame: (index: number) => invoke<void>('smoke_frame', { index }),
     done: (png: string | null, info: string) => invoke<void>('smoke_done', { png, info })

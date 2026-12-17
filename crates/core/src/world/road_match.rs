@@ -1,0 +1,269 @@
+//! Moves reliably matched parts of a GPX route onto the mapped road centre line.
+
+use std::collections::HashMap;
+
+use crate::gpx::{build_route_with_step, RawPoint, Route};
+
+use super::scenery::{nearest_on_segment, Scenery};
+
+type Point = (f64, f64);
+
+const CELL: f64 = 20.0;
+const REACH: f64 = 10.0;
+const UNMATCHED: f64 = 8.0;
+const SWITCH: f64 = 9.0;
+
+#[derive(Clone, Copy)]
+struct Segment {
+    way: usize,
+    ends: [Point; 2],
+    nodes: [Point; 2],
+    oneway: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Candidate {
+    segment: Segment,
+    foot: Point,
+}
+
+struct Choice {
+    candidate: Option<Candidate>,
+    cost: f64,
+    previous: usize,
+}
+
+fn distance(a: Point, b: Point) -> f64 {
+    (a.0 - b.0).hypot(a.1 - b.1)
+}
+
+fn cell(p: Point) -> (i32, i32) {
+    ((p.0 / CELL).floor() as i32, (p.1 / CELL).floor() as i32)
+}
+
+fn transition(from: Option<Candidate>, to: Option<Candidate>, step: f64) -> f64 {
+    match (from, to) {
+        (None, None) => 0.0,
+        (Some(a), Some(b)) => {
+            if distance(a.foot, b.foot) > step * 2.4 {
+                return f64::INFINITY;
+            }
+            if a.segment.way == b.segment.way {
+                return (distance(a.foot, b.foot) - step).abs() * 0.3;
+            }
+            // Shared vertices at or close to the rider identify a junction. Parallel roads
+            // merely close in plan view must not be joined by an invented segment.
+            let junction = a.segment.nodes.iter().any(|&p| distance(a.foot, p) <= step * 2.0 && b.segment.nodes.iter().any(|&q| distance(p, q) <= 1.0 && distance(q, b.foot) <= step * 2.0));
+            if junction {
+                1.0
+            } else {
+                f64::INFINITY
+            }
+        }
+        _ => SWITCH,
+    }
+}
+
+/// Keeps the GPX wherever there is no supported way. None means the input route can be reused.
+pub fn match_road(route: &Route, scenery: &Scenery) -> Option<(Route, Vec<bool>)> {
+    let point = |i| (route.x[i], route.z[i]);
+    let mut index: HashMap<(i32, i32), Vec<Segment>> = HashMap::new();
+    let roads = scenery.roads.iter().filter(|r| !r.kind.is_rail()).map(|r| (&r.line, r.oneway));
+    let crossings = scenery.crossings.iter().filter(|r| !r.kind.is_rail()).map(|r| (&r.line, false));
+    for (way, (line, oneway)) in roads.chain(crossings).enumerate() {
+        let local: Vec<_> = line.iter().map(|p| route.to_local(p[0], p[1])).collect();
+        for pair in local.windows(2) {
+            let nodes = [pair[0], pair[1]];
+            let length = distance(nodes[0], nodes[1]);
+            if length < 0.01 {
+                continue;
+            }
+            let pieces = (length / REACH).ceil() as usize;
+            let at = |i| {
+                let t = i as f64 / pieces as f64;
+                (nodes[0].0 + (nodes[1].0 - nodes[0].0) * t, nodes[0].1 + (nodes[1].1 - nodes[0].1) * t)
+            };
+            for i in 0..pieces {
+                let ends = [at(i), at(i + 1)];
+                let middle = ((ends[0].0 + ends[1].0) / 2.0, (ends[0].1 + ends[1].1) / 2.0);
+                index.entry(cell(middle)).or_default().push(Segment { way, ends, nodes, oneway });
+            }
+        }
+    }
+    let mut rows: Vec<Vec<Choice>> = Vec::with_capacity(route.n);
+    for i in 0..route.n {
+        let p = point(i);
+        let (before, after) = (point(i.saturating_sub(1)), point((i + 1).min(route.n - 1)));
+        let heading = (after.0 - before.0, after.1 - before.1);
+        let (cx, cz) = cell(p);
+        let mut candidates: Vec<(Candidate, f64)> = Vec::new();
+        for x in cx - 1..=cx + 1 {
+            for z in cz - 1..=cz + 1 {
+                for &segment in index.get(&(x, z)).into_iter().flatten() {
+                    let [a, b] = segment.ends;
+                    let delta = (b.0 - a.0, b.1 - a.1);
+                    let cosine = (delta.0 * heading.0 + delta.1 * heading.1) / (distance(a, b) * distance(before, after)).max(1e-9);
+                    let alignment = if segment.oneway { cosine } else { cosine.abs() };
+                    if alignment < 0.65 {
+                        continue;
+                    }
+                    let foot = nearest_on_segment(p, a, b);
+                    let d = distance(p, foot);
+                    if d <= REACH {
+                        candidates.push((Candidate { segment, foot }, d + 2.0 * (1.0 - alignment)));
+                    }
+                }
+            }
+        }
+        let row: Vec<_> = std::iter::once((None, UNMATCHED))
+            .chain(candidates.into_iter().map(|(c, cost)| (Some(c), cost)))
+            .map(|(candidate, emission)| {
+                let (previous, cost) = rows.last().map_or((0, 0.0), |choices| {
+                    choices.iter().enumerate().map(|(j, choice)| (j, choice.cost + transition(choice.candidate, candidate, route.step))).min_by(|a, b| a.1.total_cmp(&b.1)).unwrap()
+                });
+                Choice { candidate, cost: emission + cost, previous }
+            })
+            .collect();
+        rows.push(row);
+    }
+    let mut current = rows.last()?.iter().enumerate().min_by(|(_, a), (_, b)| a.cost.total_cmp(&b.cost))?.0;
+    let mut matched = Vec::with_capacity(route.n);
+    for row in rows.iter().rev() {
+        matched.push(row[current].candidate);
+        current = row[current].previous;
+    }
+    matched.reverse();
+    if matched.iter().flatten().count() < 3 {
+        return None;
+    }
+
+    // Fade back into GPX geometry near an unmatched stretch instead of shifting laterally in one sample.
+    let mut points = Vec::with_capacity(route.n);
+    for (i, candidate) in matched.iter().enumerate() {
+        let base = point(i);
+        let (x, z) = candidate.map_or(base, |c| {
+            let blend = [1, 2]
+                .into_iter()
+                .find(|&offset| i.checked_sub(offset).is_some_and(|j| matched[j].is_none()) || matched.get(i + offset).is_some_and(Option::is_none))
+                .map_or(1.0, |offset| offset as f64 / 3.0);
+            (base.0 + (c.foot.0 - base.0) * blend, base.1 + (c.foot.1 - base.1) * blend)
+        });
+        let (lat, lon) = route.to_lat_lon(x, z);
+        points.push(RawPoint { lat, lon, ele: route.has_elevation.then(|| route.ele[i] as f64) });
+    }
+    if route.closed {
+        let last = points.len() - 1;
+        points[last].lat = points[0].lat;
+        points[last].lon = points[0].lon;
+    }
+    let rebuilt = build_route_with_step(&route.name, &points, route.step).ok()?;
+    // Matching/profile alignment only needs a local coverage mask within the modest snap distance.
+    let mut support: HashMap<(i32, i32), Vec<Point>> = HashMap::new();
+    for (i, m) in matched.iter().enumerate() {
+        if m.is_some() {
+            support.entry(cell(point(i))).or_default().push(point(i));
+        }
+    }
+    let mask = rebuilt
+        .x
+        .iter()
+        .zip(&rebuilt.z)
+        .map(|(&x, &z)| {
+            let (lat, lon) = rebuilt.to_lat_lon(x, z);
+            let p = route.to_local(lat, lon);
+            let (cx, cz) = cell(p);
+            (cx - 1..=cx + 1).any(|x| (cz - 1..=cz + 1).any(|z| support.get(&(x, z)).into_iter().flatten().any(|&q| distance(p, q) <= REACH)))
+        })
+        .collect();
+    Some((rebuilt, mask))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::world::{Road, RoadKind, World};
+    use std::sync::Arc;
+
+    fn point(x: f64, z: f64) -> [f64; 2] {
+        [-z / 111_000.0, x / 111_000.0]
+    }
+
+    fn coast(coords: &[(f64, f64)]) -> Route {
+        let points: Vec<_> = coords
+            .iter()
+            .map(|&(x, z)| {
+                let [lat, lon] = point(x, z);
+                RawPoint { lat, lon, ele: Some(100.0) }
+            })
+            .collect();
+        build_route_with_step("test course", &points, 5.0).unwrap()
+    }
+
+    fn road(line: &[(f64, f64)]) -> Road {
+        Road { kind: RoadKind::Main, oneway: false, line: line.iter().map(|&(x, z)| point(x, z)).collect() }
+    }
+
+    #[test]
+    fn stays_on_the_connected_road_through_noisy_points_and_a_junction() {
+        let raw = coast(&[(0., 0.), (40., 1.), (57., 6.), (67., 6.), (80., 1.), (140., 0.), (143., 40.), (140., 100.)]);
+        let roads = vec![road(&[(0., 0.), (140., 0.)]), road(&[(140., 0.), (140., 105.)]), road(&[(0., 10.), (140., 10.)])];
+        let (route, matched) = match_road(&raw, &Scenery { roads, ..Default::default() }).unwrap();
+        let metre = |i| route.lon[i] * 111_000.0;
+        let level = |i| route.lat[i] * -111_000.0;
+        assert!(matched.iter().filter(|&&m| m).count() > route.n * 9 / 10);
+        assert!((0..route.n).filter(|&i| (25.0..112.0).contains(&metre(i))).all(|i| level(i).abs() < 1.0));
+        assert!((0..route.n).filter(|&i| level(i) > 22.0).all(|i| (metre(i) - 140.0).abs() < 1.0));
+    }
+
+    #[test]
+    fn retains_the_gpx_when_a_route_leaves_the_network() {
+        let raw = coast(&[(0., 0.), (100., 1.), (130., 25.), (195., 40.), (250., 40.)]);
+        let roads = vec![road(&[(0., 0.), (260., 0.)])];
+        let (route, matched) = match_road(&raw, &Scenery { roads, ..Default::default() }).unwrap();
+        assert_eq!(matched.last(), Some(&false));
+        assert!((route.lat.last().unwrap() * -111_000.0 - 40.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn road_ride_removes_only_the_race_barriers() {
+        let route = Arc::new(coast(&[(0., 0.), (180., 0.)]));
+        let world = World::new(route, None, 0.0);
+        assert!(!world.barriers().is_empty());
+        assert!(world.with_road_ride(true).barriers().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod junction_tests {
+    use super::*;
+    use crate::world::{Crossing, Dem, Road, RoadKind, World, TILE};
+    use std::sync::Arc;
+
+    #[test]
+    fn level_junctions_meet_the_ridden_profile_under_a_separate_bridge() {
+        let start = RawPoint { lat: 45.0, lon: 7.0, ele: Some(100.0) };
+        let end = RawPoint { lat: 45.0, lon: 7.006, ele: Some(100.0) };
+        let route = Arc::new(build_route_with_step("open road", &[start, end], 5.0).unwrap());
+        let geo = |x, z| {
+            let (lat, lon) = route.to_lat_lon(x, z);
+            [lat, lon]
+        };
+        let roads = vec![
+            Road { kind: RoadKind::Main, oneway: false, line: vec![geo(-235.0, 0.0), geo(0.0, 0.0), geo(235.0, 0.0)] },
+            Road { kind: RoadKind::Minor, oneway: false, line: vec![geo(0.0, 0.0), geo(0.0, 60.0)] },
+        ];
+        let crossings = vec![Crossing { kind: RoadKind::Main, tunnel: false, line: vec![geo(55.0, -55.0), geo(55.0, 55.0)] }];
+        let (zoom, keys) = Dem::plan(&route).unwrap();
+        let mut dem = Dem::new(zoom);
+        let pixels = [128_u8, 100, 0].repeat(TILE * TILE);
+        for key in keys {
+            assert!(dem.insert_rgb(key, &pixels, 3));
+        }
+        let scenery = Scenery { roads, crossings, ..Default::default() };
+        let world = World::with_map(route, Some(dem), 0.0, Some(&scenery), &[]).with_road_ride(true);
+        assert!(world.scene.overbridges.iter().any(|b| b.deck > 104.0));
+        let ground = world.chunk(0, 0);
+        assert!(ground.roads.positions.chunks_exact(3).any(|p| p[0].abs() < 3.0 && (2.5..5.5).contains(&p[2]) && (p[1] - 100.07).abs() < 0.12));
+        assert!(world.road().positions.chunks_exact(3).any(|p| (p[1] - 100.07).abs() < 0.01));
+    }
+}

@@ -894,6 +894,20 @@ fn route_road(route: &Route, beside: &Beside, kinds: &[Option<RoadKind>], mapped
     }
     // Off the mapped network: a dirt track, where the map is loaded and neither it nor the tags have a road.
     let off_map: Vec<bool> = (0..route.n).map(|i| covered[i] && kinds[i].is_none() && best[i].is_infinite()).collect();
+    for (from, to, missing) in super::surface::runs(&off_map) {
+        let length = (to - from) as f64 * route.step;
+        if !missing || from == 0 || to == route.n || length > 30.0 {
+            continue;
+        }
+        let before = from - 1;
+        if trails[before].is_some() || trails[to].is_some() || surfaces[before] != surfaces[to] || (widths[before] - widths[to]).abs() > 0.75 {
+            continue;
+        }
+        let (surface, width, centre_line) = (surfaces[before], widths[before], marked[before]);
+        surfaces[from..to].fill(surface);
+        widths[from..to].fill(width);
+        marked[from..to].fill(centre_line);
+    }
     for (from, to, off) in super::surface::runs(&off_map) {
         if off && (to - from) as f64 * route.step >= OFF_MAP_M {
             surfaces[from..to].fill(Surface::Dirt);

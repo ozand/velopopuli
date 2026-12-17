@@ -314,7 +314,10 @@ export interface FitnessOverview {
   weeks: { day: number; km: number; tss: number; hours: number }[]
 }
 
+export type Course = 'race' | 'road'
+
 export interface RideRequest {
+  course?: Course
   routeId: string
   workoutId?: string | null
   ghostIds?: string[]

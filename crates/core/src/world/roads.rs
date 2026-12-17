@@ -48,6 +48,7 @@ pub(super) struct Ground<'a> {
     pub trench: &'a [bool],
     /// For a point: the nearest point of the route's centre line, where the route is on the ground nearby.
     pub route: &'a dyn Fn((f64, f64)) -> Option<Kerb>,
+    pub road_ride: bool,
 }
 
 /// Keeps the part of a polygon where `inside` is not negative (Sutherland–Hodgman, one edge).
@@ -120,9 +121,10 @@ impl Ground<'_> {
                     // Where it runs into the route's side it is plain tarmac: the route has the lines.
                     let overlaps = kerb.d - strip.half < kerb.half && (heading.0 * kerb.heading.0 + heading.1 * kerb.heading.1).abs() >= ALONGSIDE;
                     let plain = slice.map(|p| [p[0], p[1], BLANK, BLANK]);
-                    if strip.casing && overlaps {
+                    let mouth = self.road_ride && kerb.d < kerb.half + strip.half + MOUTH;
+                    if strip.casing && (overlaps || mouth) {
                         // No edge line of its own where it merges with the route.
-                    } else if marked && overlaps {
+                    } else if marked && (overlaps || mouth) {
                         self.lay_beside(mesh, &plain, middle, heading, strip.half, &kerb, strip.kind.colour().map(|v| v.powf(2.2) as f32))
                     } else {
                         self.lay_beside(mesh, &slice, middle, heading, strip.half, &kerb, colour)
@@ -199,7 +201,9 @@ impl Ground<'_> {
                         // At a junction the road climbs off the verge to meet the route's tarmac, a touch proud of it.
                         if let Some(kerb) = shaped.then(|| (self.route)((x, z))).flatten() {
                             let edge = kerb.half;
-                            y += (kerb.level + ROAD_LIFT + 0.03 - y).max(0.0) * (1.0 - smoothstep(edge + 0.3, edge + RAMP, kerb.d));
+                            let correction = kerb.level + ROAD_LIFT + 0.03 - y;
+                            let correction = if self.road_ride { correction } else { correction.max(0.0) };
+                            y += correction * (1.0 - smoothstep(edge + 0.3, edge + RAMP, kerb.d));
                         }
                         ([x, y, z], normal, [p[2] as f32, p[3] as f32])
                     };

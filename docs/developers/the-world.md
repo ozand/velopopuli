@@ -66,6 +66,8 @@ The road ridden is a separate ribbon (`World::road` → `RoadMesh`) along the ro
 
 ### Matching the route to the map
 
+For a solo **Road ride**, the route first matches against nearby map segments using distance, heading and continuity through shared mapped nodes. Uncertain stretches keep their GPX geometry. The rebuilt route supplies the same profile to the rider and the road mesh. With a DEM, short elevation discrepancies at matched, open stretches are corrected before building the road and its approaches. Bridge decks and tunnel bores keep their distinct levels. Road ride blends the side roads into that profile and omits race barriers.
+
 [`scenery.rs`](../../crates/core/src/world/scenery.rs) works out which mapped road the route is on, sample by sample. A mapped way matches if it's within 6 m and runs the same way (direction cosine 0.94 or better) for at least 40 m. A match decides, for each sample:
 
 - **Surface** ([`surface.rs`](../../crates/core/src/world/surface.rs), `Surface::from_osm`): `surface=asphalt` and the like → tarmac; `concrete*` → concrete; `sett`, `cobblestone`, `paving_stones` and the like → cobbles; `gravel`, `fine_gravel`, `compacted` → gravel; `dirt`, `earth`, `ground`, `grass`, `mud` → dirt. With no tag, a track or path defaults to dirt or gravel and a road to tarmac. The route's own road tags come from Overpass: a 15 m strip round the route, sampled every 25 m, in stretches of 20 km.

@@ -12,6 +12,7 @@ mod height;
 mod landmarks;
 mod mesh;
 mod mvt;
+mod road_match;
 mod roads;
 mod scenery;
 mod structures;
@@ -21,13 +22,14 @@ mod venue;
 
 pub use barriers::{barrier_model, BANNER_COLOURS, FENCE as BARRIER_FENCE, LOOKS as BARRIER_LOOKS, SECTION_M as BARRIER_SECTION_M};
 pub use buildings::{overpass_query, parse_overpass, BuildingMesh, Buildings, Footprint};
-pub use dem::{align_dem, align_dem_with, Dem, TILE};
+pub use dem::{align_dem, align_dem_with, reconcile_road_profile, Dem, TILE};
 pub use fields::{parse_boundaries, Boundary, MappedBoundary};
 pub use fords::{FORD_DEPTH, FORD_MAX_SPEED, FORD_REACH, FORD_ROLLING};
 pub use height::{HeightField, Probe, BRIDGE, OPEN, TUNNEL};
 pub use landmarks::{landmarks, Landmark};
 pub use mesh::TriMesh;
 pub use mvt::{corridor_tiles, parse_building_tile, parse_tile, route_corridor, Label, MapTile, MAP_ZOOM};
+pub use road_match::match_road;
 pub use scenery::{route_structures, Area, AreaKind, Crossing, Deck, Overbridge, Road, RoadKind, Scene, Scenery, SceneryCounts, Waterway, WaterwayKind};
 pub use structures::Structures;
 pub use surface::{
@@ -120,6 +122,7 @@ pub struct World {
     pub buildings: Buildings,
     pub scene: Scene,
     tree_line: f64,
+    road_ride: bool,
     /// A velodrome round the route, when the route is a built-in track.
     pub venue: Option<Venue>,
 }
@@ -174,7 +177,7 @@ impl World {
         // Rough alpine tree line, falling with latitude.
         let tree_line = (3600.0 - route.lat0.abs() * 38.0).max(600.0);
         let field = HeightField::new(route.clone(), dem, dem_offset);
-        Self { route, field, buildings: Buildings::default(), scene: Scene::default(), tree_line, venue: None }
+        Self { route, field, buildings: Buildings::default(), scene: Scene::default(), tree_line, road_ride: false, venue: None }
     }
 
     /// A world with OpenStreetMap scenery (forests, water, bridges, tunnels) and buildings.
@@ -184,7 +187,12 @@ impl World {
         let scene = Scene::new(&route, scenery);
         let tree_line = (3600.0 - route.lat0.abs() * 38.0).max(600.0);
         let field = HeightField::with_kinds(route.clone(), dem, dem_offset, scene.kinds.clone());
-        Self { route, field, buildings: Buildings::default(), scene, tree_line, venue: None }.with_buildings(footprints)
+        Self { route, field, buildings: Buildings::default(), scene, tree_line, road_ride: false, venue: None }.with_buildings(footprints)
+    }
+
+    pub fn with_road_ride(mut self, road_ride: bool) -> Self {
+        self.road_ride = road_ride;
+        self
     }
 
     /// Makes the route a velodrome's track: banked, painted and as wide as the track, with its
@@ -418,7 +426,7 @@ impl World {
 
         // The rest of the road network.
         let beside_route = |p: (f64, f64)| scene.beside_route(&self.route, p);
-        let ground = roads::Ground { x0, z0, cell, m, pad, h: &h, normals: &mesh.normals, wet: &wet, trench: &trench, route: &beside_route };
+        let ground = roads::Ground { x0, z0, cell, m, pad, h: &h, normals: &mesh.normals, wet: &wet, trench: &trench, route: &beside_route, road_ride: self.road_ride };
         let mut laid = TriMesh::default();
         for strip in scene.roads_in(cx, cz) {
             ground.lay(&mut laid, strip);

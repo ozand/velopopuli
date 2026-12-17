@@ -20,7 +20,7 @@ use velopopuli_core::ride::{freewheel_grade, ClimbResult, LapResult, RideEngine,
 use velopopuli_core::segments::{Segment, SegmentSource};
 use velopopuli_core::types::{PersonalBest, Profile, RideSummary, Settings, TrainerMode};
 use velopopuli_core::workout::{Workout, WorkoutPos};
-use velopopuli_core::world::{align_dem_with, landmarks, route_structures, Landmark, SceneryCounts, World, WorldLayout, LAYOUT};
+use velopopuli_core::world::{align_dem_with, landmarks, match_road, reconcile_road_profile, route_structures, Landmark, SceneryCounts, World, WorldLayout, LAYOUT};
 
 use crate::checkpoint;
 use crate::devices::sim::DemoRider;
@@ -43,6 +43,14 @@ struct StoredRoute {
     gpx: String,
 }
 
+#[derive(serde::Deserialize, Serialize, Default, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum Course {
+    #[default]
+    Race,
+    Road,
+}
+
 /// What the rider chose before setting off.
 #[derive(serde::Deserialize, Serialize, Default, Clone)]
 #[serde(rename_all = "camelCase", default)]
@@ -57,6 +65,7 @@ pub struct RideRequest {
     pub laps: Option<u32>,
     /// Which way to ride the route. A velodrome's track and group rides go forward.
     pub direction: Direction,
+    pub course: Course,
     /// Carry on the ride in the checkpoint (whose own request is used instead of this one).
     #[serde(skip_serializing)]
     pub resume: bool,
@@ -258,8 +267,18 @@ impl Session {
             mapdata::load(http, store, route_id, &route, want_buildings, want_scenery)
         );
         // A route with no elevation of its own takes it from the terrain — except on bridges and in tunnels.
+        let course = req.course;
+        let matched = if course == Course::Road && !group_ride && velopopuli_core::velodrome::track_for(route_id).is_none() { map.scenery.as_ref().and_then(|s| match_road(&route, s)) } else { None };
+        let support = matched.map(|(rebuilt, support)| {
+            route = rebuilt;
+            support
+        });
         let structures = map.scenery.as_ref().map(|s| route_structures(&route, s)).unwrap_or_default();
+        let had_elevation = route.has_elevation;
         let dem_offset = dem.as_ref().map_or(0.0, |d| align_dem_with(&mut route, d, &structures));
+        if let (true, Some(dem), Some(support)) = (had_elevation, dem.as_ref(), support.as_deref()) {
+            reconcile_road_profile(&mut route, dem, dem_offset, support, &structures);
+        }
         let _ = app.emit("ride:loading", "Building the world…");
 
         let pb: Option<PersonalBest> = store.get(&format!("pb-{ride_key}"));
@@ -284,7 +303,7 @@ impl Session {
                     .collect();
                 world.with_buildings(&footprints)
             }
-            None => World::with_map(route.clone(), dem, dem_offset, map.scenery.as_ref(), &map.footprints),
+            None => World::with_map(route.clone(), dem, dem_offset, map.scenery.as_ref(), &map.footprints).with_road_ride(req.course == Course::Road),
         };
         // Automated check only: VP_SMOKE_SURFACE=<0–4> lays the whole route in one surface.
         if let Some(s) = std::env::var("VP_SMOKE_SURFACE")

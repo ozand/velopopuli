@@ -1180,6 +1180,7 @@ pub struct SmokeConfig {
     resume: bool,
     /// Ride the route this way: `reverse` or `outAndBack` (VP_SMOKE_DIRECTION).
     direction: Option<String>,
+    course: Option<String>,
 }
 
 /// Automated check only: saves window frame `index` as `<name>.frames/NNNN.png`, for demo clips.
@@ -1217,6 +1218,7 @@ pub fn smoke_config() -> Option<SmokeConfig> {
         overlay: std::env::var_os("VP_SMOKE_OVERLAY").is_some(),
         resume: std::env::var_os("VP_SMOKE_RESUME").is_some(),
         direction: std::env::var("VP_SMOKE_DIRECTION").ok(),
+        course: std::env::var("VP_SMOKE_COURSE").ok(),
     })
 }
 

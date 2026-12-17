@@ -158,7 +158,7 @@ pub fn parse_gpx_track_times(text: &str) -> Result<Vec<(f64, f64, f64)>, String>
     Ok(points)
 }
 
-fn box_smooth(src: &[f32], radius: usize, wrap: bool) -> Vec<f32> {
+pub(crate) fn box_smooth(src: &[f32], radius: usize, wrap: bool) -> Vec<f32> {
     let n = src.len();
     if wrap && n > 2 * radius + 1 {
         // A closed loop: the window runs on past the finish into the start.
@@ -241,7 +241,9 @@ impl Route {
         let radius = ((smooth_m / step).round() as usize).max(1);
         // On a loop the start and finish are the same place and must end up at the same height.
         self.closed = (self.x[0] - self.x[n - 1]).hypot(self.z[0] - self.z[n - 1]) < 15.0 && (self.ele[0] - self.ele[n - 1]).abs() < 5.0;
-        self.ele = box_smooth(&box_smooth(&self.ele, radius, self.closed), radius, self.closed);
+        if smooth_m > 0.0 {
+            self.ele = box_smooth(&box_smooth(&self.ele, radius, self.closed), radius, self.closed);
+        }
         let k = ((10.0 / step).round() as usize).max(1);
         let (mut ascent, mut descent) = (0.0f64, 0.0f64);
         let (mut min, mut max) = (f64::INFINITY, f64::NEG_INFINITY);
