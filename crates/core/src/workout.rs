@@ -4,6 +4,9 @@
 
 use serde::{Deserialize, Serialize};
 
+mod zwo;
+pub use zwo::encode_zwo;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum StepKind {

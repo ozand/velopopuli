@@ -1,4 +1,4 @@
-use std::fs::{self, File, OpenOptions};
+use std::fs::File;
 
 use serde::{Deserialize, Serialize};
 use velopopuli_core::types::{Profile, RideSummary};
@@ -29,12 +29,19 @@ fn apply_delete(store: &Store, pending: PendingDelete, mut rides: Vec<RideSummar
 
 /// Serializes history access across app instances, then repairs interrupted writes.
 pub fn lock(store: &Store) -> Result<File, String> {
-    let data = store.dir().join("data");
-    fs::create_dir_all(&data).map_err(|e| e.to_string())?;
-    let lock = OpenOptions::new().write(true).create(true).truncate(false).open(data.join(".ride-history.lock")).map_err(|e| e.to_string())?;
-    lock.lock().map_err(|e| format!("Could not lock ride history: {e}"))?;
+    let lock = store.lock("ride-history")?;
     recover_delete(store)?;
     Ok(lock)
+}
+
+/// Reads the history as it will appear after any already requested deletion.
+pub fn read_rides(store: &Store) -> Result<Vec<RideSummary>, String> {
+    let _lock = store.lock("ride-history")?;
+    let mut rides: Vec<RideSummary> = store.read("rides")?.unwrap_or_default();
+    if let Some(pending) = store.read::<PendingDelete>(PENDING_DELETE)? {
+        rides.retain(|ride| ride.id != pending.id);
+    }
+    Ok(rides)
 }
 
 fn recover_delete(store: &Store) -> Result<(), String> {
@@ -68,6 +75,7 @@ pub fn delete(store: &Store, id: &str) -> Result<History, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::OpenOptions;
     use std::sync::Arc;
     use velopopuli_core::gpx::demo_route;
     use velopopuli_core::ride::{RideEngine, RideInput};
@@ -92,6 +100,13 @@ mod tests {
         lifetime.total_distance += 5000.0 + ride.distance_m;
         lifetime.total_ascent += 100.0 + ride.ascent_m;
         store.set("profile", &lifetime).unwrap();
+
+        // A second process can see a pending deletion without replaying it.
+        store.set(PENDING_DELETE, &PendingDelete { id: ride.id.clone(), profile: lifetime.clone() }).unwrap();
+        assert_eq!(read_rides(&store).unwrap().len(), 1);
+        assert_eq!(store.get::<Vec<RideSummary>>("rides").unwrap().len(), 3);
+        assert!(store.get::<PendingDelete>(PENDING_DELETE).is_some());
+        store.del(PENDING_DELETE).unwrap();
 
         let deleted = delete(&store, &ride.id).unwrap();
         assert_eq!(deleted.rides.len(), 1);

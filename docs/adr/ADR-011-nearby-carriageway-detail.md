@@ -1,4 +1,4 @@
-# ADR-010: Apply OSM carriageway detail to nearby road strips
+# ADR-011: Apply OSM carriageway detail to nearby road strips
 
 **Status**: Proposed
 **Date**: 2026-12-17

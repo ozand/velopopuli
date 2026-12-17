@@ -11,4 +11,5 @@
 | [ADR-007](ADR-007-water-crossing-surfaces.md) Keep water crossings independent of road surfaces | Proposed |
 | [ADR-008](ADR-008-urban-road-detail.md) Keep urban street detail separate from route geometry | Proposed |
 | [ADR-009](ADR-009-shortbread-water-layers.md) Decode signed waterline layers in Shortbread | Proposed |
-| [ADR-010](ADR-010-nearby-carriageway-detail.md) Apply OSM carriageway detail to nearby road strips | Proposed |
+| [ADR-010](ADR-010-desktop-stdio-mcp.md) Serve workout MCP over desktop stdio | Proposed |
+| [ADR-011](ADR-011-nearby-carriageway-detail.md) Apply OSM carriageway detail to nearby road strips | Proposed |

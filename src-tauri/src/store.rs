@@ -1,6 +1,6 @@
 //! The app's data folder: small JSON documents plus recorded activity files.
 
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 
 use serde::de::DeserializeOwned;
@@ -52,6 +52,15 @@ impl Store {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
             _ => Ok(()),
         }
+    }
+
+    /// Locks one group of records across app processes until the handle is dropped.
+    pub fn lock(&self, name: &str) -> Result<File, String> {
+        let path = self.file(name)?.with_file_name(format!(".{name}.lock"));
+        fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
+        let lock = OpenOptions::new().write(true).create(true).truncate(false).open(path).map_err(|e| e.to_string())?;
+        lock.lock().map_err(|e| format!("Could not lock {name}: {e}"))?;
+        Ok(lock)
     }
 
     pub fn dir(&self) -> &Path {

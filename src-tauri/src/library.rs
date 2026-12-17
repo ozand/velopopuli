@@ -8,7 +8,7 @@ use velopopuli_core::gpx::Route;
 use velopopuli_core::ride::GhostTrace;
 use velopopuli_core::segments::{ghost_trace, Segment};
 use velopopuli_core::types::{Goal, RideSummary};
-use velopopuli_core::workout::{builtin_workouts, parse_erg, parse_zwo, Workout};
+use velopopuli_core::workout::{builtin_workouts, encode_zwo, parse_erg, parse_zwo, Step, StepKind, Workout};
 
 use crate::store::Store;
 
@@ -18,12 +18,12 @@ use crate::store::Store;
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkoutMeta {
-    id: String,
-    name: String,
+    pub(crate) id: String,
+    pub(crate) name: String,
     description: String,
-    duration_s: f64,
-    stress: f64,
-    built_in: bool,
+    pub(crate) duration_s: f64,
+    pub(crate) stress: f64,
+    pub(crate) built_in: bool,
     /// `[seconds, fraction of FTP]` corner points, for the little profile picture.
     shape: Vec<[f64; 2]>,
 }
@@ -44,18 +44,49 @@ fn meta(w: &Workout, built_in: bool) -> WorkoutMeta {
     WorkoutMeta { id: w.id.clone(), name: w.name.clone(), description: w.description.clone(), duration_s: w.duration(), stress: w.stress(), built_in, shape }
 }
 
-pub fn list_workouts(store: &Store) -> Vec<WorkoutMeta> {
-    let ids: Vec<String> = store.get("workouts").unwrap_or_default();
+pub fn list_workouts(store: &Store) -> Result<Vec<WorkoutMeta>, String> {
+    let _lock = store.lock("workouts")?;
+    let ids: Vec<String> = store.read("workouts")?.unwrap_or_default();
     let mine = ids.iter().filter_map(|id| store.get::<Workout>(&format!("workout-{id}"))).map(|w| meta(&w, false));
-    mine.chain(builtin_workouts().iter().map(|w| meta(w, true))).collect()
+    Ok(mine.chain(builtin_workouts().iter().map(|w| meta(w, true))).collect())
 }
 
 pub fn load_workout(store: &Store, id: &str) -> Option<Workout> {
     builtin_workouts().into_iter().find(|w| w.id == id).or_else(|| store.get(&format!("workout-{id}")))
 }
 
+pub fn create_workout(store: &Store, name: String, description: String, steps: Vec<Step>) -> Result<String, String> {
+    let name = name.trim().to_owned();
+    let description = description.trim().to_owned();
+    if name.is_empty() || name.chars().count() > 120 || description.chars().count() > 2000 {
+        return Err("Use a workout name of 1–120 characters and a description of at most 2,000 characters.".into());
+    }
+    if steps.is_empty() || steps.len() > 1024 {
+        return Err("A workout needs 1–1,024 steps.".into());
+    }
+    for (index, step) in steps.iter().enumerate() {
+        let valid_power = match step.kind {
+            StepKind::Power => (0.0..=10.0).contains(&step.from) && (0.0..=10.0).contains(&step.to),
+            StepKind::Free | StepKind::Max => step.from == 0.0 && step.to == 0.0,
+        };
+        if !step.duration_s.is_finite() || step.duration_s <= 0.0 || !valid_power || step.cadence.is_some_and(|rpm| !(1.0..=250.0).contains(&rpm)) {
+            return Err(format!("Step {} has an invalid duration, power target or cadence.", index + 1));
+        }
+    }
+    if steps.iter().map(|step| step.duration_s).sum::<f64>() > 7.0 * 24.0 * 3600.0 {
+        return Err("Total workout duration must be seven days or less.".into());
+    }
+
+    let workout = Workout { id: uuid::Uuid::new_v4().simple().to_string(), name, description, steps, cues: Vec::new() };
+    encode_zwo(&workout)?;
+    let _lock = store.lock("workouts")?;
+    persist_workout(store, &workout)?;
+    Ok(workout.id)
+}
+
 /// Reads a .zwo, .erg or .mrc file and adds it to the library.
 pub fn import_workout(store: &Store, file_name: &str, text: &str, ftp: f64) -> Result<String, String> {
+    let _lock = store.lock("workouts")?;
     add_workout(store, file_name, text, ftp).map(|(_, name)| name)
 }
 
@@ -73,9 +104,10 @@ pub fn workout_from(store: &Store, source: &str) -> Option<String> {
 /// Adds a workout from a connector. Adding the same one again replaces it, so a workout
 /// changed on the service can be fetched again.
 pub fn import_workout_from(store: &Store, source: &str, file_name: &str, text: &str, ftp: f64) -> Result<String, String> {
+    let _lock = store.lock("workouts")?;
     let (id, name) = add_workout(store, file_name, text, ftp)?;
     if let Some(old) = workout_from(store, source) {
-        delete_workout(store, &old)?;
+        remove_workout(store, &old)?;
     }
     let mut sources: std::collections::BTreeMap<String, String> = store.get(WORKOUT_SOURCES).unwrap_or_default();
     sources.insert(source.to_string(), id);
@@ -89,18 +121,64 @@ fn add_workout(store: &Store, file_name: &str, text: &str, ftp: f64) -> Result<(
     let lower = file_name.to_ascii_lowercase();
     let stem = file_name.rsplit_once('.').map_or(file_name, |(s, _)| s);
     let workout = if lower.ends_with(".zwo") { parse_zwo(text, &id)? } else { parse_erg(text, &id, stem, ftp)? };
-    store.set(&format!("workout-{id}"), &workout)?;
-    let mut ids: Vec<String> = store.get("workouts").unwrap_or_default();
-    ids.insert(0, id.clone());
-    store.set("workouts", &ids)?;
+    persist_workout(store, &workout)?;
     Ok((id, workout.name))
 }
 
+// The caller holds the workout lock while updating the record and index.
+fn persist_workout(store: &Store, workout: &Workout) -> Result<(), String> {
+    let mut ids: Vec<String> = store.read("workouts")?.unwrap_or_default();
+    let key = format!("workout-{}", workout.id);
+    store.set(&key, workout)?;
+    ids.insert(0, workout.id.clone());
+    if let Err(error) = store.set("workouts", &ids) {
+        let _ = store.del(&key);
+        return Err(error);
+    }
+    Ok(())
+}
+
 pub fn delete_workout(store: &Store, id: &str) -> Result<(), String> {
-    let mut ids: Vec<String> = store.get("workouts").unwrap_or_default();
+    let _lock = store.lock("workouts")?;
+    remove_workout(store, id)
+}
+
+fn remove_workout(store: &Store, id: &str) -> Result<(), String> {
+    let mut ids: Vec<String> = store.read("workouts")?.unwrap_or_default();
     ids.retain(|i| i != id);
     store.set("workouts", &ids)?;
     store.del(&format!("workout-{id}"))
+}
+
+#[cfg(test)]
+mod workout_tests {
+    use super::*;
+
+    #[test]
+    fn invalid_input_and_concurrent_writers_preserve_workouts() {
+        let dir = std::env::temp_dir().join(format!("vp-workouts-{}", uuid::Uuid::new_v4().simple()));
+        let store = Store::new(dir.clone());
+        let step = Step { kind: StepKind::Power, duration_s: 120.0, from: 0.6, to: 0.9, cadence: Some(95.0) };
+        let invalid = Step { duration_s: 0.0, ..step.clone() };
+        assert!(create_workout(&store, "Invalid".into(), String::new(), vec![invalid]).is_err());
+        assert!(!dir.exists());
+
+        let two = std::sync::Barrier::new(2);
+        let first = std::thread::scope(|threads| {
+            let mcp_writer = threads.spawn(|| {
+                two.wait();
+                create_workout(&Store::new(dir.clone()), "Tempo".into(), String::new(), vec![step.clone()]).unwrap()
+            });
+            two.wait();
+            let manual = "<workout_file><name>Tempo</name><workout><SteadyState Duration=\"60\" Power=\"0.7\"/></workout></workout_file>";
+            assert_eq!(import_workout(&store, "tempo.zwo", manual, 200.0).unwrap(), "Tempo");
+            mcp_writer.join().unwrap()
+        });
+        let reopened = Store::new(dir.clone());
+        assert_eq!(list_workouts(&reopened).unwrap().iter().filter(|w| !w.built_in && w.name == "Tempo").count(), 2);
+        assert_eq!(load_workout(&reopened, &first).unwrap().steps, vec![step]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 // ── Ghosts ─────────────────────────────────────────────────────────────────
