@@ -128,6 +128,7 @@ export const api = {
     list: () => invoke<WorkoutMeta[]>('workouts_list'),
     importDialog: () => invoke<{ added: string[]; problems: string[] }>('workouts_import_dialog'),
     importText: (name: string, text: string) => invoke<string>('workout_import_text', { name, text }),
+    exportZwo: (id: string) => invoke<void>('workout_export_zwo', { id }),
     remove: (id: string) => invoke<void>('workout_delete', { id })
   },
   ghosts: {

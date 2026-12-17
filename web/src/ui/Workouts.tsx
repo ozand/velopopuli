@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { errorText } from '../bridge'
 import { fmtTime, zoneColor } from '../core/fmt'
 import { api, useSettings } from '../state'
@@ -101,14 +101,39 @@ export function Workouts(): React.JSX.Element {
   const [list, setList] = useState<WorkoutMeta[]>([])
   const [error, setError] = useState('')
   const [planners, setPlanners] = useState<ConnectorEntry[]>([])
-  const refresh = (): void => void api.workouts.list().then(setList)
-  useEffect(refresh, [])
+  const [exporting, setExporting] = useState('')
+  const refresh = useCallback((): void => {
+    void api.workouts.list().then(
+      (workouts) => setList((current) => (current.length === workouts.length && current.every((w, index) => w.id === workouts[index].id) ? current : workouts)),
+      (err) => setError(errorText(err))
+    )
+  }, [])
+  useEffect(() => {
+    refresh()
+    // A configured MCP client can add workouts while this screen is open.
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') refresh()
+    }, 2500)
+    return () => window.clearInterval(timer)
+  }, [refresh])
   useEffect(() => {
     api.connectors.list().then(
       (all) => setPlanners(all.filter((c) => c.plansWorkouts && c.status.connected)),
       () => setPlanners([])
     )
   }, [])
+
+  const exportWorkout = async (id: string): Promise<void> => {
+    setExporting(id)
+    setError('')
+    try {
+      await api.workouts.exportZwo(id)
+    } catch (err) {
+      setError(errorText(err))
+    } finally {
+      setExporting('')
+    }
+  }
 
   const importFiles = async (): Promise<void> => {
     try {
@@ -164,6 +189,9 @@ export function Workouts(): React.JSX.Element {
               {w.builtIn && <span>built in</span>}
             </div>
             <p className="muted small">{w.description}</p>
+            <button className="ghost" disabled={exporting !== ''} onClick={() => void exportWorkout(w.id)}>
+              {exporting === w.id ? 'Exporting…' : 'Export .zwo'}
+            </button>
             {!w.builtIn && (
               <button className="ghost" onClick={() => confirm(`Delete “${w.name}”?`) && void api.workouts.remove(w.id).then(refresh)}>
                 Delete
