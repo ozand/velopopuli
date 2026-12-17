@@ -268,6 +268,11 @@ impl World {
 
     /// Visual lateral offset in metres, positive to the rider's right.
     pub fn rider_offset(&self, sample: usize) -> f64 {
+        let measured = self.route.roadside_offsets.get(sample).copied().unwrap_or_default();
+        if measured != 0.0 && self.road_follows_map(sample) {
+            let limit = (self.pavement_half(sample) - 1.0).max(0.0);
+            return measured.clamp(-limit, limit);
+        }
         let base = self.scene.rider_offsets.get(sample).copied().unwrap_or(0.0);
         let offset = if base == 0.0 { 0.0 } else { base * self.pavement_half(sample) / self.half_width(sample) };
         if self.left_traffic {
