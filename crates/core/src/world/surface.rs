@@ -8,6 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::fields::{mapped_boundary, MappedBoundary};
 use crate::gpx::Route;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -177,7 +178,7 @@ pub struct MappedWay {
 
 /// Version of what `MappedWay` holds, and of the boundaries asked for with them; caches from
 /// older versions are fetched again.
-pub const WAY_TAGS: u32 = 4;
+pub const WAY_TAGS: u32 = 5;
 
 /// Usual carriageway width in metres for an OpenStreetMap `highway` class.
 pub fn highway_width(highway: &str) -> Option<f64> {
@@ -239,12 +240,18 @@ pub fn way_query(route: &Route, from: usize, to: usize, radius_m: f64, spacing_m
     let mut line: Vec<String> = (from..to).step_by(stride).map(|i| format!("{:.5},{:.5}", route.lat[i], route.lon[i])).collect();
     line.push(format!("{:.5},{:.5}", route.lat[to - 1], route.lon[to - 1]));
     let line = line.join(",");
-    format!("[out:json][timeout:25];(way[\"highway\"](around:{radius_m:.0},{line});way[\"barrier\"~\"^(hedge|hedge_bank|wall|fence)$\"](around:{BOUNDARY_RADIUS_M:.0},{line}););out tags geom;")
+    format!("[out:json][timeout:25];(way[\"highway\"](around:{radius_m:.0},{line});nw[\"ford\"][\"ford\"!=\"no\"](around:{radius_m:.0},{line});way[\"barrier\"~\"^(hedge|hedge_bank|wall|fence)$\"](around:{BOUNDARY_RADIUS_M:.0},{line}););out tags geom;")
 }
 
 #[derive(Deserialize)]
 pub(super) struct Reply {
     pub elements: Vec<Element>,
+}
+
+impl Reply {
+    pub(super) fn parse(json: &str) -> Result<Self, String> {
+        serde_json::from_str(json).map_err(|e| format!("Unexpected reply from the OpenStreetMap server: {e}"))
+    }
 }
 
 #[derive(Deserialize)]
@@ -253,6 +260,8 @@ pub(super) struct Element {
     pub tags: std::collections::HashMap<String, String>,
     #[serde(default)]
     pub geometry: Vec<Point>,
+    pub lat: Option<f64>,
+    pub lon: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -263,23 +272,54 @@ pub(super) struct Point {
 
 /// Roads and their tags from an Overpass reply produced with `out tags geom`.
 pub fn parse_ways(json: &str) -> Result<Vec<MappedWay>, String> {
-    let reply: Reply = serde_json::from_str(json).map_err(|e| format!("Unexpected reply from the OpenStreetMap server: {e}"))?;
-    Ok(reply
-        .elements
-        .into_iter()
-        .filter(|e| e.geometry.len() >= 2)
-        .filter_map(|e| {
-            let tag = |k: &str| e.tags.get(k).map(String::as_str);
-            Some(MappedWay {
-                highway: tag("highway")?.to_string(),
-                surface: tag("surface").and_then(Surface::from_osm),
-                width: tagged_width(tag("width").or(tag("est_width")), tag("lanes")),
-                mtb: mtb_grade(tag("mtb:scale"), tag("mtb:scale:imba")),
-                hiking: hiking_grade(tag("sac_scale")).or((tag("highway") == Some("steps")).then_some(STEPS_GRADE)),
-                line: e.geometry.iter().map(|p| [p.lat, p.lon]).collect(),
-            })
-        })
-        .collect())
+    Ok(Reply::parse(json)?.elements.iter().filter_map(mapped_way).collect())
+}
+
+#[derive(Default)]
+pub struct WayDetails {
+    pub roads: Vec<MappedWay>,
+    pub boundaries: Vec<MappedBoundary>,
+    pub fords: Vec<[f64; 2]>,
+}
+
+/// The connected road, field boundary and ford layers returned by [`way_query`].
+pub fn parse_way_details(json: &str) -> Result<WayDetails, String> {
+    let mut details = WayDetails::default();
+    for element in Reply::parse(json)?.elements {
+        details.roads.extend(mapped_way(&element));
+        details.boundaries.extend(mapped_boundary(&element));
+        details.fords.extend(mapped_ford(&element));
+    }
+    Ok(details)
+}
+
+fn mapped_way(e: &Element) -> Option<MappedWay> {
+    if e.geometry.len() < 2 {
+        return None;
+    }
+    let tag = |k: &str| e.tags.get(k).map(String::as_str);
+    Some(MappedWay {
+        highway: tag("highway")?.to_string(),
+        surface: tag("surface").and_then(Surface::from_osm),
+        width: tagged_width(tag("width").or(tag("est_width")), tag("lanes")),
+        mtb: mtb_grade(tag("mtb:scale"), tag("mtb:scale:imba")),
+        hiking: hiking_grade(tag("sac_scale")).or((tag("highway") == Some("steps")).then_some(STEPS_GRADE)),
+        line: e.geometry.iter().map(|p| [p.lat, p.lon]).collect(),
+    })
+}
+
+/// Mapped fords are points or short ways. Treat a way as one crossing at its middle.
+fn mapped_ford(e: &Element) -> Option<[f64; 2]> {
+    if e.tags.get("ford").is_none_or(|tag| tag == "no") {
+        return None;
+    }
+    if let Some((lat, lon)) = e.lat.zip(e.lon) {
+        return Some([lat, lon]);
+    }
+    let middle = e.geometry.len() / 2;
+    let a = e.geometry.get(middle)?;
+    let b = &e.geometry[e.geometry.len().saturating_sub(1) / 2];
+    Some([(a.lat + b.lat) / 2.0, (a.lon + b.lon) / 2.0])
 }
 
 /// Evens out a width per sample: a median over `window` samples drops stray values, then a

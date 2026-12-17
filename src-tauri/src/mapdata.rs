@@ -15,8 +15,7 @@ use futures::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use velopopuli_core::gpx::Route;
 use velopopuli_core::world::{
-    corridor_tiles, overpass_query, parse_boundaries, parse_overpass, parse_tile, parse_ways, route_corridor, way_query, Footprint, MapTile, MappedBoundary, MappedWay, RoadKind, Scenery, MAP_ZOOM,
-    WAY_TAGS,
+    corridor_tiles, overpass_query, parse_overpass, parse_tile, parse_way_details, route_corridor, way_query, Footprint, MapTile, RoadKind, Scenery, WayDetails, MAP_ZOOM, WAY_TAGS,
 };
 
 use crate::now_ms;
@@ -105,17 +104,14 @@ async fn overpass_request(http: &reqwest::Client, endpoint: &'static str, query:
     Ok((parse_overpass(&text)?, endpoint))
 }
 
-/// The roads in an Overpass reply, and the hedges, walls and fences.
-type Ways = (Vec<MappedWay>, Vec<MappedBoundary>);
-
-async fn way_request(http: &reqwest::Client, endpoint: &'static str, query: &str) -> Result<(Ways, &'static str), String> {
+async fn way_request(http: &reqwest::Client, endpoint: &'static str, query: &str) -> Result<(WayDetails, &'static str), String> {
     let (text, endpoint) = overpass_text(http, endpoint, query).await?;
-    Ok(((parse_ways(&text)?, parse_boundaries(&text)?), endpoint))
+    Ok((parse_way_details(&text)?, endpoint))
 }
 
 /// The roads the route follows with their surface and width tags, from the Overpass API (the tiles don't carry
 /// them), and the field boundaries near it.
-async fn ways_from_overpass(http: &reqwest::Client, route: &Route) -> Result<Ways, String> {
+async fn ways_from_overpass(http: &reqwest::Client, route: &Route) -> Result<WayDetails, String> {
     if std::env::var_os("VP_SKIP_OVERPASS").is_some() {
         return Err("skipped by VP_SKIP_OVERPASS".into());
     }
@@ -125,9 +121,10 @@ async fn ways_from_overpass(http: &reqwest::Client, route: &Route) -> Result<Way
     let ((mut all, server), _) = tokio::time::timeout(OVERPASS_FIRST_ANSWER, race).await.map_err(|_| "no Overpass server answered in time".to_string())??;
     let rest = async {
         for query in &stretches[1..] {
-            let (ways, boundaries) = way_request(http, server, query).await?.0;
-            all.0.extend(ways);
-            all.1.extend(boundaries);
+            let next = way_request(http, server, query).await?.0;
+            all.roads.extend(next.roads);
+            all.boundaries.extend(next.boundaries);
+            all.fords.extend(next.fords);
         }
         Ok::<_, String>(all)
     };
@@ -278,10 +275,11 @@ pub async fn load(http: &reqwest::Client, store: &Store, route_id: &str, route: 
         }
     };
     match (surfaces, scenery.as_mut()) {
-        (Some(Ok((ways, boundaries))), Some(s)) => {
-            crate::diag::event("map", format!("road tags: {} mapped ways along the route, {} hedges, walls and fences near it", ways.len(), boundaries.len()));
-            s.ways = ways;
-            s.boundaries = boundaries;
+        (Some(Ok(ways)), Some(s)) => {
+            crate::diag::event("map", format!("road tags: {} mapped ways, {} field boundaries, {} fords", ways.roads.len(), ways.boundaries.len(), ways.fords.len()));
+            s.ways = ways.roads;
+            s.boundaries = ways.boundaries;
+            s.mapped_fords = ways.fords;
             s.way_tags = WAY_TAGS;
             save(s);
         }

@@ -1353,8 +1353,8 @@ mod vector_tiles {
 mod scenery {
     use super::*;
     use velopopuli_core::world::{
-        barrier_model, corridor_tiles, highway_marked, highway_width, hiking_grade, is_trail, mtb_grade, parse_boundaries, parse_ways, surface_runs, tagged_width, way_query, Area, AreaKind, Boundary,
-        Crossing, GridMesh, MappedBoundary, MappedWay, Road, RoadKind, Scenery, Surface, Waterway, WaterwayKind, BRIDGE, OPEN, ROAD_SECTION, TUNNEL, UNMARKED, WAY_TAGS,
+        barrier_model, corridor_tiles, highway_marked, highway_width, hiking_grade, is_trail, mtb_grade, parse_boundaries, parse_way_details, parse_ways, surface_runs, tagged_width, way_query, Area,
+        AreaKind, Boundary, Crossing, GridMesh, MappedBoundary, MappedWay, Road, RoadKind, Scenery, Surface, Waterway, WaterwayKind, BRIDGE, OPEN, ROAD_SECTION, TUNNEL, UNMARKED, WAY_TAGS,
     };
 
     /// Terrain tiles at a constant height, covering the route.
@@ -1450,6 +1450,7 @@ mod scenery {
                 MappedWay { highway: "primary".into(), surface: None, width: Some(9.0), mtb: None, hiking: None, line: geo(&route, &[(0.0, 2000.0), (0.0, 2400.0)]) },
             ],
             boundaries: Vec::new(),
+            mapped_fords: Vec::new(),
             way_tags: WAY_TAGS,
         };
         let dem = level_ground(&route, 100.0);
@@ -1665,6 +1666,73 @@ mod scenery {
         // A road over the same stream keeps its culvert.
         let road = World::with_map(route.clone(), Some(level_ground(&route, 100.0)), 0.0, Some(&scenery(false)), &[]);
         assert!(road.fords().is_empty());
+    }
+
+    #[test]
+    fn paved_water_crossings_keep_the_road_surface() {
+        let route = Arc::new(build_route("paved crossings", &straight(3000.0, |_| Some(100.0))).unwrap());
+        let main = |from, to| Road { kind: RoadKind::Main, oneway: false, line: geo(&route, &[(0.0, from), (0.0, to)]) };
+        let mut scenery = Scenery {
+            tiles: corridor_tiles(&route, 500.0).into_iter().map(|(x, y)| [x, y]).collect(),
+            roads: vec![main(0.0, 900.0), main(1100.0, 3000.0)],
+            waterways: vec![
+                Waterway { kind: WaterwayKind::River, line: geo(&route, &[(-80.0, 1000.0), (80.0, 1000.0)]) },
+                Waterway { kind: WaterwayKind::Stream, line: geo(&route, &[(-80.0, 1600.0), (80.0, 1600.0)]) },
+            ],
+            crossings: vec![Crossing { tunnel: false, kind: RoadKind::Main, line: geo(&route, &[(0.0, 900.0), (0.0, 1100.0)]) }],
+            ..Default::default()
+        };
+        let world = World::with_map(route.clone(), Some(level_ground(&route, 96.0)), 0.0, Some(&scenery), &[]);
+        let bridge = (1000.0 / route.step) as usize;
+        let culvert = (1600.0 / route.step) as usize;
+        let mesh = world.road();
+        let road_y = |i: usize| mesh.positions[(i * ROAD_SECTION + 2) * 3 + 1] as f64;
+
+        assert_eq!(world.field.kinds()[bridge], BRIDGE);
+        assert!(world.structures().lit.vertices() > 0);
+        let chunk = world.chunk(0, (z(1000.0) / CHUNK).floor() as i32);
+        let water_under_deck: Vec<_> = chunk.water.chunks(3).filter(|p| p[0].abs() < 3.0 && (p[2] as f64 - z(1000.0)).abs() < 6.0).collect();
+        assert!(!water_under_deck.is_empty());
+        assert!(water_under_deck.iter().all(|p| (p[1] as f64) < road_y(bridge)));
+
+        assert_eq!(world.field.kinds()[culvert], OPEN);
+        assert!(world.fords().is_empty());
+        for i in bridge - 28..=culvert + 4 {
+            assert_eq!(world.scene.surfaces[i], Surface::Asphalt, "sample {i}");
+            assert_eq!(mesh.looks[i], Surface::Asphalt as u8, "sample {i}");
+            assert!(close(world.half_width(i), world.half_width(bridge - 28), 0.05), "sample {i}");
+            assert!(close(road_y(i), road_y(bridge - 28), 1e-3), "sample {i}");
+        }
+
+        // Even a ford mark next to this paved road cannot turn the road into a trail.
+        scenery.mapped_fords = geo(&route, &[(1.0, 1600.0)]);
+        let paved = World::with_map(route, None, 0.0, Some(&scenery), &[]);
+        assert!(paved.fords().is_empty());
+    }
+
+    #[test]
+    fn mapped_ford_nodes_and_ways_are_used_on_trails() {
+        let route = Arc::new(build_route("mapped fords", &straight(3000.0, |_| Some(100.0))).unwrap());
+        let locations = geo(&route, &[(0.0, 1000.0), (0.0, 1995.0), (0.0, 2005.0), (0.0, 2500.0)]);
+        let point = |i: usize| serde_json::json!({"lat":locations[i][0], "lon":locations[i][1]});
+        let fixture = serde_json::json!({"elements": [
+            {"type":"node", "tags":{"ford":"yes"}, "lat":locations[0][0], "lon":locations[0][1]},
+            {"type":"way", "tags":{"highway":"path", "ford":"stepping_stones"}, "geometry":[point(1), point(2)]},
+            {"type":"node", "tags":{"ford":"no"}, "lat":locations[3][0], "lon":locations[3][1]}
+        ]});
+        let mapped_fords = parse_way_details(&fixture.to_string()).unwrap().fords;
+        assert_eq!(mapped_fords.len(), 2);
+        let scenery = Scenery { roads: vec![Road { kind: RoadKind::Path, oneway: false, line: geo(&route, &[(0.0, 0.0), (0.0, 3000.0)]) }], mapped_fords, ..Default::default() };
+        let world = World::with_map(route.clone(), None, 0.0, Some(&scenery), &[]);
+        let mesh = world.road();
+        assert_eq!(world.fords().len(), 2);
+        for (&sample, distance) in world.fords().iter().zip([1000.0, 2000.0]) {
+            assert!(close(sample as f64 * route.step, distance, route.step));
+            assert_eq!(world.dip(sample), velopopuli_core::world::FORD_DEPTH);
+            assert_eq!(mesh.looks[sample], velopopuli_core::world::FORD);
+        }
+        let query = way_query(&route, 0, route.n, 12.0, 40.0);
+        assert!(query.contains("nw[\"ford\"][\"ford\"!=\"no\"](around:12,"));
     }
 
     #[test]
@@ -2174,6 +2242,7 @@ mod scenery {
             labels: Vec::new(),
             ways: Vec::new(),
             boundaries: Vec::new(),
+            mapped_fords: Vec::new(),
             way_tags: WAY_TAGS,
         };
         let world = World::with_map(route.clone(), Some(dem), offset, Some(&scenery), &[]);

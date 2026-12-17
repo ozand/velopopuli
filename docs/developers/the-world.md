@@ -20,7 +20,7 @@ Map data is cached per route in the store (see [Data and diagnostics](data-and-d
 - `buildings-<route id>`: footprints, refreshed after 180 days. If only outlines came back (no Overpass detail), they're refreshed after 14 days.
 - `scenery-<route id>`: everything else, refreshed after 180 days.
 
-Each cache carries a format number: `FORMAT` (buildings, now 2) and `SCENERY_FORMAT` (now 4) in `mapdata.rs`. **Bump the number whenever the parsed shape or its meaning changes**, and old caches are dropped and fetched again. The route's own road tags have their own number, `WAY_TAGS` (now 4, in `world/surface.rs`). When it's out of date, only those tags are fetched again, at most once a day, without throwing away the rest.
+Each cache carries a format number: `FORMAT` (buildings, now 2) and `SCENERY_FORMAT` (now 4) in `mapdata.rs`. **Bump the number whenever the parsed shape or its meaning changes**, and old caches are dropped and fetched again. The route's own road tags have their own number, `WAY_TAGS` (now 5, in `world/surface.rs`). When it's out of date, only those tags are fetched again, at most once a day, without throwing away the rest.
 
 ## The coordinate frame
 
@@ -85,7 +85,7 @@ On graded trails, tight turns are banked ([`berms.rs`](../../crates/core/src/wor
 
 ### Fords
 
-Where a trail crosses a mapped stream with no bridge, it goes through the water ([`fords.rs`](../../crates/core/src/world/fords.rs)). The trail dips 0.3 m at the crossing, easing back over a sample either side. Its bed is stones (look 8), and the stream runs across it a little below the trail's surface either side, so the water is deepest in the middle. Streams within 15 m are brought down to the ford's level. Riding through is heavier and slower (see [Physics](physics-and-trainer-control.md#the-road-surface)).
+A ford mapped in OpenStreetMap takes priority on a trail, and a trail crossing a stream away from a bridge or tunnel can also be interpreted as a ford. The trail goes through the water ([`fords.rs`](../../crates/core/src/world/fords.rs)). The trail dips 0.3 m at the crossing, easing back over a sample either side. Its bed is stones (look 8), and the stream runs across it a little below the trail's surface either side, so the water is deepest in the middle. Streams within 15 m are brought down to the ford's level. Riding through is heavier and slower (see [Physics](physics-and-trainer-control.md#the-road-surface)).
 
 ### Bridges and tunnels
 

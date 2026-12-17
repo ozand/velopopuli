@@ -161,6 +161,9 @@ pub struct Scenery {
     /// `WAY_TAGS` once `ways` was asked for successfully (an empty answer is then a real one); 0 if not.
     #[serde(default)]
     pub way_tags: u32,
+    /// Explicitly mapped ford locations from the same Overpass data as the road tags.
+    #[serde(default)]
+    pub mapped_fords: Vec<[f64; 2]>,
 }
 
 impl Scenery {
@@ -421,10 +424,12 @@ pub(super) fn runs(kinds: &[u8]) -> Vec<(u8, usize, usize)> {
     out
 }
 
+type MappedStructure = (u8, RoadKind, Vec<(f64, f64)>);
+
 /// Marks which route samples are on a mapped bridge or in a mapped tunnel.
-fn classify(route: &Route, lines: &[(bool, Vec<(f64, f64)>)]) -> Vec<u8> {
+fn classify(route: &Route, lines: &[MappedStructure]) -> (Vec<u8>, Vec<Option<RoadKind>>) {
     let mut hash: HashMap<(i32, i32), Vec<(usize, usize)>> = HashMap::new();
-    for (l, (_, line)) in lines.iter().enumerate() {
+    for (l, (_, _, line)) in lines.iter().enumerate() {
         for s in 0..line.len().saturating_sub(1) {
             let (a, b) = (bucket(line[s].0, line[s].1), bucket(line[s + 1].0, line[s + 1].1));
             for ix in a.0.min(b.0)..=a.0.max(b.0) {
@@ -435,8 +440,9 @@ fn classify(route: &Route, lines: &[(bool, Vec<(f64, f64)>)]) -> Vec<u8> {
         }
     }
     let mut kinds = vec![OPEN; route.n];
+    let mut road_kinds = vec![None; route.n];
     if hash.is_empty() {
-        return kinds;
+        return (kinds, road_kinds);
     }
     for i in 0..route.n {
         let (before, after) = (i.saturating_sub(1), (i + 1).min(route.n - 1));
@@ -447,13 +453,15 @@ fn classify(route: &Route, lines: &[(bool, Vec<(f64, f64)>)]) -> Vec<u8> {
         for ix in cx - 1..=cx + 1 {
             for iz in cz - 1..=cz + 1 {
                 for &(l, s) in hash.get(&(ix, iz)).map_or(&[][..], |v| v) {
-                    let (a, b) = (lines[l].1[s], lines[l].1[s + 1]);
+                    let (kind, road_kind, line) = &lines[l];
+                    let (a, b) = (line[s], line[s + 1]);
                     let (dx, dz) = (b.0 - a.0, b.1 - a.1);
                     let parallel = (tx * dx + tz * dz).abs() / (tx.hypot(tz) * dx.hypot(dz)).max(1e-9);
                     let d = to_segment(p, a, b);
                     if parallel >= MATCH_COS && d < best {
                         best = d;
-                        kinds[i] = if lines[l].0 { TUNNEL } else { BRIDGE };
+                        kinds[i] = *kind;
+                        road_kinds[i] = Some(*road_kind);
                     }
                 }
             }
@@ -464,14 +472,19 @@ fn classify(route: &Route, lines: &[(bool, Vec<(f64, f64)>)]) -> Vec<u8> {
     for w in found.windows(3) {
         if w[1].0 == OPEN && w[0].0 == w[2].0 && w[1].2 - w[1].1 < 3 {
             kinds[w[1].1..=w[1].2].fill(w[0].0);
+            let before = road_kinds[w[0].2];
+            if before == road_kinds[w[2].1] {
+                road_kinds[w[1].1..=w[1].2].fill(before);
+            }
         }
     }
     for (k, from, to) in runs(&kinds) {
         if k != OPEN && to == from {
             kinds[from] = OPEN;
+            road_kinds[from] = None;
         }
     }
-    kinds
+    (kinds, road_kinds)
 }
 
 /// Joins lines that meet end to end. Tiles cut a bridge that spans their border in two.
@@ -516,8 +529,16 @@ fn join(mut lines: Vec<(Crossing, Vec<(f64, f64)>)>) -> Vec<(Crossing, Vec<(f64,
 /// Which route samples run along a mapped bridge (`BRIDGE`) or tunnel (`TUNNEL`), from
 /// their position alone — usable before the route has any elevation.
 pub fn route_structures(route: &Route, scenery: &Scenery) -> Vec<u8> {
-    let roads: Vec<(bool, Vec<(f64, f64)>)> =
-        scenery.crossings.iter().filter(|c| !c.kind.is_rail() && c.line.len() >= 2).map(|c| (c.tunnel, c.line.iter().map(|p| route.to_local(p[0], p[1])).collect())).collect();
+    classified_structures(route, scenery).0
+}
+
+fn classified_structures(route: &Route, scenery: &Scenery) -> (Vec<u8>, Vec<Option<RoadKind>>) {
+    let roads: Vec<_> = scenery
+        .crossings
+        .iter()
+        .filter(|c| !c.kind.is_rail() && c.line.len() >= 2)
+        .map(|c| (if c.tunnel { TUNNEL } else { BRIDGE }, c.kind, c.line.iter().map(|p| route.to_local(p[0], p[1])).collect()))
+        .collect();
     classify(route, &roads)
 }
 
@@ -959,7 +980,8 @@ impl Scene {
         }
 
         // Roads only: a cyclist is never on the railway that happens to run alongside.
-        scene.kinds = route_structures(route, scenery);
+        let (structures, structure_roads) = classified_structures(route, scenery);
+        scene.kinds = structures;
 
         // Short tunnels become open road passing under a slab, with banks either side.
         for (kind, from, to) in runs(&scene.kinds.clone()) {
@@ -1003,12 +1025,17 @@ impl Scene {
                 }
             }
         }
+        // A matched structure is the road across the water. It does not appear in the ground-road layer.
+        for (ground, structure) in nearest_kind.iter_mut().zip(structure_roads) {
+            *ground = ground.or(structure);
+        }
         let covered: Vec<bool> = (0..route.n).map(|i| scene.covers(route, route.x[i], route.z[i])).collect();
         let road = route_road(route, &beside, &nearest_kind, &scenery.ways, &covered);
         (scene.surfaces, scene.widths, scene.marked, scene.trails) = (road.surfaces, road.widths, road.marked, road.trails);
         scene.banks = super::berms::banks(route, &scene.trails, &scene.widths, &scene.kinds);
         let streams: Vec<Vec<(f64, f64)>> = scenery.waterways.iter().filter(|w| w.kind == WaterwayKind::Stream).map(|w| local(&w.line)).collect();
-        scene.fords = super::fords::fords(route, &streams, &scene.trails, &scene.kinds);
+        let mapped_fords: Vec<_> = scenery.mapped_fords.iter().filter_map(|p| beside.nearest(route.to_local(p[0], p[1]), SAME_PATH_M)).collect();
+        scene.fords = super::fords::fords(route, &streams, &mapped_fords, &scene.trails, &scene.kinds);
         scene.counts.fords = scene.fords.len();
         for road in &roads {
             scene.add_road(&beside, road, &nearest_road);
