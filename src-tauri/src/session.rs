@@ -51,6 +51,14 @@ pub enum Course {
     Road,
 }
 
+#[derive(Debug, serde::Deserialize, Serialize, Default, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum TrafficSide {
+    #[default]
+    Right,
+    Left,
+}
+
 /// What the rider chose before setting off.
 #[derive(serde::Deserialize, Serialize, Default, Clone)]
 #[serde(rename_all = "camelCase", default)]
@@ -66,6 +74,7 @@ pub struct RideRequest {
     /// Which way to ride the route. A velodrome's track and group rides go forward.
     pub direction: Direction,
     pub course: Course,
+    pub traffic_side: TrafficSide,
     /// Carry on the ride in the checkpoint (whose own request is used instead of this one).
     #[serde(skip_serializing)]
     pub resume: bool,
@@ -316,7 +325,7 @@ impl Session {
                     .collect();
                 world.with_buildings(&footprints)
             }
-            None => World::with_map_course(route.clone(), dem, dem_offset, map.scenery.as_ref(), &map.footprints, req.course == Course::Road),
+            None => World::with_map_course(route.clone(), dem, dem_offset, map.scenery.as_ref(), &map.footprints, req.course == Course::Road).with_left_traffic(req.traffic_side == TrafficSide::Left),
         };
         // Automated check only: VP_SMOKE_SURFACE=<0–4> lays the whole route in one surface.
         if let Some(s) = std::env::var("VP_SMOKE_SURFACE")
@@ -1015,6 +1024,15 @@ mod tests {
 #[cfg(test)]
 mod road_profile_tests {
     use super::*;
+
+    #[test]
+    fn traffic_side_defaults_to_right_and_round_trips_through_the_request() {
+        let old: RideRequest = serde_json::from_str(r#"{"routeId":"local","course":"road"}"#).unwrap();
+        assert_eq!(old.traffic_side, TrafficSide::Right);
+        let left: RideRequest = serde_json::from_str(r#"{"routeId":"local","course":"road","trafficSide":"left"}"#).unwrap();
+        assert_eq!(left.traffic_side, TrafficSide::Left);
+        assert_eq!(serde_json::to_value(left).unwrap()["trafficSide"], "left");
+    }
 
     #[test]
     fn road_profile_bests_do_not_change_the_history_route_or_race_best() {

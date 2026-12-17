@@ -1484,6 +1484,7 @@ mod scenery {
                     hiking: None,
                     bicycle: None,
                     cycle_lanes: None,
+                    street: None,
                     line: geo(&route, &[(1.0, 0.0), (1.0, 300.0)]),
                 },
                 MappedWay {
@@ -1494,6 +1495,7 @@ mod scenery {
                     hiking: None,
                     bicycle: None,
                     cycle_lanes: None,
+                    street: None,
                     line: geo(&route, &[(-300.0, 900.0), (300.0, 900.0)]),
                 },
                 MappedWay {
@@ -1504,9 +1506,20 @@ mod scenery {
                     hiking: None,
                     bicycle: None,
                     cycle_lanes: None,
+                    street: None,
                     line: geo(&route, &[(0.0, 1500.0), (0.0, 1510.0)]),
                 },
-                MappedWay { highway: "primary".into(), surface: None, width: Some(9.0), mtb: None, hiking: None, bicycle: None, cycle_lanes: None, line: geo(&route, &[(0.0, 2000.0), (0.0, 2400.0)]) },
+                MappedWay {
+                    highway: "primary".into(),
+                    surface: None,
+                    width: Some(9.0),
+                    mtb: None,
+                    hiking: None,
+                    bicycle: None,
+                    cycle_lanes: None,
+                    street: None,
+                    line: geo(&route, &[(0.0, 2000.0), (0.0, 2400.0)]),
+                },
             ],
             boundaries: Vec::new(),
             mapped_fords: Vec::new(),
@@ -1609,6 +1622,7 @@ mod scenery {
             hiking: None,
             bicycle: None,
             cycle_lanes: None,
+            street: None,
             line: geo(&route, &[(1.0, from), (1.0, to)]),
         };
         let scenery = Scenery {
@@ -1646,6 +1660,7 @@ mod scenery {
             hiking: Some(1),
             bicycle: None,
             cycle_lanes: None,
+            street: None,
             line: geo(&route, &[(1.0, 1000.0), (1.0, 2000.0)]),
         };
         let world = World::with_map(route.clone(), None, 0.0, Some(&hike), &[]);
@@ -1669,7 +1684,7 @@ mod scenery {
         let route = Arc::new(build_route("berm", &raw).unwrap());
         let trail = |mtb: Option<u8>, hiking: Option<u8>| Scenery {
             tiles: corridor_tiles(&route, 500.0).into_iter().map(|(x, y)| [x, y]).collect(),
-            ways: vec![MappedWay { highway: "path".into(), surface: None, width: None, mtb, hiking, bicycle: None, cycle_lanes: None, line: pts.clone() }],
+            ways: vec![MappedWay { highway: "path".into(), surface: None, width: None, mtb, hiking, bicycle: None, cycle_lanes: None, street: None, line: pts.clone() }],
             way_tags: WAY_TAGS,
             ..Default::default()
         };
@@ -1715,7 +1730,17 @@ mod scenery {
             crossings: vec![road(&route, false, false, &[(0.0, 985.0), (0.0, 1015.0)])],
             roads: vec![Road { kind: RoadKind::Minor, oneway: false, bicycle: None, line: geo(&route, &[(2.0, 0.0), (2.0, 3000.0)]) }],
             ways: if trail {
-                vec![MappedWay { highway: "path".into(), surface: None, width: None, mtb: Some(1), hiking: None, bicycle: None, cycle_lanes: None, line: geo(&route, &[(1.0, 0.0), (1.0, 3000.0)]) }]
+                vec![MappedWay {
+                    highway: "path".into(),
+                    surface: None,
+                    width: None,
+                    mtb: Some(1),
+                    hiking: None,
+                    bicycle: None,
+                    cycle_lanes: None,
+                    street: None,
+                    line: geo(&route, &[(1.0, 0.0), (1.0, 3000.0)]),
+                }]
             } else {
                 Vec::new()
             },
@@ -1768,7 +1793,17 @@ mod scenery {
             ],
             roads: vec![Road { kind: RoadKind::Minor, oneway: false, bicycle: None, line: geo(&route, &[(0.0, 0.0), (0.0, 3000.0)]) }],
             ways: if trail {
-                vec![MappedWay { highway: "path".into(), surface: None, width: None, mtb: Some(1), hiking: None, bicycle: None, cycle_lanes: None, line: geo(&route, &[(0.0, 0.0), (0.0, 3000.0)]) }]
+                vec![MappedWay {
+                    highway: "path".into(),
+                    surface: None,
+                    width: None,
+                    mtb: Some(1),
+                    hiking: None,
+                    bicycle: None,
+                    cycle_lanes: None,
+                    street: None,
+                    line: geo(&route, &[(0.0, 0.0), (0.0, 3000.0)]),
+                }]
             } else {
                 Vec::new()
             },
@@ -1928,6 +1963,7 @@ mod scenery {
             hiking: None,
             bicycle: None,
             cycle_lanes: None,
+            street: None,
             line: geo(&route, &[(0.0, 1500.0), (0.0, 2500.0)]),
         }];
         let world = World::with_map(route.clone(), None, 0.0, Some(&tagged), &[]);
@@ -2492,7 +2528,17 @@ mod scenery {
         // A 5 m lane through Devon fields, with a lane joining from the east at 1500 m.
         let points: Vec<RawPoint> = (0..=300).map(|i| RawPoint { lat: 50.7 + i as f64 * 10.0 / M_PER_DEG, lon: -3.5, ele: None }).collect();
         let route = Arc::new(build_route("devon", &points).unwrap());
-        let lane = MappedWay { highway: "unclassified".into(), surface: None, width: None, mtb: None, hiking: None, bicycle: None, cycle_lanes: None, line: geo(&route, &[(0.0, 0.0), (0.0, 3000.0)]) };
+        let lane = MappedWay {
+            highway: "unclassified".into(),
+            surface: None,
+            width: None,
+            mtb: None,
+            hiking: None,
+            bicycle: None,
+            cycle_lanes: None,
+            street: None,
+            line: geo(&route, &[(0.0, 0.0), (0.0, 3000.0)]),
+        };
         let joining = Road { kind: RoadKind::Minor, oneway: false, bicycle: None, line: geo(&route, &[(2.5, 1500.0), (300.0, 1500.0)]) };
         let scenery = Scenery { roads: vec![joining], ways: vec![lane], way_tags: WAY_TAGS, ..Scenery::default() };
         let world = World::with_map(route.clone(), Some(level_ground(&route, 100.0)), 0.0, Some(&scenery), &[]);

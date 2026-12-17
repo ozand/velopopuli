@@ -20,7 +20,8 @@ use serde::Deserialize;
 use tauri::{AppHandle, Manager};
 use velopopuli_core::ride::{RideEngine, RivalKind};
 use velopopuli_core::world::{
-    barrier_model, sprite_frame, surface_runs, tree_model, GridMesh, Surface, World, BARRIER_LOOKS, FORD, LAYOUT, SINGLETRACK, SPRITES_FROM, TIMBER, TRACK, TREE_FLOATS, TREE_KINDS, UNMARKED,
+    barrier_model, sprite_frame, surface_runs, tree_model, GridMesh, Surface, World, BARRIER_LOOKS, FORD, LAYOUT, PLAIN_ASPHALT, SINGLETRACK, SPRITES_FROM, TIMBER, TRACK, TREE_FLOATS, TREE_KINDS,
+    UNMARKED,
 };
 use wgpu::util::DeviceExt;
 
@@ -1009,7 +1010,12 @@ impl Renderer {
             let proj = perspective(58f32.to_radians(), aspect, 0.5, 20000.0);
             let view_proj = mul(&proj, &view_m);
             let sun = norm([look.sun_dir[0] as f64, look.sun_dir[1] as f64, look.sun_dir[2] as f64]);
-            let lamp_at = rel([p.x + p.heading.sin() * 6.0, p.ele + 3.0, p.z + p.heading.cos() * 6.0]);
+            let station = (shown / route.step).clamp(0.0, (route.n - 1) as f64);
+            let i = (station as usize).min(route.n - 2);
+            let t = station - i as f64;
+            // Rider placement uses +x for its left side when travelling towards +z.
+            let lane = -(world.rider_offset(i) * (1.0 - t) + world.rider_offset(i + 1) * t);
+            let lamp_at = rel([p.x + p.heading.cos() * lane + p.heading.sin() * 6.0, p.ele + 3.0, p.z - p.heading.sin() * lane + p.heading.cos() * 6.0]);
             let g = Globals {
                 view_proj,
                 inv_view_proj: invert(&view_proj),
@@ -1051,7 +1057,7 @@ impl Renderer {
                 model_rolled(at, q.heading as f32, -(q.grade.atan()) as f32, (bank.atan() + lean_at(&route, d, speed)) as f32)
             };
             // The rider's own colour, #e9ff60, in linear light.
-            slots.push(Draw { model: place(&p, shown, 0.0, speed), tint: [0.815, 1.0, 0.117, 1.0], flags: [1.0, 1.0, 0.0, 0.0] });
+            slots.push(Draw { model: place(&p, shown, lane, speed), tint: [0.815, 1.0, 0.117, 1.0], flags: [1.0, 1.0, 0.0, 0.0] });
             riders.push((slots.len() - 1, pose, false));
             let mut rider_tags: Vec<(String, [f64; 3])> = Vec::new();
             for (i, (id, kind, color, d, rival_speed)) in rivals.iter().enumerate() {
@@ -1463,6 +1469,7 @@ impl SceneMeshes {
             .map(|(from, to, look)| {
                 let texture = match Surface::ALL.get(look as usize) {
                     _ if look == UNMARKED => "road_lane",
+                    _ if look == PLAIN_ASPHALT => "road_plain",
                     _ if look == TIMBER => "road_timber",
                     _ if look == SINGLETRACK => "road_singletrack",
                     _ if look == TRACK => "road_track",

@@ -7,7 +7,7 @@ import * as THREE from 'three'
  * track, its inside at the right). Across: the gravel shoulder on the outer 20/256ths
  * each side (stretched down the embankment), the surface between. Along: 12 m per repeat.
  */
-export const SURFACES = ['asphalt', 'concrete', 'cobbles', 'gravel', 'dirt', 'lane', 'timber', 'singletrack', 'ford', 'track'] as const
+export const SURFACES = ['asphalt', 'concrete', 'cobbles', 'gravel', 'dirt', 'lane', 'timber', 'singletrack', 'ford', 'track', 'plain'] as const
 
 /** Deterministic noise, so both renderers get the same picture. */
 function random(seed: number): () => number {
@@ -247,10 +247,13 @@ function draw(surface: number): HTMLCanvasElement {
       ctx.fillRect(20, 0, 216, 256)
       // Speckle so the surface visibly moves at speed.
       speckle(ctx, 256, 256, rnd, 2600, [70, 70, 74], 40, 0.5, 2)
-      ctx.fillStyle = '#e8e8e2'
-      ctx.fillRect(25, 0, 4, 256)
-      ctx.fillRect(227, 0, 4, 256)
-      if (SURFACES[surface] !== 'lane') ctx.fillRect(126, 0, 4, 128)
+      const style = SURFACES[surface]
+      if (style !== 'plain') {
+        ctx.fillStyle = '#e8e8e2'
+        ctx.fillRect(25, 0, 4, 256)
+        ctx.fillRect(227, 0, 4, 256)
+        if (style !== 'lane') ctx.fillRect(126, 0, 4, 128)
+      }
       return c
     }
   }

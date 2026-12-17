@@ -44,7 +44,8 @@ async function runSmoke(setScreen: (s: Screen) => void): Promise<void> {
         laps: smoke.laps ?? null,
         resume: smoke.resume,
         direction: smoke.direction ?? 'forward',
-        course: smoke.course === 'road' ? 'road' : 'race'
+        course: smoke.course === 'road' ? 'road' : 'race',
+        trafficSide: smoke.traffic_side === 'left' ? 'left' : 'right'
       }
     })
   } else if (

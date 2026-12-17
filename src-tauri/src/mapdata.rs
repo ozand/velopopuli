@@ -48,7 +48,7 @@ const MAX_BUILDINGS: usize = 80_000;
 const MAX_AGE_MS: u64 = 180 * 86_400_000;
 const MAX_AGE_OUTLINES_MS: u64 = 14 * 86_400_000;
 const FORMAT: u32 = 2;
-const SCENERY_FORMAT: u32 = 5;
+const SCENERY_FORMAT: u32 = 6;
 
 #[derive(Serialize, Deserialize)]
 struct Cached {
@@ -67,6 +67,8 @@ struct CachedScenery {
     /// When road tags were last asked for, so a down Overpass doesn't delay every ride.
     #[serde(default)]
     surfaces_tried_at: u64,
+    #[serde(default)]
+    surfaces_tried_version: u32,
 }
 
 /// How long to wait before asking Overpass for a route's road tags again after it failed.
@@ -188,6 +190,12 @@ fn fresh<T>(cached: &Option<T>, fetched_at: impl Fn(&T) -> u64, max_age: impl Fn
     cached.as_ref().is_some_and(|c| now_ms().saturating_sub(fetched_at(c)) < max_age(c))
 }
 
+fn road_tags_stale(cached: &CachedScenery, now: u64) -> bool {
+    let due = cached.scenery.way_tags != WAY_TAGS || now.saturating_sub(cached.fetched_at) >= MAX_AGE_MS;
+    let can_retry = cached.surfaces_tried_version != WAY_TAGS || now.saturating_sub(cached.surfaces_tried_at) >= SURFACE_RETRY_MS;
+    due && can_retry
+}
+
 fn scenery_with_cached_details(cached: Option<CachedScenery>) -> Scenery {
     cached.map_or_else(Scenery::default, |entry| Scenery {
         ways: entry.scenery.ways,
@@ -203,12 +211,13 @@ fn scenery_with_cached_details(cached: Option<CachedScenery>) -> Scenery {
 pub async fn load(http: &reqwest::Client, store: &Store, route_id: &str, route: &Route, want_buildings: bool, want_scenery: bool) -> MapData {
     let (buildings_name, scenery_name) = (format!("buildings-{route_id}"), format!("scenery-{route_id}"));
     let cached: Option<Cached> = if want_buildings { store.get(&buildings_name).filter(|c: &Cached| c.format == FORMAT) } else { None };
-    let cached_scenery: Option<CachedScenery> = if want_scenery { store.get(&scenery_name).filter(|c: &CachedScenery| matches!(c.format, 4 | SCENERY_FORMAT)) } else { None };
+    let cached_scenery: Option<CachedScenery> = if want_scenery { store.get(&scenery_name).filter(|c: &CachedScenery| matches!(c.format, 4 | 5 | SCENERY_FORMAT)) } else { None };
     let need_buildings = want_buildings && !fresh(&cached, |c| c.fetched_at, |c| if c.detailed { MAX_AGE_MS } else { MAX_AGE_OUTLINES_MS });
     let need_scenery = want_scenery && !fresh(&cached_scenery, |c| if c.format == SCENERY_FORMAT { c.fetched_at } else { 0 }, |_| MAX_AGE_MS);
     // Road tags come from Overpass, which is often down: asked again on later rides until it answers.
-    let need_surfaces = want_scenery && (need_scenery || cached_scenery.as_ref().is_some_and(|c| c.scenery.way_tags != WAY_TAGS && now_ms().saturating_sub(c.surfaces_tried_at) > SURFACE_RETRY_MS));
+    let need_surfaces = want_scenery && cached_scenery.as_ref().is_none_or(|c| road_tags_stale(c, now_ms()));
     let surfaces_tried_at = if need_surfaces { now_ms() } else { cached_scenery.as_ref().map_or(0, |c| c.surfaces_tried_at) };
+    let surfaces_tried_version = if need_surfaces { WAY_TAGS } else { cached_scenery.as_ref().map_or(0, |c| c.surfaces_tried_version) };
     let mut fetched_at = cached_scenery.as_ref().map_or(0, |c| c.fetched_at);
     let mut scenery_format = cached_scenery.as_ref().map_or(SCENERY_FORMAT, |c| c.format);
 
@@ -266,7 +275,7 @@ pub async fn load(http: &reqwest::Client, store: &Store, route_id: &str, route: 
                 scenery.crossings.len(),
                 scenery.tiles.len()
             );
-            let entry = CachedScenery { format: scenery_format, fetched_at, scenery, surfaces_tried_at };
+            let entry = CachedScenery { format: scenery_format, fetched_at, scenery, surfaces_tried_at, surfaces_tried_version };
             if let Err(e) = store.set(&scenery_name, &entry) {
                 crate::diag::event("map", format!("caching scenery failed: {e}"));
             }
@@ -279,7 +288,7 @@ pub async fn load(http: &reqwest::Client, store: &Store, route_id: &str, route: 
         None => cached_scenery.map(|c| c.scenery),
     };
     let save = |s: &Scenery| {
-        let entry = CachedScenery { format: scenery_format, fetched_at, scenery: s.clone(), surfaces_tried_at };
+        let entry = CachedScenery { format: scenery_format, fetched_at, scenery: s.clone(), surfaces_tried_at, surfaces_tried_version };
         if let Err(e) = store.set(&scenery_name, &entry) {
             crate::diag::event("map", format!("caching scenery failed: {e}"));
         }
@@ -296,7 +305,7 @@ pub async fn load(http: &reqwest::Client, store: &Store, route_id: &str, route: 
         (Some(Err(why)), s) => {
             crate::diag::event("map", format!("road tags unavailable, guessing surface and width from road kinds: {why}"));
             // Remember the attempt, so the next ride doesn't wait on Overpass again today.
-            if let (Some(s), false) = (s, need_scenery) {
+            if let Some(s) = s {
                 save(s);
             }
         }
@@ -346,10 +355,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn road_tag_schema_upgrade_retries_once_before_cooldown() {
+        let now = MAX_AGE_MS * 2;
+        let mut cached =
+            CachedScenery { format: 5, fetched_at: now, surfaces_tried_at: now - 1, surfaces_tried_version: WAY_TAGS - 1, scenery: Scenery { way_tags: WAY_TAGS - 1, ..Default::default() } };
+        assert!(road_tags_stale(&cached, now));
+        cached.surfaces_tried_version = WAY_TAGS;
+        assert!(!road_tags_stale(&cached, now));
+        assert!(road_tags_stale(&cached, now + SURFACE_RETRY_MS));
+        cached.scenery.way_tags = WAY_TAGS;
+        assert!(!road_tags_stale(&cached, now));
+    }
+
+    #[test]
     fn tile_refresh_keeps_previously_mapped_fords() {
         let ford = [45.0, 7.0];
-        let cached =
-            CachedScenery { format: SCENERY_FORMAT, fetched_at: 0, surfaces_tried_at: 0, scenery: Scenery { mapped_fords: vec![ford], way_tags: WAY_TAGS, tiles: vec![[1, 2]], ..Default::default() } };
+        let cached = CachedScenery {
+            format: SCENERY_FORMAT,
+            fetched_at: 0,
+            surfaces_tried_at: 0,
+            surfaces_tried_version: 0,
+            scenery: Scenery { mapped_fords: vec![ford], way_tags: WAY_TAGS, tiles: vec![[1, 2]], ..Default::default() },
+        };
         let refreshed = scenery_with_cached_details(Some(cached));
         assert_eq!(refreshed.mapped_fords, vec![ford]);
         assert_eq!(refreshed.way_tags, WAY_TAGS);

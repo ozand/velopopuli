@@ -30,6 +30,8 @@ export interface Route {
   bank: Float64Array
   /** How far the riding surface dips per sample, in metres: a ford. */
   dip: Float64Array
+  /** Visual rider offset per sample, positive to the right of travel. */
+  riderOffset: Float64Array
   climbs: Climb[]
 }
 
@@ -64,6 +66,13 @@ export function bankAt(route: Route, dist: number, offset: number): [number, num
   }
   const [a, b] = [at(i), at(i + 1)]
   return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
+}
+
+export function riderOffsetAt(route: Route, dist: number): number {
+  const f = Math.max(0, Math.min(route.n - 1, dist / route.step))
+  const i = Math.min(route.n - 2, Math.floor(f))
+  const t = f - i
+  return route.riderOffset[i] * (1 - t) + route.riderOffset[i + 1] * t
 }
 
 export interface RoutePos {

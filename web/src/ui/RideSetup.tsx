@@ -2,7 +2,19 @@ import { useEffect, useState } from 'react'
 import { errorText } from '../bridge'
 import { fmtDist, fmtTime } from '../core/fmt'
 import { api, useSettings } from '../state'
-import type { ConnectorEntry, Course, GhostMeta, RemoteRide, RideRequest, RideSearch, RouteDirection, RouteMeta, Segment, WorkoutMeta } from '../types'
+import type {
+  ConnectorEntry,
+  Course,
+  GhostMeta,
+  RemoteRide,
+  RideRequest,
+  RideSearch,
+  RouteDirection,
+  RouteMeta,
+  Segment,
+  TrafficSide,
+  WorkoutMeta
+} from '../types'
 import { WorkoutShape } from './Workouts'
 
 const hex = (c: number): string => `#${c.toString(16).padStart(6, '0')}`
@@ -32,6 +44,7 @@ export function RideSetup(props: { route: RouteMeta; room?: string; onCancel: ()
   const [clockwise, setClockwise] = useState(false)
   // Any other route can be ridden backwards, or there and back (not in a group ride: everyone rides the same way).
   const [course, setCourse] = useState<Course>('race')
+  const [trafficSide, setTrafficSide] = useState<TrafficSide>('right')
   const [chosenDirection, setDirection] = useState<RouteDirection>('forward')
   const remapRoad = course === 'road' && !isTrack && !group
   const rideId = isTrack && clockwise ? `${route.id}-clockwise` : route.id
@@ -129,6 +142,16 @@ export function RideSetup(props: { route: RouteMeta; room?: string; onCancel: ()
             <select value={course} onChange={(e) => setCourse(e.target.value as Course)}>
               <option value="race">Closed race</option>
               <option value="road">Road ride</option>
+            </select>
+          </label>
+        )}
+
+        {!isTrack && course === 'road' && (
+          <label className="row">
+            Traffic side
+            <select value={trafficSide} onChange={(e) => setTrafficSide(e.target.value as TrafficSide)}>
+              <option value="right">Right-hand traffic</option>
+              <option value="left">Left-hand traffic</option>
             </select>
           </label>
         )}
@@ -305,7 +328,8 @@ export function RideSetup(props: { route: RouteMeta; room?: string; onCancel: ()
                 groupRoom: group ? room : null,
                 laps: lapRide ? Number(laps) : null,
                 direction,
-                course: isTrack ? 'race' : course
+                course: isTrack ? 'race' : course,
+                trafficSide: !isTrack && course === 'road' ? trafficSide : undefined
               })
             }
           >
