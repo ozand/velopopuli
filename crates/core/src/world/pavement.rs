@@ -417,6 +417,19 @@ impl World {
         crossings
     }
 
+    /// Clip a shoulder that would run into another pavement. Falling straight
+    /// down to the coarse terrain here leaves a vertical wall at a path fork.
+    pub(super) fn verge_limit(&self, strip: &RoadStrip, a: Point, b: Point) -> Option<[f64; 3]> {
+        let (t, other) = self
+            .strips_at(a)
+            .filter(|s| s.profile_segment.map(|p| p.0) != strip.profile_segment.map(|p| p.0))
+            .filter_map(|s| coverage(s.corners, a, b).map(|(start, _)| (start, s)))
+            .min_by(|a, b| a.0.total_cmp(&b.0))?;
+        let p = (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+        let y = self.road_top(other, p)?;
+        Some([p.0, y - super::height::SHOULDER_DROP, p.1])
+    }
+
     pub(super) fn covered_road_edge(&self, strip: &RoadStrip, at: Point) -> bool {
         self.scene.at_tram_merge(at) || self.strips_at(at).any(|other| other.profile_segment.map(|p| p.0) != strip.profile_segment.map(|p| p.0) && contains(&other.corners, at))
     }
@@ -629,6 +642,19 @@ mod tests {
         let [lat, lon] = point(-6., 8.);
         let y = world.profiled_pavement_at(r.to_local(lat, lon)).unwrap();
         assert!((y - 100.05).abs() < 0.12, "corner height {y}");
+    }
+
+    #[test]
+    fn shoulder_stops_at_the_near_edge_of_a_joining_walk() {
+        let r = route(&[(-60., 0.), (60., 0.)]);
+        let sc = Scenery { roads: vec![way(RoadKind::Main, &[(-100., 0.), (100., 0.)]), way(RoadKind::Footway, &[(-100., 6.), (100., 6.)])], ..Default::default() };
+        let world = World::with_map_course(r.clone(), None, 0., Some(&sc), &[], true);
+        let [lat, lon] = point(1., 0.);
+        let at = r.to_local(lat, lon);
+        let road = world.streets_at(at).next().unwrap();
+        let [_, y, z] = world.verge_limit(road, (at.0, at.1 + 3.75), (at.0, at.1 + 6.)).unwrap();
+        assert!((z - at.1 - 5.1).abs() < 0.03);
+        assert!((y - 99.99).abs() < 0.03);
     }
 
     #[test]

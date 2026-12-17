@@ -338,6 +338,7 @@ mod tests {
             route: &|_| None,
             profile: &|_, (_, z)| Some(100. + z * 0.02),
             on_apron: &|_| false,
+            verge_limit: &|_, _, _| None,
             covered_edge: &|_, _| false,
             road_ride: true,
             left_traffic: false,

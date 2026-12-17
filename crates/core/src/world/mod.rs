@@ -800,6 +800,7 @@ impl World {
             road_ride: self.road_ride,
             profile: &profile,
             on_apron: &|at| scene.at_tram_merge(at),
+            verge_limit: &|s, a, b| self.verge_limit(s, a, b),
             covered_edge: &covered_edge,
         };
         let mut laid = TriMesh::default();
