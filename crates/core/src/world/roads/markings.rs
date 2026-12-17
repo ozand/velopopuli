@@ -127,6 +127,30 @@ impl RoadMarks {
             };
             let centre = nearest_on_segment(at, strip.a, strip.b);
             let line = strip.profile_segment.unwrap().0;
+            // At a bend either strip can win the nearest-point tie. Use the
+            // road direction across both kerb noses to check rider clearance.
+            let axis = if matches!(symbol, Symbol::Refuge) {
+                let on_road = |along: f64| {
+                    let target = (centre.0 + along * axis.0, centre.1 + along * axis.1);
+                    let distance = |p: &Pos| (p.0 - target.0).hypot(p.1 - target.1);
+                    streets
+                        .iter()
+                        .map(|s| s.strip)
+                        .filter(|s| !s.casing && s.profile_segment.is_some_and(|p| p.0 == line))
+                        .map(|s| nearest_on_segment(target, s.a, s.b))
+                        .min_by(|a, b| distance(a).total_cmp(&distance(b)))
+                        .unwrap_or(centre)
+                };
+                let (a, b) = (on_road(-3.8), on_road(3.8));
+                let (dx, dz) = (b.0 - a.0, b.1 - a.1);
+                let len = dx.hypot(dz);
+                if len < 1e-6 {
+                    continue;
+                }
+                (dx / len, dz / len)
+            } else {
+                axis
+            };
             let position = |side: f64, along: f64| (centre.0 + along * axis.0 - side * axis.1, centre.1 + along * axis.1 + side * axis.0);
             // Split each symbol only at the supporting road's edges. Adjacent
             // roads and perpendicular approaches cannot receive leaked paint.
@@ -314,6 +338,7 @@ mod tests {
             route: &|_| None,
             profile: &|_, (_, z)| Some(100. + z * 0.02),
             on_apron: &|_| false,
+            verge_limit: &|_, _, _| None,
             covered_edge: &|_, _| false,
             road_ride: true,
             left_traffic: false,
@@ -345,6 +370,72 @@ mod tests {
         assert!(refuge.chunks_exact(3).any(|p| (rise(p) - 0.09).abs() < 1e-4));
         assert!(refuge.chunks_exact(3).all(|p| (p[2] - 15.).abs() > 1.79));
         assert!(render(Symbol::Refuge, &Ground { rider_near: &|_| true, ..ground }).is_empty());
+    }
+
+    // Great Marlborough Street, London. © OpenStreetMap contributors (ODbL).
+    // https://www.openstreetmap.org/node/1947324488 and https://www.openstreetmap.org/way/240343183
+    // Overpass France snapshot 2026-12-17T22:34:03Z, relevant tags and original way vertices.
+    // The node records presence, not the kerb outline. The 3.6 m gap and 9 cm kerb
+    // are rendering defaults. Use flat terrain and the same way for the tile centreline.
+    #[test]
+    fn great_marlborough_refuge_requires_positive_evidence_and_leaves_a_passage() {
+        use crate::gpx::{build_route, RawPoint};
+        use crate::world::{Road, World};
+        use std::sync::Arc;
+
+        let line = [
+            [51.5139127, -0.1405439],
+            [51.5140159, -0.1402203],
+            [51.5140984, -0.1399285],
+            [51.5141723, -0.1396462],
+            [51.5141989, -0.1395365],
+            [51.5142380, -0.1393883],
+            [51.5144698, -0.1385631],
+            [51.5146708, -0.1378011],
+            [51.5146978, -0.1376989],
+            [51.5148315, -0.1371919],
+        ];
+        let raw = line.map(|[lat, lon]| RawPoint { lat, lon, ele: Some(20.) });
+        let route = Arc::new(build_route("Great Marlborough Street", &raw).unwrap());
+        let local = |i: usize| route.to_local(line[i][0], line[i][1]);
+        let (a, centre, b) = (local(1), local(2), local(3));
+        let geometry = line.map(|[lat, lon]| json!({"lat":lat,"lon":lon}));
+        let render = |island: Option<&str>| {
+            let mut tags = json!({"highway":"crossing","crossing":"uncontrolled","crossing:markings":"zebra","crossing_ref":"zebra","tactile_paving":"yes"});
+            if let Some(value) = island {
+                tags["crossing:island"] = json!(value);
+            }
+            let response = json!({"elements":[
+                {"type":"node","id":1947324488,"lat":line[2][0],"lon":line[2][1],"tags":tags},
+                {"type":"way","id":240343183,"tags":{"highway":"tertiary","lanes":"2","surface":"asphalt"},"geometry":geometry}
+            ]});
+            let detail = parse_way_details(&response.to_string()).unwrap();
+            let road = &detail.roads[0];
+            let street = Road { kind: crate::world::mvt::road_kind(&road.highway, false, false).unwrap(), oneway: false, bicycle: None, line: road.line.clone() };
+            let scenery = Scenery { roads: vec![street], ways: detail.roads, infrastructure: detail.infrastructure, ..Default::default() };
+            let world = World::with_map_course(route.clone(), None, 0., Some(&scenery), &[], true).with_left_traffic(true);
+            world.chunk((centre.0 / CHUNK).floor() as i32, (centre.1 / CHUNK).floor() as i32).roads
+        };
+        let plain = render(None);
+        assert!(!plain.positions.is_empty());
+        assert_eq!(render(Some("no")).positions, plain.positions);
+        let marked = render(Some("yes"));
+        let extra = marked.positions.strip_prefix(plain.positions.as_slice()).expect("the carriageway itself must not change");
+        assert!(!extra.is_empty(), "positive crossing:island must add a refuge to the rendered mesh");
+        let (dx, dz) = (b.0 - a.0, b.1 - a.1);
+        let mut sides = [false; 2];
+        for triangle in extra.chunks_exact(9) {
+            let mut side = None;
+            for v in triangle.chunks_exact(3) {
+                let p = (f64::from(v[0]), f64::from(v[2]));
+                let along = ((p.0 - centre.0) * dx + (p.1 - centre.1) * dz) / dx.hypot(dz);
+                assert!(along.abs() >= 1.75 && along.abs() <= 4.0, "kerb inside passage or displaced from crossing at {p:?}");
+                assert!(to_segment(p, a, centre).min(to_segment(p, centre, b)) < 0.85, "refuge outside the central strip at {p:?}");
+                assert_eq!(*side.get_or_insert(along > 0.), along > 0., "triangle spans the crossing");
+                sides[usize::from(along > 0.)] = true;
+            }
+        }
+        assert_eq!(sides, [true, true]);
     }
 
     #[test]

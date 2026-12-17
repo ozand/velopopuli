@@ -117,6 +117,171 @@ fn heading(strip: &RoadStrip) -> Point {
 }
 
 impl World {
+    fn streets_at(&self, at: Point) -> impl Iterator<Item = &RoadStrip> {
+        self.strips_at(at).filter(|s| matches!(s.kind, RoadKind::Main | RoadKind::Major | RoadKind::Minor | RoadKind::Service))
+    }
+
+    // The pavement on either arm of a junction may be close to the same
+    // sidewalk. Use the connected street grades, then rebuild path junctions.
+    pub(super) fn align_verges(&mut self, scenery: &super::Scenery) {
+        use super::InfrastructureKind::{Embankment, RetainingWall};
+        let walls: Vec<_> = scenery
+            .infrastructure
+            .iter()
+            .filter(|f| f.layer == 0 && matches!(f.kind, RetainingWall | Embankment))
+            .flat_map(|f| f.line.windows(2))
+            .map(|pair| {
+                let local = |p: [f64; 2]| self.route.to_local(p[0], p[1]);
+                (local(pair[0]), local(pair[1]))
+            })
+            .collect();
+        let mut anchors = Vec::new();
+        for path in self.scene.road_strips.iter().filter(|s| profiled(s) && s.kind.is_path() && !s.casing) {
+            let (line, i) = path.profile_segment.unwrap();
+            for (k, at) in [(i, path.a), (i + 1, path.b)] {
+                if k == i && i > 0 {
+                    continue;
+                }
+                let original = self.road_profiles[line][k];
+                let mut low = f64::NEG_INFINITY;
+                let mut high = f64::INFINITY;
+                for street in self.streets_at(at) {
+                    let foot = nearest_on_segment(at, street.a, street.b);
+                    let edge = (at.0 - foot.0).hypot(at.1 - foot.1) - street.half;
+                    if edge >= 18.0 {
+                        continue;
+                    }
+                    // Beyond a segment end, only a real junction can supply
+                    // the grade. Do not extend an approach along a parallel road.
+                    let (dx, dz) = heading(street);
+                    if ((at.0 - foot.0) * dx + (at.1 - foot.1) * dz).abs() > 1.0 {
+                        continue;
+                    }
+                    let Some(y) = self.road_top(street, foot) else { continue };
+                    let delta = y - PAVEMENT_LIFT - original;
+                    if delta.abs() >= 3.0 || walls.iter().any(|&(a, b)| super::scenery::crossing(at, foot, a, b).is_some()) {
+                        continue;
+                    }
+                    // A corner can be close to two streets. Keep the path
+                    // within a gentle crossfall of each, easing back to its
+                    // independent grade beyond the grass strip.
+                    let weight = (1. - smoothstep(6., 18., edge)) * (1. - smoothstep(2.5, 3., delta.abs()));
+                    let allowance = (edge - 4.).max(0.) * 0.045;
+                    if delta < -allowance {
+                        high = high.min((delta + allowance) * weight);
+                    } else if delta > allowance {
+                        low = low.max((delta - allowance) * weight);
+                    }
+                }
+                // Do not build a mound at the foot of a rising branch.
+                let adjustment = 0.0_f64.max(low).min(high);
+                if adjustment != 0. {
+                    anchors.push((line, k, adjustment));
+                }
+            }
+        }
+        for (line, k, adjustment) in anchors {
+            self.road_profiles[line][k] += adjustment;
+        }
+    }
+
+    // Ease the fallback ribbon into the actual paved endpoints. A short verge
+    // has no reliable independent height. Across a longer gap keep the DEM's
+    // grade and fade only the mismatch at each end over the first 25 metres.
+    pub(super) fn fit_pavement_gaps(&mut self, ground: &[f64]) {
+        let eligible = |i: usize| self.field.kinds()[i] == OPEN && !self.scene.fords.iter().any(|&f| f.abs_diff(i) <= 1);
+        let mut i = 0;
+        while i < ground.len() {
+            if self.ride_pavement[i].is_some() || !eligible(i) {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < ground.len() && self.ride_pavement[i].is_none() && eligible(i) {
+                i += 1;
+            }
+            let end = i;
+            let left = start.checked_sub(1).and_then(|k| self.ride_pavement[k]);
+            let right = self.ride_pavement.get(end).copied().flatten();
+            let span = (end - start + 1) as f64 * self.route.step;
+            let fade = if left.is_some() && right.is_some() { span.min(25.) } else { 25. };
+            for j in start..end {
+                let d = (j - start + 1) as f64 * self.route.step;
+                let height = match (left, right) {
+                    (Some(a), Some(b)) if span <= 20. => a + (b - a) * d / span,
+                    _ => {
+                        let shift = |y: f64, k: usize, distance: f64| {
+                            // The ribbon and mapped asphalt have different drawing lifts.
+                            // Preserve that clearance on terrain that already agrees.
+                            let offset = y - PAVEMENT_LIFT - ground[k];
+                            offset * (1. - distance / fade).max(0.)
+                        };
+                        ground[j] + ROAD_LIFT + left.map_or(0., |y| shift(y, start - 1, d)) + right.map_or(0., |y| shift(y, end, span - d))
+                    }
+                };
+                self.ride_pavement[j] = Some(height);
+            }
+        }
+    }
+
+    // A ten-metre terrain triangle may descend to the river between two
+    // level pavements. Span only the narrow strip between their facing edges.
+    pub(super) fn verge_surface(&self, cx: i32, cz: i32, mesh: &mut super::TriMesh) {
+        let edge = |path: &RoadStrip, centre: Point, p: Point| {
+            let y = self.road_top(path, p)?;
+            let dir = (p.0 - centre.0, p.1 - centre.1);
+            let (s, t) = heading(path);
+            let mut best = None;
+            let mut gap = 4.5;
+            for road in self.streets_at(p) {
+                if to_segment(p, road.a, road.b) > road.half + gap {
+                    continue;
+                }
+                let [a, b, c, d] = road.corners;
+                let foot = nearest_on_segment(p, road.a, road.b);
+                if (foot.0 - centre.0) * dir.0 + (foot.1 - centre.1) * dir.1 <= 0. {
+                    continue;
+                }
+                let (u, v) = heading(road);
+                if (u * s + v * t).abs() < 0.72 {
+                    continue;
+                }
+                let q = if contains(&road.corners, p) {
+                    p
+                } else if to_segment(p, a, d) < to_segment(p, b, c) {
+                    nearest_on_segment(p, a, d)
+                } else {
+                    nearest_on_segment(p, b, c)
+                };
+                let dist = (p.0 - q.0).hypot(p.1 - q.1);
+                if dist >= gap {
+                    continue;
+                }
+                let top = self.road_top(road, q)?;
+                if (top - y).abs() > 0.18 {
+                    continue;
+                }
+                gap = dist;
+                best = Some(([p.0, y - super::height::SHOULDER_DROP, p.1], [q.0, top - super::height::SHOULDER_DROP, q.1]));
+            }
+            best
+        };
+        for s in self.scene.roads_in(cx, cz).filter(|s| s.kind.is_path() && profiled(s) && !s.casing && cell(s.a, CHUNK) == (cx, cz)) {
+            let [a, b, c, d] = s.corners;
+            for (p, q) in [(a, d), (b, c)] {
+                let (Some((left, far_left)), Some((right, far_right))) = (edge(s, s.a, p), edge(s, s.b, q)) else { continue };
+                if left == far_left && right == far_right {
+                    continue;
+                }
+                let middle = ((left[0] + right[0] + far_left[0] + far_right[0]) * 0.25, (left[2] + right[2] + far_left[2] + far_right[2]) * 0.25);
+                if self.scene.strips.get(&cell(middle, CHUNK)).is_some_and(|water| water.iter().any(|w| to_segment(middle, w.a, w.b) < w.half)) {
+                    continue;
+                }
+                mesh.quad([left, right, far_right, far_left], [0., 1., 0.], [[0.15, 0.23, 0.05]; 4]);
+            }
+        }
+    }
+
     fn strips_at(&self, at: Point) -> impl Iterator<Item = &RoadStrip> + Clone {
         let (cx, cz) = cell(at, CHUNK);
         self.scene.roads_in(cx, cz).filter(|s| profiled(s) && !s.casing)
@@ -250,6 +415,19 @@ impl World {
             }
         }
         crossings
+    }
+
+    /// Clip a shoulder that would run into another pavement. Falling straight
+    /// down to the coarse terrain here leaves a vertical wall at a path fork.
+    pub(super) fn verge_limit(&self, strip: &RoadStrip, a: Point, b: Point) -> Option<[f64; 3]> {
+        let (t, other) = self
+            .strips_at(a)
+            .filter(|s| s.profile_segment.map(|p| p.0) != strip.profile_segment.map(|p| p.0))
+            .filter_map(|s| coverage(s.corners, a, b).map(|(start, _)| (start, s)))
+            .min_by(|a, b| a.0.total_cmp(&b.0))?;
+        let p = (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+        let y = self.road_top(other, p)?;
+        Some([p.0, y - super::height::SHOULDER_DROP, p.1])
     }
 
     pub(super) fn covered_road_edge(&self, strip: &RoadStrip, at: Point) -> bool {
@@ -399,6 +577,99 @@ mod tests {
 
     fn way(kind: RoadKind, points: &[Point]) -> Road {
         Road { kind, oneway: false, bicycle: None, line: points.iter().map(|&(x, z)| point(x, z)).collect() }
+    }
+
+    #[test]
+    fn short_verge_joins_footway_terrain_and_rider_in_both_directions() {
+        for reverse in [false, true] {
+            let mut course = [(-65., 0.), (-8., 0.), (8., 6.), (65., 6.)];
+            if reverse {
+                course.reverse();
+            }
+            let r = route(&course);
+            let street = way(RoadKind::Main, &[(-100., 0.), (100., 0.)]);
+            let path = way(RoadKind::Footway, &[(-100., 6.), (100., 6.)]);
+            let sc = Scenery { roads: vec![street, path], ..Default::default() };
+            let mut world = World::with_map_course(r.clone(), None, 0., Some(&sc), &[], true);
+            let [lat, lon] = point(0., 0.);
+            let origin = r.to_local(lat, lon);
+            let line = |kind| world.strips_at(origin).find(|s| s.kind == kind).unwrap().profile_segment.unwrap().0;
+            let (road, walk) = (line(RoadKind::Main), line(RoadKind::Footway));
+            for s in &world.scene.road_strips {
+                if let Some((id, i)) = s.profile_segment {
+                    for (k, x) in [(i, s.a.0), (i + 1, s.b.0)] {
+                        world.road_profiles[id][k] = 100. + 0.03 * x + if id == walk { 1.4 } else { 0. };
+                    }
+                }
+            }
+            world.align_verges(&sc);
+            world.ride_pavement = world.ride_pavement();
+            assert!(world.ride_pavement.iter().any(Option::is_none));
+            world.fit_pavement_gaps(&vec![105.; r.n]);
+            for i in 0..r.n {
+                let top = r.ele[i] as f64 + world.rider_lift(i) + ROAD_LIFT;
+                assert!((top - 100. - 0.03 * r.x[i] - PAVEMENT_LIFT).abs() < 0.04, "{i}: {top}");
+            }
+            assert!((world.road_profiles[road][0] - world.road_profiles[road].last().unwrap()).abs() > 5.);
+            let mut soil = super::super::TriMesh::default();
+            let (cx, cz) = cell(origin, CHUNK);
+            for x in cx - 1..=cx + 1 {
+                for z in cz - 1..=cz + 1 {
+                    world.verge_surface(x, z, &mut soil);
+                }
+            }
+            assert!(!soil.positions.is_empty());
+            for v in soil.positions.chunks_exact(3) {
+                assert!((v[1] as f64 - 100. - 0.03 * v[0] as f64 - PAVEMENT_LIFT + super::super::height::SHOULDER_DROP).abs() < 0.03);
+            }
+        }
+    }
+
+    #[test]
+    fn path_turning_across_a_rising_branch_has_no_single_vertex_mound() {
+        let r = route(&[(-60., 0.), (60., 0.)]);
+        let sc = Scenery {
+            roads: vec![way(RoadKind::Main, &[(-100., 0.), (100., 0.)]), way(RoadKind::Minor, &[(0., -50.), (0., 80.)]), way(RoadKind::Footway, &[(-60., 6.), (-8., 6.), (-6., 8.), (-6., 50.)])],
+            ..Default::default()
+        };
+        let mut world = World::with_map_course(r.clone(), None, 0., Some(&sc), &[], true);
+        for s in &world.scene.road_strips {
+            if let Some((id, _)) = s.profile_segment {
+                world.road_profiles[id].fill(if s.kind == RoadKind::Main { 100. } else { 101.6 });
+            }
+        }
+        world.align_verges(&sc);
+        let [lat, lon] = point(-6., 8.);
+        let y = world.profiled_pavement_at(r.to_local(lat, lon)).unwrap();
+        assert!((y - 100.05).abs() < 0.12, "corner height {y}");
+    }
+
+    #[test]
+    fn shoulder_stops_at_the_near_edge_of_a_joining_walk() {
+        let r = route(&[(-60., 0.), (60., 0.)]);
+        let sc = Scenery { roads: vec![way(RoadKind::Main, &[(-100., 0.), (100., 0.)]), way(RoadKind::Footway, &[(-100., 6.), (100., 6.)])], ..Default::default() };
+        let world = World::with_map_course(r.clone(), None, 0., Some(&sc), &[], true);
+        let [lat, lon] = point(1., 0.);
+        let at = r.to_local(lat, lon);
+        let road = world.streets_at(at).next().unwrap();
+        let [_, y, z] = world.verge_limit(road, (at.0, at.1 + 3.75), (at.0, at.1 + 6.)).unwrap();
+        assert!((z - at.1 - 5.1).abs() < 0.03);
+        assert!((y - 99.99).abs() < 0.03);
+    }
+
+    #[test]
+    fn retaining_wall_and_separate_grade_protect_parallel_paths() {
+        let r = route(&[(-60., 0.), (60., 0.)]);
+        let mut sc = Scenery { roads: vec![way(RoadKind::Main, &[(-100., 0.), (100., 0.)]), way(RoadKind::Cycleway, &[(-100., 6.), (100., 6.)])], ..Default::default() };
+        let mut world = World::with_map_course(r, None, 0., Some(&sc), &[], true);
+        let id = world.scene.road_strips.iter().find(|s| s.kind == RoadKind::Cycleway).unwrap().profile_segment.unwrap().0;
+        world.road_profiles[id].fill(105.);
+        world.align_verges(&sc);
+        assert!(world.road_profiles[id].iter().all(|&y| y == 105.));
+        sc.infrastructure.push(crate::world::Infrastructure { kind: crate::world::InfrastructureKind::RetainingWall, layer: 0, line: vec![point(-110., 3.), point(110., 3.)] });
+        world.road_profiles[id].fill(101.);
+        world.align_verges(&sc);
+        assert!(world.road_profiles[id].iter().all(|&y| y == 101.));
     }
 
     #[test]

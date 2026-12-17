@@ -65,6 +65,7 @@ pub(super) struct Ground<'a> {
     pub profile: &'a dyn Fn(&RoadStrip, (f64, f64)) -> Option<f64>,
     /// A separate paved strip also covers this edge at a same-level joint.
     pub on_apron: &'a dyn Fn((f64, f64)) -> bool,
+    pub verge_limit: &'a dyn Fn(&RoadStrip, (f64, f64), (f64, f64)) -> Option<[f64; 3]>,
     pub covered_edge: &'a dyn Fn(&RoadStrip, (f64, f64)) -> bool,
     pub road_ride: bool,
     pub left_traffic: bool,
@@ -445,7 +446,13 @@ impl Ground<'_> {
             let centre = (strip.a.0 + (strip.b.0 - strip.a.0) * t, strip.a.1 + (strip.b.1 - strip.a.1) * t);
             let scale = width / (p[0] - centre.0).hypot(p[2] - centre.1).max(1e-6);
             let (x, z) = (p[0] + (p[0] - centre.0) * scale, p[2] + (p[2] - centre.1) * scale);
-            if width <= 0.0 || (self.covered_edge)(strip, (x, z)) {
+            if width > 0. && (self.covered_edge)(strip, (x, z)) {
+                if let Some([tx, ty, tz]) = (self.verge_limit)(strip, (p[0], p[2]), (x, z)) {
+                    return [tx, ty.min(p[1] - super::height::SHOULDER_DROP), tz];
+                }
+                return [p[0], ground.min(p[1]), p[2]];
+            }
+            if width <= 0.0 {
                 return [p[0], ground.min(p[1]), p[2]];
             }
             let y = super::on_mesh(self.h, self.pad, (x - self.x0) / self.cell + self.m as f64, (z - self.z0) / self.cell + self.m as f64);
@@ -657,6 +664,7 @@ mod tests {
             route: &|_| None,
             profile: &grade,
             on_apron: &|_| false,
+            verge_limit: &|_, _, _| None,
             covered_edge: &|_, (x, _)| x < 6.0,
             road_ride: true,
             left_traffic: false,
