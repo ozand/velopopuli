@@ -274,6 +274,8 @@ pub(super) struct RoadStrip {
     pub joins: bool,
     /// Traffic runs one way, so there is no line down the middle.
     pub oneway: bool,
+    /// Number of lanes used to draw interior separators.
+    pub lanes: Option<u8>,
     /// The white that shows along each edge of a main road. A main road is drawn twice: first
     /// this, full width, then its tarmac a little narrower on top. Where main roads merge or
     /// cross, the tarmac of each covers the other's edge, so lines run only round the outside.
@@ -705,6 +707,92 @@ fn node(p: (f64, f64)) -> (i64, i64) {
     ((p.0 / NODE).round() as i64, (p.1 / NODE).round() as i64)
 }
 
+#[derive(Clone, Copy, Default, PartialEq)]
+struct CarriagewayDetail {
+    width: Option<f64>,
+    lanes: Option<u8>,
+}
+
+struct TaggedRoadPiece {
+    edge: [(f64, f64); 2],
+    kind: RoadKind,
+    detail: CarriagewayDetail,
+}
+
+#[derive(Default)]
+struct NearbyRoadDetails {
+    tags: HashMap<(i32, i32), Vec<TaggedRoadPiece>>,
+    centres: HashMap<(i32, i32), Vec<TaggedRoadPiece>>,
+}
+
+impl NearbyRoadDetails {
+    const CELL: f64 = 20.0;
+    const REACH: f64 = 3.0;
+
+    fn cell(a: (f64, f64), b: (f64, f64)) -> (i32, i32) {
+        (((a.0 + b.0) / (2.0 * Self::CELL)).floor() as i32, ((a.1 + b.1) / (2.0 * Self::CELL)).floor() as i32)
+    }
+
+    fn new(route: &Route, ways: &[super::MappedWay], roads: &[Road]) -> Self {
+        let mut details = Self::default();
+        for way in ways {
+            let lanes = way.street.and_then(|street| street.adjacent_lanes);
+            let Some(kind) = super::mvt::road_kind(&way.highway, false, false) else { continue };
+            if kind.is_path() || kind.is_rail() || (way.width.is_none() && lanes.is_none()) {
+                continue;
+            }
+            let line: Vec<_> = way.line.iter().map(|p| route.to_local(p[0], p[1])).collect();
+            for piece in resample(&line, 12.0).windows(2) {
+                let a = piece[0];
+                let b = piece[1];
+                if (b.0 - a.0).hypot(b.1 - a.1) < 0.01 {
+                    continue;
+                }
+                let detail = CarriagewayDetail { width: way.width, lanes };
+                details.tags.entry(Self::cell(a, b)).or_default().push(TaggedRoadPiece { edge: [a, b], kind, detail });
+            }
+        }
+        if !details.tags.is_empty() {
+            for road in roads.iter().filter(|road| !road.kind.is_path() && !road.kind.is_rail()) {
+                let line: Vec<_> = road.line.iter().map(|p| route.to_local(p[0], p[1])).collect();
+                for piece in resample(&line, 12.0).windows(2) {
+                    let [a, b] = [piece[0], piece[1]];
+                    let (x, z) = Self::cell(a, b);
+                    if (x - 1..=x + 1).any(|x| (z - 1..=z + 1).any(|z| details.tags.contains_key(&(x, z)))) {
+                        details.centres.entry((x, z)).or_default().push(TaggedRoadPiece { edge: [a, b], kind: road.kind, detail: CarriagewayDetail::default() });
+                    }
+                }
+            }
+        }
+        details
+    }
+
+    fn find(&self, kind: RoadKind, a: (f64, f64), b: (f64, f64)) -> Option<CarriagewayDetail> {
+        let (cx, cz) = Self::cell(a, b);
+        let mid = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
+        let (dx, dz) = (b.0 - a.0, b.1 - a.1);
+        fn around(index: &HashMap<(i32, i32), Vec<TaggedRoadPiece>>, x: i32, z: i32) -> impl Iterator<Item = &TaggedRoadPiece> {
+            (x - 1..=x + 1).flat_map(move |x| (z - 1..=z + 1).flat_map(move |z| index.get(&(x, z)).into_iter().flatten()))
+        }
+        let eligible = |piece: &TaggedRoadPiece| {
+            let [u, v] = piece.edge;
+            let (ax, az) = (v.0 - u.0, v.1 - u.1);
+            let span = ax.hypot(az);
+            piece.kind == kind && span > 0.01 && (dx * ax + dz * az).abs() >= 0.95 * dx.hypot(dz) * span
+        };
+        let distance_to = |piece: &TaggedRoadPiece| to_segment(mid, piece.edge[0], piece.edge[1]);
+        let candidates = || around(&self.tags, cx, cz).filter(|piece| eligible(piece) && distance_to(piece) <= Self::REACH);
+        let nearest = candidates().min_by(|a, b| distance_to(a).total_cmp(&distance_to(b)))?;
+        let distance = distance_to(nearest);
+        let point = nearest_on_segment(mid, nearest.edge[0], nearest.edge[1]);
+        let (x, z) = Self::cell(point, point);
+        // An untagged parallel carriageway must not borrow a tag closer to another tile centreline.
+        let transferred = around(&self.centres, x, z).any(|piece| eligible(piece) && to_segment(point, piece.edge[0], piece.edge[1]) + 0.6 < to_segment(point, a, b));
+        let ambiguous = candidates().any(|other| other.detail != nearest.detail && distance_to(other) < distance + 0.6);
+        (!transferred && !ambiguous).then_some(nearest.detail)
+    }
+}
+
 /// A run of mapped ways joined end to end.
 struct Chain {
     kind: RoadKind,
@@ -1089,13 +1177,25 @@ impl Scene {
         let ways: Vec<_> = scenery.roads.iter().filter(|r| r.line.len() >= 2).map(|r| (r.kind, r.oneway, local(&r.line))).collect();
         let (roads, loose) = chains(ways);
         scene.counts.roads = roads.len();
+        let nearby = if road_ride { NearbyRoadDetails::new(route, &scenery.ways, &scenery.roads) } else { NearbyRoadDetails::default() };
+        let lines: Vec<_> = roads
+            .iter()
+            .map(|road| {
+                let points = road.points(road_ride);
+                if points.windows(2).any(|p| nearby.find(road.kind, p[0], p[1]).is_some()) {
+                    resample(&points, 8.0)
+                } else {
+                    points
+                }
+            })
+            .collect();
         // Of the mapped roads that run close beside the route, only the nearest at each place is the route's own.
         let mut nearest_road = vec![f64::INFINITY; route.n];
         // … and what kind of road that is, for guessing its surface where it isn't mapped.
         let mut nearest_kind: Vec<Option<RoadKind>> = vec![None; route.n];
         let mut roundabout = vec![false; route.n];
-        for road in &roads {
-            for (i, d) in beside.shadowed(road, &road.points(road_ride), road_ride).into_iter().flatten() {
+        for (road, points) in roads.iter().zip(&lines) {
+            for (i, d) in beside.shadowed(road, points, road_ride).into_iter().flatten() {
                 let range = i.saturating_sub(3)..(i + 4).min(route.n);
                 for j in range {
                     if d < nearest_road[j] {
@@ -1138,14 +1238,14 @@ impl Scene {
         let mapped_fords: Vec<_> = scenery.mapped_fords.iter().filter_map(|p| beside.nearest(route.to_local(p[0], p[1]), SAME_PATH_M)).collect();
         scene.fords = super::fords::fords(route, &streams, &mapped_fords, &scene.trails, &scene.kinds);
         scene.counts.fords = scene.fords.len();
-        for road in &roads {
-            scene.add_road(&beside, road, &nearest_road);
+        for (road, points) in roads.iter().zip(&lines) {
+            scene.add_road(&beside, road, points, &nearest_road, &nearby);
         }
         // Where several ways meet, each ends square at the junction; a round patch fills the corners between them.
         let mut capped: HashSet<((i64, i64), RoadKind)> = HashSet::new();
         for (tip, kind) in loose {
             if !kind.is_rail() && capped.insert((node(tip), kind)) {
-                scene.add_cap(&beside, tip, kind);
+                scene.add_cap(&beside, tip, kind, kind.width() / 2.0, kind.marked());
             }
         }
         for (bridge, line) in spare {
@@ -1213,9 +1313,8 @@ impl Scene {
     }
 
     /// Lays out one road as strips.
-    fn add_road(&mut self, beside: &Beside, road: &Chain, nearest_road: &[f64]) {
+    fn add_road(&mut self, beside: &Beside, road: &Chain, points: &[(f64, f64)], nearest_road: &[f64], nearby: &NearbyRoadDetails) {
         let kind = road.kind;
-        let points = road.points(self.road_ride);
         if points.len() < 2 {
             return;
         }
@@ -1253,17 +1352,11 @@ impl Scene {
             let mitre = (2.0 / len).min(1.5);
             (tz / len * mitre, -tx / len * mitre)
         };
-        // The surface; under a main road's, its edge lines; on a railway's, the two rails.
-        let mut ribbons = vec![(0.0, kind.width() / 2.0, false, false)];
-        if kind.marked() {
-            ribbons = vec![(0.0, kind.width() / 2.0, false, true), (0.0, kind.width() / 2.0 - EDGE_LINE, false, false)];
-        }
-        if kind.is_rail() {
-            ribbons.extend([(-GAUGE / 2.0, RAIL_HEAD / 2.0, true, false), (GAUGE / 2.0, RAIL_HEAD / 2.0, true, false)]);
-        }
+        let details: Vec<_> = points.windows(2).map(|p| nearby.find(kind, p[0], p[1]).unwrap_or_default()).collect();
+        let half_at = |j: usize| details.get(j).and_then(|detail| detail.width).unwrap_or_else(|| kind.width()) / 2.0;
         // The stretches that are the road the route is on are drawn already.
         let ridden_ring = self.road_ride && road.closed && road.oneway;
-        let same: Vec<bool> = beside.shadowed(road, &points, self.road_ride).into_iter().map(|claim| claim.is_some_and(|(i, d)| ridden_ring || d <= nearest_road[i] + 1.0)).collect();
+        let same: Vec<bool> = beside.shadowed(road, points, self.road_ride).into_iter().map(|claim| claim.is_some_and(|(i, d)| ridden_ring || d <= nearest_road[i] + 1.0)).collect();
         let length = |i: usize| (points[i + 1].0 - points[i].0).hypot(points[i + 1].1 - points[i].1);
         let mut along = 0.0;
         for i in 0..n - 1 {
@@ -1275,24 +1368,34 @@ impl Scene {
                 continue;
             }
             let (na, nb) = (side(i), side(i + 1));
-            for &(offset, half, steel, casing) in &ribbons {
-                let at = |p: (f64, f64), n: (f64, f64), s: f64| (p.0 + n.0 * (offset + half * s), p.1 + n.1 * (offset + half * s));
-                let corners = [at(a, na, -1.0), at(a, na, 1.0), at(b, nb, 1.0), at(b, nb, -1.0)];
-                self.add_strip(beside, RoadStrip { a, b, corners, along: ends, half: offset.abs() + half, kind, steel, joins: false, oneway: road.oneway, casing, cap: false });
+            let [ha, hb] = [(half_at(i.saturating_sub(1)) + half_at(i)) / 2.0, (half_at(i) + half_at((i + 1).min(n - 2))) / 2.0];
+            let lanes = details[i].lanes;
+            let edged = kind.marked() && lanes != Some(1);
+            // Fixed width rails, or a full-width pavement with optional narrow edge casing.
+            let mut ribbons = vec![(0.0, [ha, hb], false, edged)];
+            if edged {
+                ribbons.push((0.0, [ha - EDGE_LINE, hb - EDGE_LINE], false, false));
+            }
+            if kind.is_rail() {
+                ribbons.extend([(-GAUGE / 2.0, [RAIL_HEAD / 2.0; 2], true, false), (GAUGE / 2.0, [RAIL_HEAD / 2.0; 2], true, false)]);
+            }
+            for (offset, half, steel, casing) in ribbons {
+                let at = |p: (f64, f64), n: (f64, f64), across: f64| (p.0 + n.0 * (offset + across), p.1 + n.1 * (offset + across));
+                let corners = [at(a, na, -half[0]), at(a, na, half[0]), at(b, nb, half[1]), at(b, nb, -half[1])];
+                self.add_strip(beside, RoadStrip { a, b, corners, along: ends, half: offset.abs() + half[0].max(half[1]), kind, steel, joins: false, oneway: road.oneway, casing, cap: false, lanes });
             }
             // A bend too sharp to mitre is rounded off with a patch.
             let (u, v) = headings(i);
             if !kind.is_rail() && u.0 * v.0 + u.1 * v.1 < 0.3 {
-                self.add_cap(beside, a, kind);
+                self.add_cap(beside, a, kind, ha, edged);
             }
         }
     }
 
     /// A round patch of a road's surface (and of its edge line, if it has one).
-    fn add_cap(&mut self, beside: &Beside, at: (f64, f64), kind: RoadKind) {
-        let half = kind.width() / 2.0;
-        let cap = |half: f64, casing: bool| RoadStrip { a: at, b: at, corners: [at; 4], along: (0.0, 0.0), half, kind, steel: false, joins: false, oneway: true, casing, cap: true };
-        if kind.marked() {
+    fn add_cap(&mut self, beside: &Beside, at: (f64, f64), kind: RoadKind, half: f64, edged: bool) {
+        let cap = |half: f64, casing: bool| RoadStrip { a: at, b: at, corners: [at; 4], along: (0.0, 0.0), half, kind, steel: false, joins: false, oneway: true, casing, cap: true, lanes: None };
+        if edged {
             self.add_strip(beside, cap(half, true));
             self.add_strip(beside, cap(half - EDGE_LINE, false));
         } else {
@@ -1441,5 +1544,55 @@ mod roundabout_tests {
         assert!(matches[0].is_some());
         assert!(matches[1].is_some());
         assert!(matches[2].is_none());
+    }
+}
+
+#[cfg(test)]
+mod adjacent_carriageway_tests {
+    use super::*;
+    use crate::gpx::{build_route, RawPoint};
+    use crate::world::parse_ways;
+
+    #[test]
+    fn parallel_carriageways_keep_their_own_width_lanes_and_transitions() {
+        let start = RawPoint { lat: 45.0, lon: 7.0, ele: Some(100.0) };
+        let end = RawPoint { lat: 45.004, lon: 7.0, ele: Some(100.0) };
+        let route = build_route("parallel carriageways", &[start, end]).unwrap();
+        let geo = |x, z| {
+            let (lat, lon) = route.to_lat_lon(x, z);
+            [lat, lon]
+        };
+        let road = |x| Road { kind: RoadKind::Main, oneway: true, bicycle: None, line: vec![geo(x, 100.), geo(x, -100.)] };
+        let way = |x, from, to, tags: serde_json::Value| {
+            let geometry = [geo(x, from), geo(x, to)].map(|[lat, lon]| serde_json::json!({"lat":lat,"lon":lon}));
+            serde_json::json!({"tags":tags,"geometry":geometry})
+        };
+        let reply = serde_json::json!({"elements":[
+            way(20.,100.,-100.,serde_json::json!({"highway":"secondary","oneway":"yes","lanes":"3","width":"9.6"})),
+            way(32.,100.,0.,serde_json::json!({"highway":"secondary","oneway":"yes","lanes":"3"})),
+            way(32.,0.,-100.,serde_json::json!({"highway":"secondary","oneway":"yes","lanes":"2"})),
+            way(45.,100.,-100.,serde_json::json!({"highway":"secondary","oneway":"yes","lanes":"3","lane_markings":"no"})),
+        ]});
+        let scenery = Scenery { roads: vec![road(20.), road(21.8), road(32.), road(45.), road(58.)], ways: parse_ways(&reply.to_string()).unwrap(), ..Default::default() };
+        let scene = Scene::for_course(&route, &scenery, true);
+        let width = |x: f64, z: f64, lanes| {
+            let strip = scene
+                .road_strips
+                .iter()
+                .filter(|s| !s.cap && (s.a.0 - x).abs() < 0.02 && (s.casing || lanes == Some(1)) && s.lanes == lanes)
+                .min_by(|a, b| (a.a.1 - z).abs().total_cmp(&(b.a.1 - z).abs()))
+                .unwrap();
+            assert!((strip.a.1 - z).abs() < 10.0);
+            strip.half * 2.0
+        };
+        assert!((width(20., 50., Some(3)) - 9.6).abs() < 0.02);
+        assert!((width(32., 50., Some(3)) - 10.25).abs() < 0.02);
+        assert!((width(32., -50., Some(2)) - 7.0).abs() < 0.02);
+        assert!((width(45., 50., Some(1)) - 10.25).abs() < 0.02);
+        assert!((width(21.8, 50., None) - RoadKind::Main.width()).abs() < 0.02);
+        assert!((width(58., 50., None) - RoadKind::Main.width()).abs() < 0.02);
+
+        let race = Scene::new(&route, &scenery);
+        assert!(race.road_strips.iter().all(|s| s.lanes.is_none()));
     }
 }

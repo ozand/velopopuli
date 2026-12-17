@@ -11,9 +11,12 @@ use super::{CELLS, ROAD_LIFT};
 /// How far the surface sits above the ground. The renderer also draws roads without
 /// writing depth, in the order given, so they never fight the ground or each other.
 const LIFT: f64 = 0.05;
-/// Across the texture: a marked road spans the left of it, and unmarked surfaces sample a blank part.
-const MARKED_SPAN: f64 = 0.375;
-const BLANK: f64 = 0.9;
+/// The first texture panel preserves the fallback centre line and blank sample.
+const WAY_PANELS: f64 = 8.0;
+const MARKED_SPAN: f64 = 0.375 / WAY_PANELS;
+const BLANK: f64 = 0.9 / WAY_PANELS;
+/// The remaining panels contain equally spaced separators for two through eight lanes.
+const LANE_PANEL_INSET: f64 = 8.0 / 128.0;
 /// Metres of road per repeat of the texture, which is one dash of centre line and the gap after it.
 const DASH_PERIOD: f64 = 12.0;
 const STEEL: [f64; 3] = [0.20, 0.19, 0.19];
@@ -67,10 +70,19 @@ fn cut(polygon: &[Point], inside: impl Fn(&Point) -> f64, out: &mut Vec<Point>) 
     }
 }
 
+/// For a mapped lane count, use the same band width at both strip ends, so the
+/// separators follow the road through bends and independent terrain chunks.
+fn lane_panel(lanes: Option<u8>) -> Option<(f64, f64)> {
+    let count = lanes.filter(|&n| (2..=8).contains(&n))?;
+    let start = f64::from(count - 1);
+    Some(((start + LANE_PANEL_INSET) / WAY_PANELS, (start + 1.0 - LANE_PANEL_INSET) / WAY_PANELS))
+}
+
 impl Ground<'_> {
     /// Adds the part of `strip` that lies in this chunk to `mesh`.
     pub fn lay(&self, mesh: &mut TriMesh, strip: &RoadStrip) {
-        let marked = strip.kind.marked() && !strip.casing && !strip.cap;
+        let panel = lane_panel(strip.lanes);
+        let marked = (strip.kind.marked() || panel.is_some()) && !strip.casing && !strip.cap;
         let surface = if strip.steel {
             STEEL
         } else if strip.casing {
@@ -80,10 +92,16 @@ impl Ground<'_> {
         }
         .map(|v| v.powf(2.2) as f32);
         // A marked road's colour comes from the texture; everything else samples a blank part of it.
-        let (colour, left, right) = if marked { ([1.0; 3], 0.0, MARKED_SPAN) } else { (surface, BLANK, BLANK) };
+        let (colour, left, right) = if marked {
+            let (left, right) = panel.unwrap_or((0.0, MARKED_SPAN));
+            ([1.0; 3], left, right)
+        } else {
+            (surface, BLANK, BLANK)
+        };
         let c = &strip.corners;
         let between = |a: (f64, f64), b: (f64, f64), t: f64| (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
-        let along = |t: f64| if strip.oneway { NO_DASH } else { (strip.along.0 + (strip.along.1 - strip.along.0) * t) / DASH_PERIOD };
+        let no_dividers = panel.is_none() && (strip.oneway || strip.lanes == Some(1));
+        let along = |t: f64| if no_dividers { NO_DASH } else { (strip.along.0 + (strip.along.1 - strip.along.0) * t) / DASH_PERIOD };
         let piece = |start: f64, end: f64| -> [Point; 4] {
             [
                 (between(c[0], c[3], start), left, along(start)),
@@ -222,5 +240,20 @@ impl Ground<'_> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paint_bands_distinguish_mapped_lanes_and_legacy_roads() {
+        assert_eq!(lane_panel(None), None);
+        assert_eq!(lane_panel(Some(1)), None);
+        assert_eq!(lane_panel(Some(2)), Some((136.0 / 1024.0, 248.0 / 1024.0)));
+        assert_eq!(lane_panel(Some(3)), Some((264.0 / 1024.0, 376.0 / 1024.0)));
+        assert_eq!(lane_panel(Some(8)), Some((904.0 / 1024.0, 1016.0 / 1024.0)));
+        assert_eq!(lane_panel(Some(9)), None);
     }
 }

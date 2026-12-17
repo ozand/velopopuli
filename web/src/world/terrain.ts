@@ -45,22 +45,34 @@ export function windowTexture(): THREE.CanvasTexture {
 }
 
 /**
- * Surface of the roads around the route. The left three-eighths is tarmac with
- * a broken centre line, for main roads (their edge lines are geometry); the rest
- * is blank, for everything whose colour comes from its vertices alone.
+ * Surface of the roads around the route. The first 128 px panel holds the
+ * fallback centre line and a blank sample for vertex colours. Each following
+ * panel holds the dividers for one mapped lane count, from two to eight.
  */
 export function waysTexture(): THREE.CanvasTexture {
   const canvas = document.createElement('canvas')
-  canvas.width = 128
+  const panel = 128
+  const inset = 8
+  const maxLanes = 8
+  canvas.width = panel * maxLanes
   canvas.height = 64
   const ctx = canvas.getContext('2d')!
   ctx.fillStyle = '#ffffff'
-  ctx.fillRect(0, 0, 128, 64)
-  // The tarmac runs on past the road's edge, so that distant (blurred) roads don't pick up the blank part.
+  ctx.fillRect(0, 0, panel, canvas.height)
+  // Tarmac fills the first panel past the fallback UV boundary and every mapped panel.
   ctx.fillStyle = '#3d3f45'
-  ctx.fillRect(0, 0, 80, 64)
+  ctx.fillRect(0, 0, 80, canvas.height)
+  ctx.fillRect(panel, 0, canvas.width - panel, canvas.height)
   ctx.fillStyle = '#e8e8e2'
   ctx.fillRect(23, 0, 2, 22)
+  for (let lanes = 2; lanes <= maxLanes; lanes++) {
+    const start = (lanes - 1) * panel + inset
+    const width = panel - 2 * inset
+    const line = Math.max(0.75, 4 / lanes)
+    for (let lane = 1; lane < lanes; lane++) {
+      ctx.fillRect(start + (lane * width) / lanes - line / 2, 0, line, 22)
+    }
+  }
   const texture = new THREE.CanvasTexture(canvas)
   texture.colorSpace = THREE.SRGBColorSpace
   texture.wrapT = THREE.RepeatWrapping

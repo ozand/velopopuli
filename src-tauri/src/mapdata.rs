@@ -32,7 +32,7 @@ const SCENERY_RADIUS_M: f64 = 1000.0;
 const ROADS_RADIUS_M: f64 = 700.0;
 const PATHS_RADIUS_M: f64 = 250.0;
 const SPACING_M: f64 = 100.0;
-/// Road tags are wanted only for the road the route is on: a narrow strip, finely traced.
+/// Fetch all way details close to the route. The query also fetches tagged carriageways farther out.
 const SURFACE_RADIUS_M: f64 = 15.0;
 const SURFACE_SPACING_M: f64 = 25.0;
 /// Long routes are asked for in stretches, keeping each request small enough for a public server.
@@ -109,8 +109,7 @@ async fn way_request(http: &reqwest::Client, endpoint: &'static str, query: &str
     Ok((parse_way_details(&text)?, endpoint))
 }
 
-/// The roads the route follows with their surface and width tags, from the Overpass API (the tiles don't carry
-/// them), and the field boundaries near it.
+/// Road tags, nearby carriageway detail and bounds from Overpass, supplementing the vector tiles.
 async fn ways_from_overpass(http: &reqwest::Client, route: &Route) -> Result<WayDetails, String> {
     if std::env::var_os("VP_SKIP_OVERPASS").is_some() {
         return Err("skipped by VP_SKIP_OVERPASS".into());
