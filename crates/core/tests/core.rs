@@ -1851,7 +1851,7 @@ mod scenery {
     #[test]
     fn nearby_asphalt_stays_continuous_across_a_water_polygon() {
         let route = Arc::new(build_route("nearby paved crossings", &straight(3000.0, |_| Some(100.0))).unwrap());
-        let main = |x, from, to| Road { kind: RoadKind::Main, oneway: false, line: geo(&route, &[(x, from), (x, to)]) };
+        let main = |x, from, to| Road { kind: RoadKind::Main, oneway: false, bicycle: None, line: geo(&route, &[(x, from), (x, to)]) };
         let scenery = Scenery {
             areas: vec![Area { kind: AreaKind::Water, rings: vec![geo(&route, &[(60.0, 970.0), (215.0, 970.0), (215.0, 1120.0), (60.0, 1120.0)])] }],
             roads: vec![main(103.0, 850.0, 1240.0), main(177.0, 850.0, 955.0), main(177.0, 1135.0, 1240.0)],
