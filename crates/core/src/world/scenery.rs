@@ -17,6 +17,8 @@ use crate::gpx::Route;
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum AreaKind {
     Forest,
+    Park,
+    Grass,
     Water,
 }
 
@@ -378,9 +380,11 @@ pub struct Scene {
     pub(super) quays: super::quays::Quays,
     road_ride: bool,
     pub(super) forest: Mask,
+    pub(super) park: Mask,
+    pub(super) grass: Mask,
     pub(super) water: Mask,
     pub(super) strips: HashMap<(i32, i32), Vec<Strip>>,
-    road_strips: Vec<RoadStrip>,
+    pub(super) road_strips: Vec<RoadStrip>,
     pub(super) road_marks: super::roads::RoadMarks,
     pub(super) marked_crossings: Vec<Vec<(f64, f64)>>,
     pub(super) profile_junctions: Vec<(f64, f64)>,
@@ -1246,6 +1250,8 @@ impl Scene {
                     scene.forest.fill(&rings);
                     scene.counts.forests += 1;
                 }
+                AreaKind::Park => scene.park.fill(&rings),
+                AreaKind::Grass => scene.grass.fill(&rings),
                 AreaKind::Water => {
                     scene.water.fill(&rings);
                     scene.counts.waters += 1;
@@ -1317,7 +1323,9 @@ impl Scene {
             .iter()
             .map(|road| {
                 let points = road.points(road_ride);
-                if points.windows(2).any(|p| nearby.find(road.kind, p[0], p[1]).is_some()) {
+                if road_ride && matches!(road.kind, RoadKind::Footway | RoadKind::Cycleway) && points.iter().any(|&p| beside.nearest(p, Beside::CELL).is_some()) {
+                    resample(&points, 4.0)
+                } else if points.windows(2).any(|p| nearby.find(road.kind, p[0], p[1]).is_some()) {
                     resample(&points, 8.0)
                 } else {
                     points

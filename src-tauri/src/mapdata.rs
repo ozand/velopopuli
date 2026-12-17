@@ -48,8 +48,8 @@ const MAX_BUILDINGS: usize = 80_000;
 /// data is retried sooner, in the hope of getting the detailed version next time.
 const MAX_AGE_MS: u64 = 180 * 86_400_000;
 const DETAIL_RETRY_MS: u64 = 60 * 60 * 1000;
-const FORMAT: u32 = 5;
-const SCENERY_FORMAT: u32 = 7;
+const FORMAT: u32 = 6;
+const SCENERY_FORMAT: u32 = 8;
 
 #[derive(Default, Serialize, Deserialize)]
 struct Cached {
@@ -67,7 +67,7 @@ struct Cached {
 
 impl Cached {
     fn upgrade(mut self) -> Option<Self> {
-        if matches!(self.format, 2..=4) {
+        if matches!(self.format, 2..=5) {
             if self.format < 4 && !self.detailed {
                 self.tile_count = self.footprints.len();
                 if self.format == 2 {
@@ -77,7 +77,7 @@ impl Cached {
                 }
             }
             // Keep the old source flag to protect measurements offline. The
-            // previous schema did not fetch the current set of tags and parts.
+            // previous schemas lack current tags, parts or facade material identity.
             self.fetched_at = 0;
             self.pending.clear();
             self.format = FORMAT;
@@ -399,7 +399,7 @@ impl CachedScenery {
 pub async fn load(http: &reqwest::Client, store: &Store, route_id: &str, route: &Route, want_buildings: bool, want_scenery: bool) -> MapData {
     let (buildings_name, scenery_name) = (format!("buildings-{route_id}"), format!("scenery-{route_id}"));
     let cached = if want_buildings { store.get::<Cached>(&buildings_name).and_then(Cached::upgrade) } else { None };
-    let cached_scenery: Option<CachedScenery> = if want_scenery { store.get(&scenery_name).filter(|c: &CachedScenery| matches!(c.format, 4 | 5 | 6 | SCENERY_FORMAT)) } else { None };
+    let cached_scenery: Option<CachedScenery> = if want_scenery { store.get(&scenery_name).filter(|c: &CachedScenery| matches!(c.format, 4..=SCENERY_FORMAT)) } else { None };
     let need_buildings =
         want_buildings && !(cached.is_some() && std::env::var_os("VP_SKIP_OVERPASS").is_some()) && !fresh(&cached, |c| c.fetched_at, |c| if c.detailed { MAX_AGE_MS } else { DETAIL_RETRY_MS });
     let need_scenery = want_scenery && !fresh(&cached_scenery, |c| if c.format == SCENERY_FORMAT { c.fetched_at } else { 0 }, |_| MAX_AGE_MS);
@@ -604,6 +604,22 @@ mod tests {
         assert_eq!(old.footprints[0].height, old.footprints[0].estimated_height());
         assert_eq!(entry(2, true).upgrade().unwrap().footprints[0].height, 18.5);
         assert_eq!(entry(FORMAT, false).upgrade().unwrap().footprints[0].height, 18.5);
+    }
+
+    #[test]
+    fn v5_finish_is_preserved_offline_until_material_identity_is_refreshed() {
+        let legacy = r#"{"format":5,"fetched_at":900,"detailed":true,"footprints":[{"id":2,"height":18.5,"ring":[],"appearance":{"wall":[200,100,10],"wall_material":[173,94,67]}}]}"#;
+        let old = serde_json::from_str::<Cached>(legacy).unwrap().upgrade().unwrap();
+        assert_eq!((old.format, old.fetched_at), (FORMAT, 0));
+        let old_style = serde_json::to_value(old.footprints[0].appearance).unwrap();
+        assert_eq!(old_style["wall"], serde_json::json!([200, 100, 10]));
+        assert!(old_style.get("facade").is_none());
+        let mut batch = StretchBatch::new(10, 10, &old.pending);
+        batch.accept(parse_overpass(r#"{"elements":[{"id":2,"tags":{"building":"house","building:material":"brick"},"geometry":[{"lat":45,"lon":7},{"lat":45.0002,"lon":7},{"lat":45.0002,"lon":7.00015},{"lat":45,"lon":7}]}]}"#).unwrap());
+        let new = old.refresh(batch, None, 1000);
+        let style = serde_json::to_value(new.footprints[0].appearance).unwrap();
+        assert_eq!(style["facade"], "brick");
+        assert_eq!(style["wall"], old_style["wall"]);
     }
 
     #[test]

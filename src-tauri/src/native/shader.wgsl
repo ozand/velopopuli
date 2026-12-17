@@ -139,9 +139,45 @@ fn fogged(c: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
     return mix(c, g.fog_color.rgb, f);
 }
 
+// The same integral window repeats and metre-scaled joints as terrain.ts.
+fn wall_shade(kind: f32, metres: vec2<f32>, uv: vec2<f32>, pixel: f32) -> f32 {
+    var p = metres;
+    var size = vec2<f32>(0.26, 0.083);
+    var joint = 0.012;
+    var contrast = 0.65;
+    if (kind < 2.5) {
+        if (kind > 1.5) { size = vec2<f32>(0.65, 0.32); joint = 0.022; }
+        p.x += size.x * fract(0.5 * floor(p.y / size.y));
+    } else if (kind < 4.5) {
+        p = uv * vec2<f32>(3.2, 3.0);
+        size = select(vec2<f32>(1.6, 1.5), vec2<f32>(3.2, 3.0), kind < 3.5);
+        joint = 0.055;
+        contrast = select(0.82, 0.5, kind < 3.5);
+    } else if (kind < 6.5) {
+        size = select(vec2<f32>(0.32, 3.0), vec2<f32>(3.6, 0.18), kind < 5.5);
+        joint = 0.022;
+    } else {
+        return 1.0 - 0.09 * fract(dot(floor(p * 22.0), vec2<f32>(0.371, 0.733))) * (1.0 - smoothstep(0.02, 0.09, pixel));
+    }
+    let half_cell = vec2<f32>(0.5);
+    let dist = abs(fract(p / size + half_cell) - half_cell) * size;
+    let line = 1.0 - smoothstep(0.0, joint + pixel, min(dist.x, dist.y));
+    let fade = 1.0 - smoothstep(0.35, 1.0, pixel / min(size.x, size.y));
+    return 1.0 - contrast * line * fade * joint / (joint + pixel);
+}
+
 @fragment
 fn fs_main(i: VsOut) -> @location(0) vec4<f32> {
-    return shade(i, textureSample(tex, samp, i.uv));
+    let texel = textureSample(tex, samp, i.uv);
+    let metres = vec2<f32>(dot(i.world.xz, vec2<f32>(-i.normal.z, i.normal.x)), i.world.y);
+    let footprint = fwidth(metres);
+    var tone = 1.0;
+    if (i.uv.x < -512.0) {
+        let kind = floor(0.5 - i.uv.x / 1024.0);
+        let uv = vec2<f32>(i.uv.x + kind * 1024.0, i.uv.y);
+        tone = mix(1.0, wall_shade(kind, metres, uv, max(footprint.x, footprint.y)), smoothstep(0.76, 0.99, texel.r));
+    }
+    return shade(i, vec4<f32>(texel.rgb * tone, texel.a));
 }
 
 /// A sprite: only where its picture is.

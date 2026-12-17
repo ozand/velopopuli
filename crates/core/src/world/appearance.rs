@@ -11,6 +11,8 @@ type Point = (f64, f64);
 pub struct Appearance {
     wall: Option<Rgb>,
     wall_material: Option<Rgb>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    facade: Option<Facade>,
     roof: Option<Rgb>,
     roof_material: Option<Rgb>,
     shape: Option<Shape>,
@@ -28,6 +30,11 @@ enum Shape {
     Hipped,
     Pyramidal,
     Skillion,
+    Round,
+    Dome,
+    Cone,
+    Gambrel,
+    Mansard,
 }
 
 /// A single finish per surface. For multicoloured facades take the first recognised value.
@@ -80,26 +87,44 @@ fn colour(value: &str) -> Option<Rgb> {
     })
 }
 
-// Resolve material to its base colour at import. Keep it separate from an explicit
-// colour so later replies can improve the cache without losing colour precedence.
-fn material(name: &str) -> Option<Rgb> {
+// IDs occupy integral blocks of the repeating window U coordinate. Keep in
+// sync with terrain.ts and native/shader.wgsl. The texture and mesh layout stay unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+enum Facade {
+    Brick = 1,
+    Stone = 2,
+    Panel = 3,
+    Glass = 4,
+    Timber = 5,
+    Metal = 6,
+    Plaster = 7,
+}
+
+fn finish(name: &str) -> Option<(Rgb, Option<Facade>)> {
+    use Facade::*;
     Some(match name.trim().to_ascii_lowercase().as_str() {
-        "brick" | "bricks" | "red_brick" => [173, 94, 67],
-        "stone" | "sandstone" | "limestone" => [187, 168, 139],
-        "concrete" | "cement_block" | "concrete_block" | "concrete_panels" => [161, 157, 150],
-        "glass" | "glassfront" => [109, 151, 167],
-        "plaster" | "stucco" | "render" => [228, 216, 195],
-        "wood" | "timber" | "wooden" => [155, 112, 74],
-        "metal" | "tin" | "metal_plates" | "steel" | "zinc" | "aluminium" => [145, 153, 161],
-        "copper" => [97, 139, 119],
-        "roof_tiles" | "tiles" | "tile" | "clay_tiles" | "terracotta" => [168, 79, 49],
-        "slate" => [77, 84, 93],
-        "tar_paper" | "bitumen" | "asphalt" | "felt" => [66, 67, 69],
-        "grass" | "green_roof" | "vegetation" => [100, 130, 67],
-        "thatch" => [166, 137, 89],
-        "plastic" | "vinyl" | "porcelain_stoneware" => [210, 208, 201],
+        "brick" | "bricks" | "red_brick" => ([173, 94, 67], Some(Brick)),
+        "stone" | "sandstone" | "limestone" => ([187, 168, 139], Some(Stone)),
+        "concrete" | "cement_block" | "concrete_block" | "concrete_panels" | "panel" | "panels" | "prefab" => ([161, 157, 150], Some(Panel)),
+        "glass" | "glassfront" => ([109, 151, 167], Some(Glass)),
+        "plaster" | "stucco" | "render" => ([228, 216, 195], Some(Plaster)),
+        "wood" | "timber" | "wooden" => ([155, 112, 74], Some(Timber)),
+        "metal" | "tin" | "metal_plates" | "steel" | "zinc" | "aluminium" => ([145, 153, 161], Some(Metal)),
+        "copper" => ([97, 139, 119], Some(Metal)),
+        "roof_tiles" | "tiles" | "tile" | "clay_tiles" | "terracotta" => ([168, 79, 49], Some(Stone)),
+        "slate" => ([77, 84, 93], Some(Stone)),
+        "tar_paper" | "bitumen" | "asphalt" | "felt" => ([66, 67, 69], None),
+        "grass" | "green_roof" | "vegetation" => ([100, 130, 67], None),
+        "thatch" => ([166, 137, 89], None),
+        "plastic" | "vinyl" | "porcelain_stoneware" => ([210, 208, 201], Some(Panel)),
         _ => return None,
     })
+}
+
+fn material(name: &str) -> Option<Rgb> {
+    finish(name).map(|(colour, _)| colour)
 }
 
 impl Appearance {
@@ -109,7 +134,10 @@ impl Appearance {
 
     pub fn retain(&mut self, older: &Self) {
         self.wall = self.wall.or(older.wall);
-        self.wall_material = self.wall_material.or(older.wall_material);
+        if self.wall_material.is_none() {
+            self.wall_material = older.wall_material;
+            self.facade = older.facade;
+        }
         self.roof = self.roof.or(older.roof);
         self.roof_material = self.roof_material.or(older.roof_material);
         self.shape = self.shape.or(older.shape);
@@ -126,13 +154,15 @@ impl Appearance {
     }
 
     pub(super) fn read<'a>(text: impl Fn(&str) -> &'a str, number: impl Fn(&str) -> Option<f32>) -> Self {
+        let wall_finish = text("building:material").split(';').find_map(finish);
         let shape = match text("roof:shape") {
             "" => text("building:roof:shape"),
             value => value,
         };
         Self {
             wall: colour(text("building:colour")).or_else(|| colour(text("building:color"))),
-            wall_material: material(text("building:material")),
+            wall_material: wall_finish.map(|(colour, _)| colour),
+            facade: wall_finish.and_then(|(_, kind)| kind),
             roof: colour(text("roof:colour")).or_else(|| colour(text("roof:color"))),
             roof_material: material(text("roof:material")),
             shape: match shape {
@@ -141,6 +171,11 @@ impl Appearance {
                 "hipped" => Some(Shape::Hipped),
                 "pyramidal" => Some(Shape::Pyramidal),
                 "skillion" => Some(Shape::Skillion),
+                "round" => Some(Shape::Round),
+                "dome" => Some(Shape::Dome),
+                "cone" => Some(Shape::Cone),
+                "gambrel" => Some(Shape::Gambrel),
+                "mansard" => Some(Shape::Mansard),
                 "" => None,
                 _ => Some(Shape::Flat),
             },
@@ -158,6 +193,12 @@ impl Appearance {
         }
     }
 
+    /// Reserve a negative range only for tagged walls. The offset is a whole
+    /// number of texture repeats so the original window grid stays aligned.
+    pub(super) fn wall_offset(&self, bays: f32) -> f32 {
+        self.facade.filter(|_| bays < 512.).map_or(0., |kind| -1024. * f32::from(kind as u8))
+    }
+
     pub(super) fn wall_colour(&self, fallback: [f64; 3]) -> [f64; 3] {
         self.wall.or(self.wall_material).map_or(fallback, |c| c.map(|v| f64::from(v) / 255.))
     }
@@ -167,7 +208,7 @@ impl Appearance {
     }
 }
 
-// A roof surface is the lower envelope of one to four planes. Clip each
+// A pitched roof is the lower envelope of its faces. Clip each
 // footprint triangle to the active plane, so ridges never bridge concave bays.
 #[derive(Clone, Copy)]
 struct Plane {
@@ -191,13 +232,15 @@ impl Plane {
 
 pub(super) struct Roof {
     planes: Vec<Plane>,
+    /// A dome uses several shrinking rings. A cone needs only the apex.
+    radial: Option<(Point, usize)>,
     pub rise: f64,
 }
 
 impl Roof {
     pub fn plan(style: Appearance, ring: &[Point], simple_house: bool, max_rise: f64) -> Option<Self> {
         let shape = style.shape.or_else(|| (simple_house || style.rise.is_some() || style.angle.is_some() || style.roof_levels.is_some()).then_some(Shape::Gabled))?;
-        if shape == Shape::Flat || max_rise <= 0. {
+        if shape == Shape::Flat || max_rise <= 0. || ring.len() < 3 {
             return None;
         }
         let (length, (dx, dz)) = ring
@@ -230,7 +273,7 @@ impl Roof {
         }
         let run = match shape {
             Shape::Skillion => b - a,
-            Shape::Hipped => (b - a).min(d - c) * 0.5,
+            Shape::Hipped | Shape::Mansard | Shape::Dome | Shape::Cone => (b - a).min(d - c) * 0.5,
             _ => (b - a) * 0.5,
         };
         let rise = if let Some(h) = style.rise {
@@ -246,21 +289,66 @@ impl Roof {
         if rise < 0.05 {
             return None;
         }
+        if matches!(shape, Shape::Dome | Shape::Cone) {
+            let centre = (ring.iter().map(|p| p.0).sum::<f64>() / ring.len() as f64, ring.iter().map(|p| p.1).sum::<f64>() / ring.len() as f64);
+            // The ring winds positively. Every edge must see the apex from
+            // inside. Otherwise a radial fan could cover an exterior recess.
+            if ring.iter().zip(ring.iter().cycle().skip(1)).any(|(a, b)| (b.0 - a.0) * (centre.1 - a.1) <= (b.1 - a.1) * (centre.0 - a.0)) {
+                return None;
+            }
+            return Some(Self { planes: Vec::new(), radial: Some((centre, if shape == Shape::Dome { 5 } else { 1 })), rise });
+        }
         let mut planes = vec![Plane { axis: normal, start: a, run }];
         if shape != Shape::Skillion {
             planes.push(Plane { axis: (-normal.0, -normal.1), start: -b, run });
         }
-        if matches!(shape, Shape::Hipped | Shape::Pyramidal) {
+        if matches!(shape, Shape::Hipped | Shape::Pyramidal | Shape::Mansard) {
             let run = if shape == Shape::Pyramidal { (d - c) * 0.5 } else { run };
             planes.push(Plane { axis, start: c, run });
             planes.push(Plane { axis: (-axis.0, -axis.1), start: -d, run });
         }
-        Some(Self { planes, rise })
+        // The same clipping code handles a barrel vault and a broken pitch.
+        // Each pair gives a fraction of the run and its fraction of the rise.
+        let profile: &[(f64, f64)] = match shape {
+            // Quarter ellipse sampled at 22.5 degree intervals, from eave to ridge.
+            Shape::Round => &[(0., 0.), (0.07612, 0.38268), (0.29289, 0.70711), (0.61732, 0.92388), (1., 1.)],
+            Shape::Gambrel | Shape::Mansard => &[(0., 0.), (0.3, 0.7), (1., 1.)],
+            _ => &[],
+        };
+        if !profile.is_empty() {
+            planes = planes
+                .into_iter()
+                .flat_map(|plane| {
+                    profile.windows(2).map(move |pair| {
+                        let ((x0, y0), (x1, y1)) = (pair[0], pair[1]);
+                        let run = plane.run * (x1 - x0) / (y1 - y0);
+                        Plane { axis: plane.axis, start: plane.start + x0 * plane.run - y0 * run, run }
+                    })
+                })
+                .collect();
+        }
+        Some(Self { planes, radial: None, rise })
     }
 
     pub fn draw(&self, mesh: &mut BuildingMesh, ring: &[Point], eaves: f64, roof: [f32; 3], wall: [f32; 3]) {
         let uv = [[0.04; 2]; 3];
         let at = |p: Point, h: f64| [p.0, eaves + self.rise * h.clamp(0., 1.), p.1];
+        if let Some((centre, steps)) = self.radial {
+            let mut lower = (0., 1.);
+            for i in 1..=steps {
+                let upper = if i == steps { (1., 0.) } else { (std::f64::consts::FRAC_PI_2 * i as f64 / steps as f64).sin_cos() };
+                let row = |p, (h, scale)| at(mix(centre, p, scale), h);
+                for (&a, &b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+                    let (lo_a, lo_b, hi_b) = (row(a, lower), row(b, lower), row(b, upper));
+                    mesh.triangle([lo_a, lo_b, hi_b], [0., 1., 0.], [roof; 3], uv);
+                    if i < steps {
+                        mesh.triangle([lo_a, hi_b, row(a, upper)], [0., 1., 0.], [roof; 3], uv);
+                    }
+                }
+                lower = upper;
+            }
+            return;
+        }
         let triangles = triangulate(ring);
         let mut polygon = Vec::with_capacity(8);
         let mut next = Vec::with_capacity(8);
@@ -351,11 +439,43 @@ mod tests {
         f[0].appearance.roof = None;
         let material_mesh = build(&f);
         assert_ne!(material_mesh.colors, mesh.colors);
-        f[0].appearance = Appearance::default();
+        f[0].appearance.facade = None;
+        f[0].appearance.wall_material = None;
         let plain = build(&f);
         assert_ne!(material_mesh.colors, plain.colors);
         assert_eq!(roof(&mesh), roof(&plain));
         assert_eq!(plain.colors, build(&f).colors);
+        assert_eq!(mesh.positions, plain.positions);
+        let mut tagged = false;
+        for (u, original) in mesh.uvs.chunks_exact(2).zip(plain.uvs.chunks_exact(2)) {
+            if u[0] < -512. {
+                tagged = true;
+                assert_eq!(u[0] + 1024., original[0]);
+            } else {
+                assert_eq!(u[0], original[0]);
+            }
+            assert_eq!(u[1], original[1]);
+        }
+        assert!(tagged);
+    }
+
+    #[test]
+    fn mapped_colour_and_window_phase_are_independent_of_material() {
+        for (index, tag) in ["brick", "stone", "concrete_panels", "glass", "wood", "metal_plates", "plaster"].into_iter().enumerate() {
+            let style = Appearance::from_tags(&HashMap::from([("building:colour".into(), "#fff".into()), ("building:material".into(), tag.into())]));
+            let cached: Appearance = serde_json::from_str(&serde_json::to_string(&style).unwrap()).unwrap();
+            assert_eq!(cached.wall_colour([0.; 3]), [1.; 3]);
+            let u = cached.wall_offset(6.);
+            assert_eq!(u, -1024. * (index + 1) as f32);
+            assert_eq!((0.5 - (u + 6.) / 1024.).floor(), (index + 1) as f32);
+            assert_eq!(cached.wall_offset(512.), 0.);
+            let mut merged = Appearance::default();
+            merged.retain(&cached);
+            assert_eq!(merged, cached);
+        }
+        let unknown = Appearance::from_tags(&HashMap::from([("building:material".into(), "unrecognised".into())]));
+        assert_eq!(unknown.wall_offset(7.), 0.);
+        assert_eq!(unknown.wall_colour([0.3; 3]), [0.3; 3]);
     }
 
     #[test]
@@ -374,6 +494,32 @@ mod tests {
     }
 
     #[test]
+    fn curved_and_broken_roofs_keep_eaves_peak_and_footprint() {
+        let ring = [(0., 0.), (18., 0.), (18., 12.), (0., 12.)];
+        let plan = |shape: &str, ring: &[Point]| {
+            let style = Appearance::from_tags(&HashMap::from([("roof:shape".into(), shape.into()), ("roof:height".into(), "9".into())]));
+            let cached: Appearance = serde_json::from_str(&serde_json::to_string(&style).unwrap()).unwrap();
+            Roof::plan(cached, ring, false, 4.)
+        };
+        for shape in ["round", "dome", "cone", "gambrel", "mansard"] {
+            let roof = plan(shape, &ring).unwrap();
+            let mut mesh = BuildingMesh::default();
+            roof.draw(&mut mesh, &ring, 12., [1.; 3], [0.; 3]);
+            let points = || mesh.positions.chunks_exact(3);
+            assert!(mesh.normals.iter().all(|n| n.is_finite()));
+            assert!(points().all(|p| (0.0..=18.).contains(&p[0]) && (12.0..=16.).contains(&p[1]) && (0.0..=12.).contains(&p[2])), "{shape}");
+            assert!(points().any(|p| p[1] == 12.) && points().any(|p| p[1] == 16.), "{shape}");
+            assert_eq!(points().any(|p| p[1] > 12.001 && p[1] < 15.999), shape != "cone", "{shape}");
+            let area: f32 = mesh.positions.chunks_exact(9).map(|p| ((p[3] - p[0]) * (p[8] - p[2]) - (p[6] - p[0]) * (p[5] - p[2])).abs() / 2.).sum();
+            assert!((area - 216.).abs() < 0.01, "{shape} {area}");
+        }
+        let u_shape = [(0., 0.), (18., 0.), (18., 12.), (15., 12.), (15., 2.), (3., 2.), (3., 12.), (0., 12.)];
+        assert!(plan("dome", &u_shape).is_none());
+        assert!(plan("cone", &u_shape).is_none());
+        assert!(plan("round", &[(0., 0.), (1., 0.), (2., 0.)]).is_none());
+    }
+
+    #[test]
     fn roof_dimensions_and_concave_footprints() {
         let ring = [(0., 0.), (20., 0.), (20., 5.), (10., 5.), (10., 10.), (0., 10.)];
         let plan = |shape: &str, tag: &str, value: &str| Roof::plan(Appearance::from_tags(&HashMap::from([("roof:shape".into(), shape.into()), (tag.into(), value.into())])), &ring, true, 7.);
@@ -384,7 +530,7 @@ mod tests {
         assert!((plan("gabled", "roof:angle", "45").unwrap().rise - 5.).abs() < 1e-6);
         let east = plan("skillion", "roof:direction", "90").unwrap();
         assert!(east.planes[0].height((0., 0.)) > east.planes[0].height((20., 0.)));
-        for shape in ["gabled", "skillion", "hipped", "pyramidal"] {
+        for shape in ["gabled", "skillion", "hipped", "pyramidal", "round", "gambrel", "mansard"] {
             let roof = plan(shape, "roof:height", "3").unwrap();
             let mut mesh = BuildingMesh::default();
             roof.draw(&mut mesh, &ring, 12., [1.; 3], [0.; 3]);

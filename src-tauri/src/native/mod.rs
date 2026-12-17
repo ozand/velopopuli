@@ -1575,6 +1575,16 @@ fn write_png(path: &std::path::Path, w: u32, h: u32, rgba: &[u8]) -> Result<(), 
 mod tests {
     use velopopuli_core::gpx::{build_route, RawPoint};
 
+    #[test]
+    fn native_facade_shader_validates() {
+        use wgpu::naga::{
+            front::wgsl,
+            valid::{Capabilities, ValidationFlags, Validator},
+        };
+        let shader = wgsl::parse_str(include_str!("shader.wgsl")).unwrap();
+        Validator::new(ValidationFlags::all(), Capabilities::empty()).validate(&shader).unwrap();
+    }
+
     /// A rider going round a tight circle turns a little for every bit ridden, never in steps,
     /// moves on a path without kinks, faces along it, and leans into the turn.
     #[test]

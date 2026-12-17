@@ -44,6 +44,60 @@ export function windowTexture(): THREE.CanvasTexture {
   return texture
 }
 
+/** Facade IDs come from integral offsets in the repeating window UVs. Keep
+ * dimensions in metres so mortar and cladding retain their scale between
+ * buildings. The window texture masks the pattern out of the panes and frame. */
+function facadeMaterial(): THREE.MeshLambertMaterial {
+  const material = new THREE.MeshLambertMaterial({ vertexColors: true, map: windowTexture() })
+  material.onBeforeCompile = (shader) => {
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nvarying vec2 vWallMetres;')
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\nvWallMetres = vec2(dot(position.xz, vec2(-normal.z, normal.x)), position.y);')
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+varying vec2 vWallMetres;
+// Same material IDs and joint sizes as native/shader.wgsl.
+float wallShade(float kind, vec2 p, vec2 uv, float pixel) {
+  vec2 size = vec2(0.26, 0.083);
+  float joint = 0.012;
+  float contrast = 0.65;
+  if (kind < 2.5) {
+    if (kind > 1.5) { size = vec2(0.65, 0.32); joint = 0.022; }
+    p.x += 0.5 * size.x * mod(floor(p.y / size.y), 2.0);
+  } else if (kind < 4.5) {
+    // Match the nearest whole bay and storey instead of cutting through windows.
+    p = uv * vec2(3.2, 3.0);
+    size = kind < 3.5 ? vec2(3.2, 3.0) : vec2(1.6, 1.5);
+    joint = 0.055;
+    contrast = kind < 3.5 ? 0.5 : 0.82;
+  } else if (kind < 6.5) {
+    size = kind < 5.5 ? vec2(3.6, 0.18) : vec2(0.32, 3.0);
+    joint = 0.022;
+  } else {
+    return 1.0 - 0.09 * fract(dot(floor(p * 22.0), vec2(0.371, 0.733))) * (1.0 - smoothstep(0.02, 0.09, pixel));
+  }
+  vec2 dist = abs(fract(p / size + 0.5) - 0.5) * size;
+  float line = 1.0 - smoothstep(0.0, joint + pixel, min(dist.x, dist.y));
+  float fade = 1.0 - smoothstep(0.35, 1.0, pixel / min(size.x, size.y));
+  return 1.0 - contrast * line * fade * joint / (joint + pixel);
+}`
+      )
+      .replace(
+        '#include <map_fragment>',
+        `#include <map_fragment>
+vec2 footprint = fwidth(vWallMetres);
+if (vMapUv.x < -512.0) {
+  float kind = floor(0.5 - vMapUv.x / 1024.0);
+  float shade = wallShade(kind, vWallMetres, vec2(vMapUv.x + kind * 1024.0, vMapUv.y), max(footprint.x, footprint.y));
+  diffuseColor.rgb *= mix(1.0, shade, smoothstep(0.76, 0.99, sampledDiffuseColor.r));
+}`
+      )
+  }
+  return material
+}
+
 /**
  * Surface of the roads around the route. The first 128 px panel holds the
  * fallback centre line and a blank sample for vertex colours. Each following
@@ -153,7 +207,7 @@ export class Terrain {
   private treesAt = { x: Infinity, z: Infinity }
   private treeMaterial = treeMaterial()
   private spriteMaterial: THREE.MeshLambertMaterial | null = null
-  private buildingMaterial = new THREE.MeshLambertMaterial({ vertexColors: true, map: windowTexture() })
+  private buildingMaterial = facadeMaterial()
   // Slightly see-through, with a sheen where the sun catches it.
   private waterMaterial = new THREE.MeshPhongMaterial({ vertexColors: true, transparent: true, opacity: 0.86, shininess: 90, specular: 0x8899aa })
   // Roads lie on the ground and are painted over it, lesser ways first: they are drawn after

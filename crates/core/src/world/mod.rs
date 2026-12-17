@@ -23,6 +23,7 @@ mod scenery;
 mod structures;
 mod surface;
 mod trees;
+mod vegetation;
 mod venue;
 mod water_clip;
 
@@ -244,6 +245,9 @@ impl World {
             left_traffic: false,
             venue: None,
         };
+        if road_ride {
+            world.align_verges(scenery);
+        }
         world.junctions = world.find_junctions(junction_points);
         world.ride_pavement = world.ride_pavement();
         world.mapped_intervals = world.mapped_intervals();
@@ -252,11 +256,7 @@ impl World {
             // Determine the banks before fitting bridge decks to the visible surface.
             let line: Vec<_> = world.route.x.iter().copied().zip(world.route.z.iter().copied()).collect();
             let gap_grade = profiles::corridor_profile(&line, profiles::NEARBY_PROFILE_RADIUS, |x, z| world.field.roadbed_ground(x, z));
-            for (i, elevation) in world.ride_pavement.iter_mut().enumerate() {
-                if elevation.is_none() && world.field.kinds()[i] == OPEN && !world.scene.fords.iter().any(|&f| f.abs_diff(i) <= 1) {
-                    *elevation = Some(gap_grade[i] + ROAD_LIFT);
-                }
-            }
+            world.fit_pavement_gaps(&gap_grade);
             world.field.fit_bridges(&world.ride_pavement);
             world.underpasses = world.find_underpasses();
             // Shared decks also affect the pavement immediately outside their
@@ -801,6 +801,11 @@ impl World {
         };
         let mut laid = TriMesh::default();
         ground.lay_network(&mut laid, scene.roads_in(cx, cz), &scene.marked_crossings, &scene.road_marks);
+        // The narrow soil band is solid ground. Keep it in the depth-writing
+        // geometry so it cannot paint over crossings or adjacent road markings.
+        if self.road_ride {
+            self.verge_surface(cx, cz, &mut mesh.buildings);
+        }
         mesh.roads = laid;
 
         let streams = scene.strips.get(&(cx, cz)).map_or(&[][..], |v| v);
@@ -831,9 +836,12 @@ impl World {
         // `seed` makes each tree's random numbers; `wood` says whether it stands among others.
         let mut grow = |tx: f64, tz: f64, ty: f64, wood: bool, seed: (i32, i32)| {
             let r = |salt: i32| hash2(seed.0.wrapping_mul(31).wrapping_add(salt), seed.1.wrapping_mul(17).wrapping_sub(salt.wrapping_mul(7)));
-            let kind = climate.kind_at((tx, tz), ty, wood, r(1), r(2));
+            // Wooded parks share the existing forest budget. Replace a few
+            // procedural canopy slots with low shrubs, leaving surveyed trees alone.
+            let understory = self.road_ride && wood && scene.park.at(tx, tz) && r(6) < 0.18;
+            let kind = if understory { BUSH } else { climate.kind_at((tx, tz), ty, wood, r(1), r(2)) };
             let width = 0.75 + r(3) * 0.55;
-            let tall = width * (0.88 + r(4) * 0.3);
+            let tall = if understory { 0.38 + r(4) * 0.34 } else { width * (0.88 + r(4) * 0.3) };
             let shade = 0.82 + r(5) * 0.36;
             planted.push((kind, [tx as f32, (ty - 0.2) as f32, tz as f32, (r(7) * std::f64::consts::TAU) as f32, width as f32, tall as f32, kind as f32, shade as f32]));
         };
@@ -1028,11 +1036,14 @@ impl World {
             let tx = x0 + hash2(cx.wrapping_mul(131).wrapping_add(k), cz.wrapping_mul(17).wrapping_sub(k)) * CHUNK;
             let tz = z0 + hash2(cx.wrapping_mul(29).wrapping_sub(k), cz.wrapping_mul(113).wrapping_add(k * 7)) * CHUNK;
             let wood = fbm(tx / 260.0 + 9.0, tz / 260.0 - 4.0);
-            if wood < -0.05 + hash2(k, cx.wrapping_add(cz)) * 0.25 || scene.forest.at(tx, tz) {
+            if wood < -0.05 + hash2(k, cx.wrapping_add(cz)) * 0.25 || scene.forest.at(tx, tz) || (self.road_ride && vegetation::managed(scene, (cx, cz), (tx, tz))) {
                 continue;
             }
             let Some(ty) = plant(tx, tz) else { continue };
             grow(tx, tz, ty, !mapped, (cx.wrapping_mul(4099).wrapping_add(k), cz.wrapping_mul(8191).wrapping_sub(k)));
+        }
+        if self.road_ride {
+            vegetation::fill(scene, (cx, cz), plant, &mut planted);
         }
         planted.sort_by_key(|t| t.0);
         mesh.trees = planted.iter().flat_map(|t| t.1).collect();

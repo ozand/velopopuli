@@ -414,6 +414,8 @@ pub fn parse_tile(bytes: &[u8], zoom: u32, tx: u32, ty: u32) -> Option<MapTile> 
                 ("land" | "water_polygons", POLYGON) => {
                     let kind = match (layer.name, layer.text(f, "kind")) {
                         ("land", "forest") => AreaKind::Forest,
+                        ("land", "park" | "garden") => AreaKind::Park,
+                        ("land", "grass") => AreaKind::Grass,
                         ("water_polygons", _) => AreaKind::Water,
                         _ => continue,
                     };
@@ -557,6 +559,26 @@ mod tests {
         let buildings = parse_building_tile(&tile, MAP_ZOOM, 9904, 5112).unwrap();
         assert_eq!(buildings.len(), 1);
         assert_eq!(buildings[0].holes[0].len(), 5);
+    }
+
+    #[test]
+    fn shortbread_green_space_is_distinct_from_woods_and_playgrounds() {
+        let mut tile = Vec::new();
+        for kind in ["park", "garden", "grass", "forest", "playground"] {
+            let mut layer = Vec::new();
+            nested(&mut layer, 1, b"land");
+            nested(&mut layer, 3, b"kind");
+            let mut value = Vec::new();
+            nested(&mut value, 1, kind.as_bytes());
+            nested(&mut layer, 4, &value);
+            let mut feature = vec![3 << 3, POLYGON as u8];
+            nested(&mut feature, 2, &[0, 0]);
+            nested(&mut feature, 4, &[9, 20, 20, 26, 100, 0, 0, 100, 99, 0, 15]);
+            nested(&mut layer, 2, &feature);
+            nested(&mut tile, 3, &layer);
+        }
+        let parsed = parse_tile(&tile, MAP_ZOOM, 9904, 5112).unwrap();
+        assert_eq!(parsed.areas.iter().map(|a| a.kind).collect::<Vec<_>>(), [AreaKind::Park, AreaKind::Park, AreaKind::Grass, AreaKind::Forest]);
     }
 
     #[test]

@@ -596,8 +596,9 @@ impl Buildings {
                         // aligned at the corners, independently of the visible foundation height.
                         let bays = ((c.0 - a.0).hypot(c.1 - a.1) / BAY).round().max(1.0) as f32;
                         let down = ((top - window_base) / pitch) as f32;
-                        mesh.triangle([at(a, window_base), at(c, window_base), at(c, top)], out, [wall_sill, wall_sill, wall_top], [[0.0, down], [bays, down], [bays, 0.0]]);
-                        mesh.triangle([at(a, window_base), at(c, top), at(a, top)], out, [wall_sill, wall_top, wall_top], [[0.0, down], [bays, 0.0], [0.0, 0.0]]);
+                        let u = b.appearance.wall_offset(bays);
+                        mesh.triangle([at(a, window_base), at(c, window_base), at(c, top)], out, [wall_sill, wall_sill, wall_top], [[u, down], [u + bays, down], [u + bays, 0.0]]);
+                        mesh.triangle([at(a, window_base), at(c, top), at(a, top)], out, [wall_sill, wall_top, wall_top], [[u, down], [u + bays, 0.0], [u, 0.0]]);
                     }
                 }
             }

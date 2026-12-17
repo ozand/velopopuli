@@ -20,7 +20,7 @@ Map data is cached per route in the store (see [Data and diagnostics](data-and-d
 - `buildings-<route id>`: footprints, refreshed after 180 days. Completed 20 km stretches survive a failed request. The next load after one hour retries outstanding stretches, rotating past a failing stretch. Tile outlines fill gaps. Matching uses the extent of the footprint because tile IDs differ from OSM IDs.
 - `scenery-<route id>`: everything else, refreshed after 180 days.
 
-Building format 5 and scenery format 7 use road detail version 13 (`WAY_TAGS`). Keep older caches readable offline and change the corresponding version when adding new tags. Both queries keep completed stretches and retry outstanding stretches on the next load after an hour.
+Building format 6 and scenery format 8 use road detail version 14 (`WAY_TAGS`). Keep older caches readable offline and change the corresponding version when adding new tags. Both queries keep completed stretches and retry outstanding stretches on the next load after an hour.
 
 Open **OSM queries** under the ride mini-map to see how many stretches returned a complete reply for each requested layer. One stretch may cover less than 20 km. A complete reply can be empty. A separate count shows how many cached building outlines and parts have a usable height or storey count, before visibility and route clearance checks. Neither measure estimates the completeness of OpenStreetMap itself.
 
@@ -81,7 +81,7 @@ Road Ride uses the same OSM way-detail request for bridge outlines, bridge ways,
 - Fit a bridge between the visible approach heights. Use this same grade for the rider, deck, markings and side structures. Keep the recorded training profile separate. Reserve clearance on lower streets and tram tracks crossing the span.
 - Where tram tracks occupy a narrow gap between aligned carriageways, extend the paving under the rails. Keep ballast on a separate reservation. At a road crossing the rail heads follow the pavement.
 - Compare a competing sidewalk or exit with the surface occupied by the recorded track. Prefer a connected through street on an ambiguous approach. Preserve confident runs on separate paths and departures onto mapped links.
-- For buildings, prefer measured heights and storeys. Use building type and a stable footprint-based estimate when needed. Building cache format 5 also keeps finishes, roof geometry, vertical offsets and courtyard rings.
+- For buildings, prefer measured heights and storeys. Use building type and a stable footprint-based estimate when needed. Building cache format 6 keeps material identity, finishes, roof geometry, vertical offsets and courtyard rings.
 
 ### Matching the route to the map
 
@@ -125,7 +125,11 @@ Lit and unlit parts come back separately (`ride_structures`).
 
 [`buildings.rs`](../../crates/core/src/world/buildings.rs) extrudes OpenStreetMap footprints within 350 m of the route into simple blocks standing on the terrain. Height comes from `height`, or `building:levels` × 3 m + 1 m, else a typical height for the building's kind (3 m for a shed, 6.5 m for a house, and so on). The window count uses mapped levels independently of the height. When the tags imply less than 2 m per storey, the height determines the envelope and the windows use the usual 3 m spacing. Underground buildings and canopies (`building=roof`) are left out. Ground-level volumes have a minimum route clearance of 5.5 m. Elevated parts use `min_height` or `building:min_level`. The generator joins closed multipolygon rings, leaves courtyards open, and suppresses a parent when ground parts cover at least 95% of its footprint.
 
-[Appearance](../../crates/core/src/world/appearance.rs) prefers explicit wall and roof colours, then material colours, then the existing palette. A colour list uses the first supported entry. Roofs support flat, gabled, hipped, pyramidal and skillion forms. Roof height, slope, levels and orientation guide the geometry. Courtyards and unsupported shapes use a flat cap. No texture downloads are needed.
+[Appearance](../../crates/core/src/world/appearance.rs) prefers explicit wall and roof colours, then material colours, then the existing palette. A colour list uses the first supported entry. Roofs support flat, gabled, hipped, pyramidal, skillion, round, dome, cone, gambrel and mansard forms. Roof height, slope, levels and orientation guide the geometry. Courtyards and unsupported shapes use a flat cap. The WebGL and native shaders apply metre-scale brick, stone, panel, glass, timber, metal or plaster patterns to tagged walls. Windows retain their original spacing and the patterns fade at a distance. No texture downloads are needed.
+
+## Road and pavement heights
+
+Road Ride samples nearby mapped footways and cycleways at intervals of at most 4 m. Their surface profiles approach the street grade across a narrow verge, with shorter reach for a crossing. Independent levels are preserved at retaining walls and embankments and when the elevation difference reaches 3 m. A grass strip can span facing pavement edges within 4.5 m and 18 cm of one another. This closes the visible depression when the coarser terrain triangles fall towards water. A narrow street-to-path transition interpolates between the two surfaces. At longer gaps only the endpoint correction fades over the first and last 25 m. Bridge, tunnel and ford samples stay outside this interpolation. These corrections affect the displayed route, leaving recorded elevations and training resistance intact.
 
 ## Street detail
 
@@ -133,11 +137,11 @@ Lit and unlit parts come back separately (`ride_structures`).
 
 [Bicycle matching](../../crates/core/src/world/road_match.rs) considers bicycle access, directional exceptions and contraflow. A nearby route relation can break a close tie. Membership alone cannot displace a reliable recorded alignment. Only member references and roles are needed from a relation. The renderer never fetches the complete geometry of a distant touring route.
 
-[Street objects](../../crates/core/src/world/objects.rs) use mapped nodes for lamps, signs, signals, transit stops and shelters. A control point on the carriageway can move to the verge. Signs are schematic. Positions are indexed once and grounded on the final terrain when a chunk is built.
+[Street objects](../../crates/core/src/world/objects.rs) use mapped nodes for lamps, signs, signals, transit stops and shelters. A control point on the carriageway can move to the verge. Signs include stop, give-way, no-entry and numeric speed limits when mapped. Transit stops use pictograms. Shelters and benches require map evidence. Positions are indexed once and grounded on the final terrain when a chunk is built.
 
 ## Trees
 
-Individual mapped trees take precedence over interpolated tree rows. Spacing continues around bends and defaults to 8 m. Available height, crown diameter, genus and leaf type inform the tree model. Mapped objects reserve space before procedural placement.
+Individual mapped trees take precedence over interpolated tree rows. Spacing continues around bends and defaults to 8 m. Available height, crown diameter, genus and leaf type inform the tree model. Mapped objects reserve space before procedural placement. Extra street trees require mapped grass or a short gap in a surveyed row. Park and garden polygons allow low shrubs near greenery. Wooded parks reuse some forest planting positions for understory to keep the instance budget bounded.
 
 [`trees.rs`](../../crates/core/src/world/trees.rs): six kinds (spruce, pine, broadleaf, birch, a narrow column like a cypress or poplar, and a bush), each one shared low-poly model drawn many times over.
 
