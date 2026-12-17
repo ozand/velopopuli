@@ -5,7 +5,7 @@
 use super::height::{smoothstep, BLEND, BRIDGE, TUNNEL};
 use super::mesh::TriMesh;
 use super::scenery::{runs, Deck, Overbridge};
-use super::{World, DECK_DEPTH, ROAD_LIFT};
+use super::{World, DECK_DEPTH, ROAD_LIFT, ROAD_SECTION};
 
 /// One mesh for the whole route, like the road.
 #[derive(Default)]
@@ -86,8 +86,45 @@ impl World {
         }
         if let Some(venue) = &self.venue {
             venue.dress(self, &mut out.lit);
+        } else {
+            self.paint_cycle_lanes(&mut out);
         }
         out
+    }
+
+    /// Paint the inside edge of a mapped bicycle lane on the existing road mesh.
+    fn paint_cycle_lanes(&self, out: &mut Structures) {
+        let lanes = &self.scene.cycle_lanes;
+        if lanes.iter().flatten().all(Option::is_none) {
+            return;
+        }
+
+        let road = self.road();
+        let kind = self.field.kinds();
+        let sections = road.looks.len();
+        let n = lanes.len();
+        let paint = rgb([0.89, 0.88, 0.85]);
+        let surface = |section: usize, side: usize, width: f64, offset: f64| {
+            let at = (section * ROAD_SECTION + 2) * 3;
+            let right = &road.positions[at..at + 3];
+            let left = &road.positions[at + 3..at + 6];
+            let span = ((left[0] - right[0]) as f64).hypot((left[2] - right[2]) as f64);
+            let inset = (width.min(span * 0.45) + offset) / span.max(0.1);
+            let t = if side == 0 { 1.0 - inset } else { inset };
+            let mut point = [0, 1, 2].map(|i| right[i] as f64 + (left[i] as f64 - right[i] as f64) * t);
+            point[1] += 0.025;
+            point
+        };
+
+        for j in 0..sections - 1 {
+            let (a, b) = (j % n, (j + 1) % n);
+            let mesh = if kind[a] == TUNNEL && kind[b] == TUNNEL { &mut out.unlit } else { &mut out.lit };
+            for side in 0..2 {
+                let (Some(from), Some(to)) = (lanes[a][side], lanes[b][side]) else { continue };
+                let corners = [surface(j, side, from, -0.06), surface(j, side, from, 0.06), surface(j + 1, side, to, 0.06), surface(j + 1, side, to, -0.06)];
+                mesh.quad(corners, [0.0, 1.0, 0.0], [paint; 4]);
+            }
+        }
     }
 
     /// Four walls of an upright block with the given footprint.

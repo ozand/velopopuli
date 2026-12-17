@@ -48,8 +48,12 @@ pub struct Waterway {
 pub enum RoadKind {
     /// An unsurfaced footpath or bridleway.
     Path,
-    /// A made-up footway, cycleway or flight of steps.
+    /// A pedestrian footway.
     Footway,
+    /// A flight of steps.
+    Steps,
+    /// A separately mapped bicycle path.
+    Cycleway,
     /// A farm or forest track.
     Track,
     /// A pedestrian street.
@@ -71,7 +75,8 @@ impl RoadKind {
     pub fn width(self) -> f64 {
         match self {
             RoadKind::Path => 1.2,
-            RoadKind::Footway => 1.8,
+            RoadKind::Footway | RoadKind::Steps => 1.8,
+            RoadKind::Cycleway => 2.5,
             RoadKind::Track => 2.8,
             RoadKind::Pedestrian => 4.0,
             RoadKind::Service => 3.6,
@@ -85,6 +90,10 @@ impl RoadKind {
 
     pub fn is_rail(self) -> bool {
         matches!(self, RoadKind::Tram | RoadKind::Rail)
+    }
+
+    pub fn is_path(self) -> bool {
+        matches!(self, RoadKind::Path | RoadKind::Footway | RoadKind::Steps | RoadKind::Cycleway)
     }
 
     /// Whether it is built level across, cut into a hillside and carried on embankments. Paths,
@@ -103,6 +112,8 @@ impl RoadKind {
         match self {
             RoadKind::Path => [0.56, 0.50, 0.38],
             RoadKind::Footway => [0.60, 0.59, 0.56],
+            RoadKind::Steps => [0.51, 0.50, 0.48],
+            RoadKind::Cycleway => [0.30, 0.31, 0.33],
             RoadKind::Track => [0.53, 0.48, 0.38],
             RoadKind::Pedestrian => [0.64, 0.62, 0.58],
             RoadKind::Service => [0.29, 0.30, 0.32],
@@ -120,6 +131,8 @@ pub struct Road {
     /// One carriageway of a divided road, a slip road, or part of a roundabout.
     #[serde(default)]
     pub oneway: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bicycle: Option<super::surface::BicycleAccess>,
     pub line: Vec<[f64; 2]>,
 }
 
@@ -356,6 +369,8 @@ pub struct Scene {
     pub widths: Vec<f64>,
     /// Whether the route's road is a main road with a centre line, per route sample.
     pub marked: Vec<bool>,
+    /// Reserved lane widths on the left and right in the direction of the ride.
+    pub(super) cycle_lanes: Vec<[Option<f64>; 2]>,
     /// Where the route is on a trail rather than a road, per route sample.
     pub trails: Vec<Option<super::surface::Trail>>,
     /// The trail's cross-slope (rise per metre across) per route sample: berms on tight turns.
@@ -624,7 +639,7 @@ impl<'a> Beside<'a> {
         }
         let reach = if road.oneway {
             SAME_ONEWAY_M
-        } else if matches!(road.kind, RoadKind::Path | RoadKind::Footway) {
+        } else if road.kind.is_path() {
             SAME_PATH_M
         } else {
             SAME_ROAD_M
@@ -846,6 +861,7 @@ struct RouteRoad {
     surfaces: Vec<super::surface::Surface>,
     widths: Vec<f64>,
     marked: Vec<bool>,
+    cycle_lanes: Vec<[Option<f64>; 2]>,
     trails: Vec<Option<super::surface::Trail>>,
 }
 
@@ -872,6 +888,7 @@ fn route_road(route: &Route, beside: &Beside, kinds: &[Option<RoadKind>], mapped
             Some(RoadKind::Pedestrian) => 4.5,
             Some(RoadKind::Service) => 3.5,
             Some(RoadKind::Track) => 3.0,
+            Some(kind @ (RoadKind::Cycleway | RoadKind::Steps)) => kind.width(),
             Some(RoadKind::Footway) => 2.5,
             Some(RoadKind::Path) => TRAIL_WIDTH,
             // Nothing mapped alongside: a recorded track off the map, or no map at all.
@@ -881,6 +898,7 @@ fn route_road(route: &Route, beside: &Beside, kinds: &[Option<RoadKind>], mapped
     // The tiles don't say whether a path is paved; the tags below do, where they can be had.
     let mut trails: Vec<Option<Trail>> = kinds.iter().map(|k| matches!(k, Some(RoadKind::Path)).then(Trail::default)).collect();
     // Mapped tags, on the stretches of road that run along the route (not ones crossing it).
+    let mut cycle_lanes = vec![[None; 2]; route.n];
     let mut best = vec![f64::INFINITY; route.n];
     for way in mapped {
         let trail = is_trail(&way.highway, way.surface, way.mtb, way.hiking).then(|| match way.mtb {
@@ -896,9 +914,12 @@ fn route_road(route: &Route, beside: &Beside, kinds: &[Option<RoadKind>], mapped
             }
             let mid = ((w[0].0 + w[1].0) / 2.0, (w[0].1 + w[1].1) / 2.0);
             let Some(i) = beside.nearest(mid, SAME_ROAD_M) else { continue };
-            let d = (route.x[i] - mid.0).hypot(route.z[i] - mid.1);
-            if d < best[i] {
-                best[i] = d;
+            let at = (route.x[i], route.z[i]);
+            let nearest = nearest_on_segment(at, w[0], w[1]);
+            let d = (at.0 - nearest.0).hypot(at.1 - nearest.1);
+            let score = d + way.bicycle.map_or(0.0, super::surface::BicycleAccess::match_penalty);
+            if score < best[i] {
+                best[i] = score;
                 match (way.surface, trail) {
                     (Some(s), _) => surfaces[i] = s,
                     // An untagged trail is earth.
@@ -910,6 +931,12 @@ fn route_road(route: &Route, beside: &Beside, kinds: &[Option<RoadKind>], mapped
                 }
                 marked[i] = highway_marked(&way.highway);
                 trails[i] = trail;
+                let mut lanes = way.cycle_lanes.unwrap_or([None; 2]);
+                let (a, b) = (i.saturating_sub(1), (i + 1).min(route.n - 1));
+                if (route.x[b] - route.x[a]) * (w[1].0 - w[0].0) + (route.z[b] - route.z[a]) * (w[1].1 - w[0].1) < 0.0 {
+                    lanes.swap(0, 1);
+                }
+                cycle_lanes[i] = lanes;
             }
         }
     }
@@ -941,13 +968,14 @@ fn route_road(route: &Route, beside: &Beside, kinds: &[Option<RoadKind>], mapped
     tidy(&mut surfaces, min_run);
     // A trail for less than a short stretch (a path's end at a junction) is mapping noise too.
     tidy(&mut trails, min_run);
-    for (w, trail) in widths.iter_mut().zip(&trails) {
-        *w = w.clamp(if trail.is_some() { TRAIL_MIN_WIDTH } else { MIN_WIDTH }, MAX_WIDTH);
+    for (i, (w, trail)) in widths.iter_mut().zip(&trails).enumerate() {
+        let minimum = if trail.is_some() || kinds[i].is_some_and(RoadKind::is_path) { TRAIL_MIN_WIDTH } else { MIN_WIDTH };
+        *w = w.clamp(minimum, MAX_WIDTH);
     }
     smooth_widths(&mut widths, ((40.0 / route.step).round() as usize) | 1);
     // Like surfaces, a change of markings for less than a short stretch is mapping noise.
     tidy(&mut marked, min_run);
-    RouteRoad { surfaces, widths, marked, trails }
+    RouteRoad { surfaces, widths, marked, cycle_lanes, trails }
 }
 
 impl Scene {
@@ -1032,6 +1060,7 @@ impl Scene {
         let covered: Vec<bool> = (0..route.n).map(|i| scene.covers(route, route.x[i], route.z[i])).collect();
         let road = route_road(route, &beside, &nearest_kind, &scenery.ways, &covered);
         (scene.surfaces, scene.widths, scene.marked, scene.trails) = (road.surfaces, road.widths, road.marked, road.trails);
+        scene.cycle_lanes = road.cycle_lanes;
         scene.banks = super::berms::banks(route, &scene.trails, &scene.widths, &scene.kinds);
         let streams: Vec<Vec<(f64, f64)>> = scenery.waterways.iter().filter(|w| w.kind == WaterwayKind::Stream).map(|w| local(&w.line)).collect();
         let mapped_fords: Vec<_> = scenery.mapped_fords.iter().filter_map(|p| beside.nearest(route.to_local(p[0], p[1]), SAME_PATH_M)).collect();

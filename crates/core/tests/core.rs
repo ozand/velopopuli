@@ -1303,11 +1303,11 @@ mod vector_tiles {
         let found = parse_tile(&tile, MAP_ZOOM, 8466, 5890).unwrap();
         assert!(found.footprints.is_empty());
         // Every sort of way is something to draw, slip roads and all; a runway is not.
-        let kinds = ["motorway", "trunk_link", "secondary", "residential", "service", "pedestrian", "track", "cycleway", "path", "tram", "runway"];
+        let kinds = ["motorway", "trunk_link", "secondary", "residential", "service", "pedestrian", "track", "cycleway", "footway", "steps", "path", "tram", "runway"];
         let ways: Vec<Vec<u8>> = (0..kinds.len() as u64).map(|k| line(brook, &[0, k])).collect();
         let all = parse_tile(&layer_with("streets", &["kind"], &kinds, &ways), MAP_ZOOM, 8466, 5890).unwrap();
         use RoadKind::*;
-        assert_eq!(all.roads.iter().map(|r| r.kind).collect::<Vec<_>>(), [Major, Main, Main, Minor, Service, Pedestrian, Track, Footway, Path, Tram]);
+        assert_eq!(all.roads.iter().map(|r| r.kind).collect::<Vec<_>>(), [Major, Main, Main, Minor, Service, Pedestrian, Track, Cycleway, Footway, Steps, Path, Tram]);
         // The meadow is not scenery; the forest keeps its clearing as a second ring.
         assert_eq!(found.areas.len(), 2);
         assert_eq!((found.areas[0].kind, found.areas[0].rings.len()), (AreaKind::Forest, 2));
@@ -1329,6 +1329,26 @@ mod vector_tiles {
         assert_eq!(c[0].line.len(), 2);
         assert!(close(c[0].line[1][1], edge, 1e-6), "{} vs {edge}", c[0].line[1][1]);
         assert!(c[0].line[0][1] < edge);
+    }
+
+    #[test]
+    fn shortbread_keeps_cycleways_steps_and_footways_distinct() {
+        let kinds = ["cycleway", "footway", "steps", "yes", "no"];
+        let features = [line(&[(100, 100), (100, 500)], &[0, 0, 1, 3]), line(&[(125, 100), (125, 500)], &[0, 1]), line(&[(150, 100), (150, 500)], &[0, 2, 1, 4])];
+        let bytes = layer_with("streets", &["kind", "bicycle"], &kinds, &features);
+        let mut tile = parse_tile(&bytes, MAP_ZOOM, 8466, 5890).unwrap();
+        assert_eq!(tile.roads.iter().map(|r| r.kind).collect::<Vec<_>>(), [RoadKind::Cycleway, RoadKind::Footway, RoadKind::Steps]);
+        use velopopuli_core::world::{BicycleAccess, Scenery, World};
+        assert_eq!(tile.roads[0].bicycle, Some(BicycleAccess::Allowed));
+        assert_eq!(tile.roads[1].bicycle, None);
+        assert_eq!(tile.roads[2].bicycle, Some(BicycleAccess::Prohibited));
+        let points: Vec<_> = tile.roads[0].line.iter().map(|[lat, lon]| RawPoint { lat: *lat, lon: *lon, ele: Some(20.0) }).collect();
+        let route = std::sync::Arc::new(build_route("Cycleway", &points).unwrap());
+        let mut scenery = Scenery::default();
+        scenery.add(8466, 5890, &mut tile);
+        let world = World::with_map(route, None, 0.0, Some(&scenery), &[]);
+        assert_eq!(world.scene.counts.roads, 3);
+        assert!(close(world.scene.widths[world.scene.widths.len() / 2], RoadKind::Cycleway.width(), 1e-6));
     }
 
     #[test]
@@ -1397,7 +1417,10 @@ mod scenery {
             .flat_map(|q| {
                 let from = q as f64 * 90.0;
                 let arc: Vec<(f64, f64)> = (0..=6).map(|k| on_ring(from + k as f64 * 15.0, 20.0)).collect();
-                [Road { kind: RoadKind::Main, oneway: false, line: geo(route, &arc) }, Road { kind: RoadKind::Minor, oneway: false, line: geo(route, &[on_ring(from, 20.0), on_ring(from, 80.0)]) }]
+                [
+                    Road { kind: RoadKind::Main, oneway: false, bicycle: None, line: geo(route, &arc) },
+                    Road { kind: RoadKind::Minor, oneway: false, bicycle: None, line: geo(route, &[on_ring(from, 20.0), on_ring(from, 80.0)]) },
+                ]
             })
             .collect()
     }
@@ -1430,11 +1453,11 @@ mod scenery {
             roads: vec![
                 // The road the route itself follows, as mapped; a main road across it at 700 m;
                 // a lane through the wood; a railway beside the lake; and the road to that far bridge.
-                Road { kind: RoadKind::Minor, oneway: false, line: geo(&route, &[(2.0, 0.0), (2.0, 480.0)]) },
-                Road { kind: RoadKind::Main, oneway: false, line: geo(&route, &[(-400.0, 660.0), (0.0, 700.0), (400.0, 740.0)]) },
-                Road { kind: RoadKind::Track, oneway: false, line: geo(&route, &[(40.0, 200.0), (200.0, 200.0)]) },
-                Road { kind: RoadKind::Rail, oneway: false, line: geo(&route, &[(-260.0, 100.0), (-260.0, 600.0)]) },
-                Road { kind: RoadKind::Minor, oneway: false, line: geo(&route, &[(100.0, 2700.0), (300.0, 2700.0)]) },
+                Road { kind: RoadKind::Minor, oneway: false, bicycle: None, line: geo(&route, &[(2.0, 0.0), (2.0, 480.0)]) },
+                Road { kind: RoadKind::Main, oneway: false, bicycle: None, line: geo(&route, &[(-400.0, 660.0), (0.0, 700.0), (400.0, 740.0)]) },
+                Road { kind: RoadKind::Track, oneway: false, bicycle: None, line: geo(&route, &[(40.0, 200.0), (200.0, 200.0)]) },
+                Road { kind: RoadKind::Rail, oneway: false, bicycle: None, line: geo(&route, &[(-260.0, 100.0), (-260.0, 600.0)]) },
+                Road { kind: RoadKind::Minor, oneway: false, bicycle: None, line: geo(&route, &[(100.0, 2700.0), (300.0, 2700.0)]) },
             ]
             .into_iter()
             .chain(roundabout(&route))
@@ -1444,10 +1467,37 @@ mod scenery {
                 // Cobbles on the first 300 m of the route's own road (a residential street, mapped a metre
                 // to one side), a gravel road across it at 900 m, a short patch of concrete at 1500 m,
                 // and a main road 9 m wide from 2000 to 2400 m.
-                MappedWay { highway: "residential".into(), surface: Some(Surface::Cobbles), width: None, mtb: None, hiking: None, line: geo(&route, &[(1.0, 0.0), (1.0, 300.0)]) },
-                MappedWay { highway: "unclassified".into(), surface: Some(Surface::Gravel), width: None, mtb: None, hiking: None, line: geo(&route, &[(-300.0, 900.0), (300.0, 900.0)]) },
-                MappedWay { highway: "service".into(), surface: Some(Surface::Concrete), width: None, mtb: None, hiking: None, line: geo(&route, &[(0.0, 1500.0), (0.0, 1510.0)]) },
-                MappedWay { highway: "primary".into(), surface: None, width: Some(9.0), mtb: None, hiking: None, line: geo(&route, &[(0.0, 2000.0), (0.0, 2400.0)]) },
+                MappedWay {
+                    highway: "residential".into(),
+                    surface: Some(Surface::Cobbles),
+                    width: None,
+                    mtb: None,
+                    hiking: None,
+                    bicycle: None,
+                    cycle_lanes: None,
+                    line: geo(&route, &[(1.0, 0.0), (1.0, 300.0)]),
+                },
+                MappedWay {
+                    highway: "unclassified".into(),
+                    surface: Some(Surface::Gravel),
+                    width: None,
+                    mtb: None,
+                    hiking: None,
+                    bicycle: None,
+                    cycle_lanes: None,
+                    line: geo(&route, &[(-300.0, 900.0), (300.0, 900.0)]),
+                },
+                MappedWay {
+                    highway: "service".into(),
+                    surface: Some(Surface::Concrete),
+                    width: None,
+                    mtb: None,
+                    hiking: None,
+                    bicycle: None,
+                    cycle_lanes: None,
+                    line: geo(&route, &[(0.0, 1500.0), (0.0, 1510.0)]),
+                },
+                MappedWay { highway: "primary".into(), surface: None, width: Some(9.0), mtb: None, hiking: None, bicycle: None, cycle_lanes: None, line: geo(&route, &[(0.0, 2000.0), (0.0, 2400.0)]) },
             ],
             boundaries: Vec::new(),
             mapped_fords: Vec::new(),
@@ -1456,6 +1506,66 @@ mod scenery {
         let dem = level_ground(&route, 100.0);
         let world = World::with_map(route.clone(), Some(dem), 0.0, Some(&scenery), &[]);
         (route, world)
+    }
+
+    #[test]
+    fn rides_the_separate_cycleway_instead_of_the_parallel_road() {
+        let route = Arc::new(build_route("Cycleway", &straight(3000.0, |_| Some(100.0))).unwrap());
+        let motorway = geo(&route, &[(3.0, 0.0), (3.0, 3000.0)]);
+        let cycleway = geo(&route, &[(0.0, 0.0), (0.0, 3000.0)]);
+        let tagged_way = |line: &Vec<[f64; 2]>, tags: serde_json::Value| {
+            serde_json::json!({
+                "tags": tags, "geometry": line.iter().map(|[lat, lon]| serde_json::json!({ "lat": lat, "lon": lon })).collect::<Vec<_>>()
+            })
+        };
+        let ways = parse_ways(
+            &serde_json::json!({ "elements": [
+            tagged_way(&motorway, serde_json::json!({"highway":"trunk", "surface":"asphalt", "bicycle":"no", "width":"8"})),
+            tagged_way(&cycleway, serde_json::json!({"highway":"cycleway", "surface":"fine_gravel", "bicycle":"designated", "width":"2.8"})),
+        ] })
+            .to_string(),
+        )
+        .unwrap();
+        let scenery = Scenery {
+            roads: vec![
+                Road { kind: RoadKind::Major, oneway: false, bicycle: ways[0].bicycle, line: motorway },
+                Road { kind: RoadKind::Cycleway, oneway: false, bicycle: ways[1].bicycle, line: cycleway },
+            ],
+            ways,
+            ..Default::default()
+        };
+        let world = World::with_map(route.clone(), None, 0.0, Some(&scenery), &[]);
+        let middle = route.n / 2;
+        assert!(close(world.scene.widths[middle], 2.8, 1e-6));
+        assert_eq!(world.scene.surfaces[middle], Surface::Gravel);
+        assert_eq!(world.road().looks[middle], Surface::Gravel as u8);
+        assert!(!world.scene.marked[middle]);
+    }
+
+    #[test]
+    fn only_paints_explicit_cycle_lanes_and_keeps_osm_side_when_reversed() {
+        let points = straight(3000.0, |_| Some(100.0));
+        let route = Arc::new(build_route("Cycle lane", &points).unwrap());
+        let line = geo(&route, &[(0.0, 0.0), (0.0, 3000.0)]);
+        let geometry: Vec<_> = line.iter().map(|[lat, lon]| serde_json::json!({ "lat": lat, "lon": lon })).collect();
+        let ways = |tags| parse_ways(&serde_json::json!({ "elements": [{ "tags": tags, "geometry": geometry }] }).to_string()).unwrap();
+        let world = |route: Arc<Route>, tags| {
+            let scenery = Scenery { ways: ways(tags), ..Default::default() };
+            World::with_map(route, None, 0.0, Some(&scenery), &[])
+        };
+        let tags = serde_json::json!({"highway":"residential", "width":"7", "cycleway:right":"lane", "cycleway:right:width":"1.8"});
+        assert_eq!(ways(tags.clone())[0].cycle_lanes, Some([None, Some(1.8)]));
+        let painted = world(route.clone(), tags.clone()).structures().lit;
+        assert!(painted.vertices() > 0);
+        // Northbound OSM right is east; keep it east in the world when the ride heads south.
+        let reverse = Arc::new(build_route("Reverse cycle lane", &points.iter().cloned().rev().collect::<Vec<_>>()).unwrap());
+        for mesh in [painted, world(reverse, tags).structures().lit] {
+            assert!(mesh.positions.chunks_exact(3).all(|p| (p[0] - 1.7).abs() < 0.1));
+        }
+        let unknown_side = world(route.clone(), serde_json::json!({"highway":"residential", "cycleway":"lane"}));
+        let separate_track = world(route, serde_json::json!({"highway":"residential", "cycleway:both":"lane", "cycleway:left":"separate", "cycleway:right":"no"}));
+        assert_eq!(unknown_side.structures().lit.vertices(), 0);
+        assert_eq!(separate_track.structures().lit.vertices(), 0);
     }
 
     #[test]
@@ -1488,11 +1598,13 @@ mod scenery {
             width: None,
             mtb,
             hiking: None,
+            bicycle: None,
+            cycle_lanes: None,
             line: geo(&route, &[(1.0, from), (1.0, to)]),
         };
         let scenery = Scenery {
             tiles: corridor_tiles(&route, 500.0).into_iter().map(|(x, y)| [x, y]).collect(),
-            roads: vec![Road { kind: RoadKind::Minor, oneway: false, line: geo(&route, &[(2.0, 0.0), (2.0, 1000.0)]) }],
+            roads: vec![Road { kind: RoadKind::Minor, oneway: false, bicycle: None, line: geo(&route, &[(2.0, 0.0), (2.0, 1000.0)]) }],
             ways: vec![way("path", None, Some(2), 1000.0, 2000.0), way("path", Some(Surface::Asphalt), None, 2000.0, 3000.0)],
             way_tags: WAY_TAGS,
             ..Default::default()
@@ -1517,7 +1629,16 @@ mod scenery {
         assert_eq!(Trail { grade: Some(2), estimated: true }.name(), "~S2");
         // A walking trail's hiking grade stands in for a mountain-bike one, marked as estimated.
         let mut hike = scenery.clone();
-        hike.ways[0] = MappedWay { highway: "footway".into(), surface: Some(Surface::Dirt), width: None, mtb: None, hiking: Some(1), line: geo(&route, &[(1.0, 1000.0), (1.0, 2000.0)]) };
+        hike.ways[0] = MappedWay {
+            highway: "footway".into(),
+            surface: Some(Surface::Dirt),
+            width: None,
+            mtb: None,
+            hiking: Some(1),
+            bicycle: None,
+            cycle_lanes: None,
+            line: geo(&route, &[(1.0, 1000.0), (1.0, 2000.0)]),
+        };
         let world = World::with_map(route.clone(), None, 0.0, Some(&hike), &[]);
         assert_eq!(world.scene.trails[at(1500.0)], Some(Trail { grade: Some(1), estimated: true }));
         assert!(Trail { grade: Some(3), estimated: false }.rolling_factor() > Trail { grade: Some(1), estimated: false }.rolling_factor());
@@ -1539,7 +1660,7 @@ mod scenery {
         let route = Arc::new(build_route("berm", &raw).unwrap());
         let trail = |mtb: Option<u8>, hiking: Option<u8>| Scenery {
             tiles: corridor_tiles(&route, 500.0).into_iter().map(|(x, y)| [x, y]).collect(),
-            ways: vec![MappedWay { highway: "path".into(), surface: None, width: None, mtb, hiking, line: pts.clone() }],
+            ways: vec![MappedWay { highway: "path".into(), surface: None, width: None, mtb, hiking, bicycle: None, cycle_lanes: None, line: pts.clone() }],
             way_tags: WAY_TAGS,
             ..Default::default()
         };
@@ -1583,8 +1704,12 @@ mod scenery {
         let scenery = |trail: bool| Scenery {
             tiles: corridor_tiles(&route, 500.0).into_iter().map(|(x, y)| [x, y]).collect(),
             crossings: vec![road(&route, false, false, &[(0.0, 985.0), (0.0, 1015.0)])],
-            roads: vec![Road { kind: RoadKind::Minor, oneway: false, line: geo(&route, &[(2.0, 0.0), (2.0, 3000.0)]) }],
-            ways: if trail { vec![MappedWay { highway: "path".into(), surface: None, width: None, mtb: Some(1), hiking: None, line: geo(&route, &[(1.0, 0.0), (1.0, 3000.0)]) }] } else { Vec::new() },
+            roads: vec![Road { kind: RoadKind::Minor, oneway: false, bicycle: None, line: geo(&route, &[(2.0, 0.0), (2.0, 3000.0)]) }],
+            ways: if trail {
+                vec![MappedWay { highway: "path".into(), surface: None, width: None, mtb: Some(1), hiking: None, bicycle: None, cycle_lanes: None, line: geo(&route, &[(1.0, 0.0), (1.0, 3000.0)]) }]
+            } else {
+                Vec::new()
+            },
             way_tags: WAY_TAGS,
             ..Default::default()
         };
@@ -1632,8 +1757,12 @@ mod scenery {
                 Waterway { kind: WaterwayKind::Stream, line: geo(&route, &[(-15.0, 1782.0), (15.0, 1818.0)]) },
                 Waterway { kind: WaterwayKind::Stream, line: geo(&route, &[(1.0, 2000.0), (1.0, 2400.0)]) },
             ],
-            roads: vec![Road { kind: RoadKind::Minor, oneway: false, line: geo(&route, &[(0.0, 0.0), (0.0, 3000.0)]) }],
-            ways: if trail { vec![MappedWay { highway: "path".into(), surface: None, width: None, mtb: Some(1), hiking: None, line: geo(&route, &[(0.0, 0.0), (0.0, 3000.0)]) }] } else { Vec::new() },
+            roads: vec![Road { kind: RoadKind::Minor, oneway: false, bicycle: None, line: geo(&route, &[(0.0, 0.0), (0.0, 3000.0)]) }],
+            ways: if trail {
+                vec![MappedWay { highway: "path".into(), surface: None, width: None, mtb: Some(1), hiking: None, bicycle: None, cycle_lanes: None, line: geo(&route, &[(0.0, 0.0), (0.0, 3000.0)]) }]
+            } else {
+                Vec::new()
+            },
             way_tags: WAY_TAGS,
             ..Default::default()
         };
@@ -1740,7 +1869,7 @@ mod scenery {
         // 3 km: a lane from 0 to 1000 m, a 60 m gap, the lane again to 1500 m, nothing mapped
         // from 1500 to 2500 m, then the lane to the end.
         let route = Arc::new(build_route("off the map", &straight(3000.0, |_| Some(100.0))).unwrap());
-        let lane = |from: f64, to: f64| Road { kind: RoadKind::Minor, oneway: false, line: geo(&route, &[(2.0, from), (2.0, to)]) };
+        let lane = |from: f64, to: f64| Road { kind: RoadKind::Minor, oneway: false, bicycle: None, line: geo(&route, &[(2.0, from), (2.0, to)]) };
         let scenery = |tiles: Vec<[u32; 2]>| Scenery { tiles, roads: vec![lane(0.0, 1000.0), lane(1060.0, 1500.0), lane(2500.0, 3000.0)], way_tags: WAY_TAGS, ..Default::default() };
         let tiles: Vec<[u32; 2]> = corridor_tiles(&route, 500.0).into_iter().map(|(x, y)| [x, y]).collect();
         let world = World::with_map(route.clone(), None, 0.0, Some(&scenery(tiles)), &[]);
@@ -1758,7 +1887,16 @@ mod scenery {
         assert_eq!(s[at(2800.0)], Surface::Asphalt);
         // A road with tags but missing from the tiles is still a road.
         let mut tagged = scenery(corridor_tiles(&route, 500.0).into_iter().map(|(x, y)| [x, y]).collect());
-        tagged.ways = vec![MappedWay { highway: "unclassified".into(), surface: None, width: None, mtb: None, hiking: None, line: geo(&route, &[(0.0, 1500.0), (0.0, 2500.0)]) }];
+        tagged.ways = vec![MappedWay {
+            highway: "unclassified".into(),
+            surface: None,
+            width: None,
+            mtb: None,
+            hiking: None,
+            bicycle: None,
+            cycle_lanes: None,
+            line: geo(&route, &[(0.0, 1500.0), (0.0, 2500.0)]),
+        }];
         let world = World::with_map(route.clone(), None, 0.0, Some(&tagged), &[]);
         assert_eq!(world.scene.surfaces[at(2000.0)], Surface::Asphalt);
         // Where no map was loaded, nothing is known: no dirt.
@@ -2232,7 +2370,7 @@ mod scenery {
         let offset = align_dem(&mut route, &first);
         let (natural, dem) = (super::hillside(&route, 0.5), super::hillside(&route, 0.5));
         let route = Arc::new(route);
-        let lane = Road { kind: RoadKind::Minor, oneway: false, line: geo(&route, &[(150.0, 1000.0), (150.0, 2000.0)]) };
+        let lane = Road { kind: RoadKind::Minor, oneway: false, bicycle: None, line: geo(&route, &[(150.0, 1000.0), (150.0, 2000.0)]) };
         let scenery = Scenery {
             tiles: Vec::new(),
             areas: Vec::new(),
@@ -2321,8 +2459,8 @@ mod scenery {
         // A 5 m lane through Devon fields, with a lane joining from the east at 1500 m.
         let points: Vec<RawPoint> = (0..=300).map(|i| RawPoint { lat: 50.7 + i as f64 * 10.0 / M_PER_DEG, lon: -3.5, ele: None }).collect();
         let route = Arc::new(build_route("devon", &points).unwrap());
-        let lane = MappedWay { highway: "unclassified".into(), surface: None, width: None, mtb: None, hiking: None, line: geo(&route, &[(0.0, 0.0), (0.0, 3000.0)]) };
-        let joining = Road { kind: RoadKind::Minor, oneway: false, line: geo(&route, &[(2.5, 1500.0), (300.0, 1500.0)]) };
+        let lane = MappedWay { highway: "unclassified".into(), surface: None, width: None, mtb: None, hiking: None, bicycle: None, cycle_lanes: None, line: geo(&route, &[(0.0, 0.0), (0.0, 3000.0)]) };
+        let joining = Road { kind: RoadKind::Minor, oneway: false, bicycle: None, line: geo(&route, &[(2.5, 1500.0), (300.0, 1500.0)]) };
         let scenery = Scenery { roads: vec![joining], ways: vec![lane], way_tags: WAY_TAGS, ..Scenery::default() };
         let world = World::with_map(route.clone(), Some(level_ground(&route, 100.0)), 0.0, Some(&scenery), &[]);
         assert!((world.half_width(route.n / 2) - 2.5).abs() < 0.01);

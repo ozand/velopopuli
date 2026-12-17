@@ -157,6 +157,36 @@ pub const STEPS_GRADE: u8 = 2;
 pub const TRAIL_WIDTH: f64 = 1.5;
 pub const TRAIL_MIN_WIDTH: f64 = 1.2;
 
+/// Explicit bicycle access from Shortbread or the original OSM tags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BicycleAccess {
+    Allowed,
+    Limited,
+    Prohibited,
+    UseSidepath,
+}
+
+impl BicycleAccess {
+    pub(super) fn from_osm(value: &str) -> Option<Self> {
+        Some(match value {
+            "yes" | "designated" | "permissive" | "official" => Self::Allowed,
+            "limited" | "private" | "customers" | "destination" | "dismount" => Self::Limited,
+            "no" => Self::Prohibited,
+            "use_sidepath" => Self::UseSidepath,
+            _ => return None,
+        })
+    }
+
+    /// The geometry still wins when a recorded track clearly uses the mapped way.
+    pub fn match_penalty(self) -> f64 {
+        match self {
+            Self::Allowed => 0.0,
+            Self::Limited => 0.4,
+            Self::Prohibited | Self::UseSidepath => 1.0,
+        }
+    }
+}
+
 /// A mapped road near the route and what its tags say, as `[lat, lon]` points.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MappedWay {
@@ -167,6 +197,11 @@ pub struct MappedWay {
     /// Carriageway width in metres, from `width` or else `lanes`.
     #[serde(default)]
     pub width: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bicycle: Option<BicycleAccess>,
+    /// Reserved cycling lanes on the left and right in OSM way direction, in metres.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cycle_lanes: Option<[Option<f64>; 2]>,
     /// Mountain-bike grade (`mtb:scale`), if mapped.
     #[serde(default)]
     pub mtb: Option<u8>,
@@ -178,7 +213,7 @@ pub struct MappedWay {
 
 /// Version of what `MappedWay` holds, and of the boundaries asked for with them; caches from
 /// older versions are fetched again.
-pub const WAY_TAGS: u32 = 5;
+pub const WAY_TAGS: u32 = 6;
 
 /// Usual carriageway width in metres for an OpenStreetMap `highway` class.
 pub fn highway_width(highway: &str) -> Option<f64> {
@@ -270,6 +305,14 @@ pub(super) struct Point {
     pub lon: f64,
 }
 
+/// A generic `cycleway=lane` leaves the side unspecified. Only draw lanes with an explicit side.
+fn cycle_lanes<'a>(tag: impl Fn(&str) -> Option<&'a str>) -> Option<[Option<f64>; 2]> {
+    let both = tag("cycleway:both");
+    let lane = |side, width| (tag(side).or(both) == Some("lane")).then(|| tagged_width(tag(width).or_else(|| tag("cycleway:both:width")), None).unwrap_or(1.5));
+    let lanes = [lane("cycleway:left", "cycleway:left:width"), lane("cycleway:right", "cycleway:right:width")];
+    lanes.iter().any(Option::is_some).then_some(lanes)
+}
+
 /// Roads and their tags from an Overpass reply produced with `out tags geom`.
 pub fn parse_ways(json: &str) -> Result<Vec<MappedWay>, String> {
     Ok(Reply::parse(json)?.elements.iter().filter_map(mapped_way).collect())
@@ -302,6 +345,8 @@ fn mapped_way(e: &Element) -> Option<MappedWay> {
         highway: tag("highway")?.to_string(),
         surface: tag("surface").and_then(Surface::from_osm),
         width: tagged_width(tag("width").or(tag("est_width")), tag("lanes")),
+        bicycle: tag("bicycle").and_then(BicycleAccess::from_osm),
+        cycle_lanes: cycle_lanes(tag),
         mtb: mtb_grade(tag("mtb:scale"), tag("mtb:scale:imba")),
         hiking: hiking_grade(tag("sac_scale")).or((tag("highway") == Some("steps")).then_some(STEPS_GRADE)),
         line: e.geometry.iter().map(|p| [p.lat, p.lon]).collect(),

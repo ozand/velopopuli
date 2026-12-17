@@ -15,7 +15,7 @@ use futures::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use velopopuli_core::gpx::Route;
 use velopopuli_core::world::{
-    corridor_tiles, overpass_query, parse_overpass, parse_tile, parse_way_details, route_corridor, way_query, Footprint, MapTile, RoadKind, Scenery, WayDetails, MAP_ZOOM, WAY_TAGS,
+    corridor_tiles, overpass_query, parse_overpass, parse_tile, parse_way_details, route_corridor, way_query, Footprint, MapTile, Scenery, WayDetails, MAP_ZOOM, WAY_TAGS,
 };
 
 use crate::now_ms;
@@ -50,7 +50,7 @@ const MAX_BUILDINGS: usize = 80_000;
 const MAX_AGE_MS: u64 = 180 * 86_400_000;
 const MAX_AGE_OUTLINES_MS: u64 = 14 * 86_400_000;
 const FORMAT: u32 = 2;
-const SCENERY_FORMAT: u32 = 4;
+const SCENERY_FORMAT: u32 = 5;
 
 #[derive(Serialize, Deserialize)]
 struct Cached {
@@ -195,13 +195,14 @@ fn fresh<T>(cached: &Option<T>, fetched_at: impl Fn(&T) -> u64, max_age: impl Fn
 pub async fn load(http: &reqwest::Client, store: &Store, route_id: &str, route: &Route, want_buildings: bool, want_scenery: bool) -> MapData {
     let (buildings_name, scenery_name) = (format!("buildings-{route_id}"), format!("scenery-{route_id}"));
     let cached: Option<Cached> = if want_buildings { store.get(&buildings_name).filter(|c: &Cached| c.format == FORMAT) } else { None };
-    let cached_scenery: Option<CachedScenery> = if want_scenery { store.get(&scenery_name).filter(|c: &CachedScenery| c.format == SCENERY_FORMAT) } else { None };
+    let cached_scenery: Option<CachedScenery> = if want_scenery { store.get(&scenery_name).filter(|c: &CachedScenery| matches!(c.format, 4 | SCENERY_FORMAT)) } else { None };
     let need_buildings = want_buildings && !fresh(&cached, |c| c.fetched_at, |c| if c.detailed { MAX_AGE_MS } else { MAX_AGE_OUTLINES_MS });
-    let need_scenery = want_scenery && !fresh(&cached_scenery, |c| c.fetched_at, |_| MAX_AGE_MS);
+    let need_scenery = want_scenery && !fresh(&cached_scenery, |c| if c.format == SCENERY_FORMAT { c.fetched_at } else { 0 }, |_| MAX_AGE_MS);
     // Road tags come from Overpass, which is often down: asked again on later rides until it answers.
     let need_surfaces = want_scenery && (need_scenery || cached_scenery.as_ref().is_some_and(|c| c.scenery.way_tags != WAY_TAGS && now_ms().saturating_sub(c.surfaces_tried_at) > SURFACE_RETRY_MS));
     let surfaces_tried_at = if need_surfaces { now_ms() } else { cached_scenery.as_ref().map_or(0, |c| c.surfaces_tried_at) };
-    let cached_fetched_at = cached_scenery.as_ref().map_or(0, |c| c.fetched_at);
+    let mut fetched_at = cached_scenery.as_ref().map_or(0, |c| c.fetched_at);
+    let mut scenery_format = cached_scenery.as_ref().map_or(SCENERY_FORMAT, |c| c.format);
 
     // The sources are different servers; ask them all at once.
     let (overpass, tiles, surfaces) = tokio::join!(
@@ -232,12 +233,19 @@ pub async fn load(http: &reqwest::Client, store: &Store, route_id: &str, route: 
     let mut scenery = match tiles {
         Some(Ok(mut tiles)) => {
             let mut scenery = Scenery::default();
+            if let Some(entry) = cached_scenery {
+                scenery.ways = entry.scenery.ways;
+                scenery.boundaries = entry.scenery.boundaries;
+                scenery.way_tags = entry.scenery.way_tags;
+            }
+            fetched_at = now_ms();
+            scenery_format = SCENERY_FORMAT;
             let mut footprints = Vec::new();
             let (near_roads, near_paths) = (route_corridor(route, ROADS_RADIUS_M), route_corridor(route, PATHS_RADIUS_M));
             for ((x, y), tile) in &mut tiles {
                 tile.roads.retain(|road| {
                     let middle = road.line[road.line.len() / 2];
-                    if matches!(road.kind, RoadKind::Path | RoadKind::Footway) {
+                    if road.kind.is_path() {
                         near_paths(middle[0], middle[1])
                     } else {
                         near_roads(middle[0], middle[1])
@@ -255,7 +263,7 @@ pub async fn load(http: &reqwest::Client, store: &Store, route_id: &str, route: 
                 scenery.crossings.len(),
                 scenery.tiles.len()
             );
-            let entry = CachedScenery { format: SCENERY_FORMAT, fetched_at: now_ms(), scenery, surfaces_tried_at };
+            let entry = CachedScenery { format: scenery_format, fetched_at, scenery, surfaces_tried_at };
             if let Err(e) = store.set(&scenery_name, &entry) {
                 crate::diag::event("map", format!("caching scenery failed: {e}"));
             }
@@ -267,9 +275,8 @@ pub async fn load(http: &reqwest::Client, store: &Store, route_id: &str, route: 
         }
         None => cached_scenery.map(|c| c.scenery),
     };
-    let fetched_at = if need_scenery { now_ms() } else { cached_fetched_at };
     let save = |s: &Scenery| {
-        let entry = CachedScenery { format: SCENERY_FORMAT, fetched_at, scenery: s.clone(), surfaces_tried_at };
+        let entry = CachedScenery { format: scenery_format, fetched_at, scenery: s.clone(), surfaces_tried_at };
         if let Err(e) = store.set(&scenery_name, &entry) {
             crate::diag::event("map", format!("caching scenery failed: {e}"));
         }

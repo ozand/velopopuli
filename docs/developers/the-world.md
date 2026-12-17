@@ -20,7 +20,7 @@ Map data is cached per route in the store (see [Data and diagnostics](data-and-d
 - `buildings-<route id>`: footprints, refreshed after 180 days. If only outlines came back (no Overpass detail), they're refreshed after 14 days.
 - `scenery-<route id>`: everything else, refreshed after 180 days.
 
-Each cache carries a format number: `FORMAT` (buildings, now 2) and `SCENERY_FORMAT` (now 4) in `mapdata.rs`. **Bump the number whenever the parsed shape or its meaning changes**, and old caches are dropped and fetched again. The route's own road tags have their own number, `WAY_TAGS` (now 5, in `world/surface.rs`). When it's out of date, only those tags are fetched again, at most once a day, without throwing away the rest.
+Each cache carries a format number: `FORMAT` (buildings, now 2) and `SCENERY_FORMAT` (now 5) in `mapdata.rs`. **Bump the number whenever the parsed shape or its meaning changes**. Compatible older caches can still be used offline until a refresh succeeds. The route's own road tags have their own number, `WAY_TAGS` (now 6, in `world/surface.rs`). When it's out of date, only those tags are fetched again, at most once a day, without throwing away the rest.
 
 ## The coordinate frame
 
@@ -73,6 +73,7 @@ For a solo **Road ride**, the route first matches against nearby map segments us
 - **Surface** ([`surface.rs`](../../crates/core/src/world/surface.rs), `Surface::from_osm`): `surface=asphalt` and the like → tarmac; `concrete*` → concrete; `sett`, `cobblestone`, `paving_stones` and the like → cobbles; `gravel`, `fine_gravel`, `compacted` → gravel; `dirt`, `earth`, `ground`, `grass`, `mud` → dirt. With no tag, a track or path defaults to dirt or gravel and a road to tarmac. The route's own road tags come from Overpass: a 15 m strip round the route, sampled every 25 m, in stretches of 20 km.
 - **Width:** a `width` tag if there is one; otherwise `lanes × 3.25 + 0.5`; otherwise a figure for the road's class (`highway_width`: primary 7 m, residential 5 m, track 3 m, path 2 m, and so on). It's clamped to 2.4–11 m, and changes only after a run of at least 30 m.
 - **Centre line:** only on main roads (motorway, trunk, primary, secondary and tertiary, and their slip roads, `highway_marked`). Anything smaller is tarmac with no line (look 5).
+- **Cycling infrastructure:** Shortbread distinguishes dedicated cycleways, footways and steps. For matched roads, Overpass adds bicycle access and any explicit `cycleway:left/right/both=lane` tags. Lane dividers follow the mapped side and use a tagged width where available. Reversing the ride keeps the divider on the same geographic side. A generic lane tag without a side does not produce a divider.
 - **Trail grade:** a path or track counts as a trail (`is_trail`). Its grade comes from `mtb:scale` (or `mtb:scale:imba`), else is estimated from the hiking scale `sac_scale` (0–4). Steps count as S2. Trails narrower than 2.5 m are **singletrack**, 1.5 m wide unless tagged.
 - **Off the map:** a route more than 100 m from any mapped way (a field, a beach) becomes a 3 m dirt track.
 - **Roundabouts:** a closed ring of road under 450 m round is treated as a one-way roundabout, whatever the map says about its direction, so the route is matched to it the right way round.

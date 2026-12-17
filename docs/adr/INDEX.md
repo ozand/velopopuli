@@ -7,4 +7,5 @@
 | [ADR-003](ADR-003-road-ride.md) Share matched road geometry in Road Ride | Proposed |
 | [ADR-004](ADR-004-road-gpx.md) Inspect recording gaps before importing a repaired route | Proposed |
 | [ADR-005](ADR-005-road-basemap.md) Keep bicycle basemap selection in the route planner | Proposed |
+| [ADR-006](ADR-006-cycling-semantics.md) Preserve cycling semantics in cached map data | Proposed |
 | [ADR-007](ADR-007-water-crossing-surfaces.md) Keep water crossings independent of road surfaces | Proposed |
