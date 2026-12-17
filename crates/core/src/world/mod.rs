@@ -329,7 +329,23 @@ impl World {
     /// Open paved ground near a chunk. Bridges deliberately have no mask, so water
     /// under a real deck is still visible.
     fn water_road_footprints(&self, cx: i32, cz: i32) -> Vec<[(f64, f64); 4]> {
-        let mut footprints: Vec<_> = self.scene.roads_in(cx, cz).filter(|s| !s.cap && pavement::profiled(s) && (s.casing || !s.kind.marked() || s.lanes == Some(1))).map(|s| s.corners).collect();
+        let mut footprints: Vec<_> = self
+            .scene
+            .roads_in(cx, cz)
+            .filter(|s| !s.cap && pavement::profiled(s) && (s.casing || !s.kind.marked() || s.lanes == Some(1)))
+            .map(|s| {
+                // Leave a narrow bank along walking paths. Both sides share the
+                // same mitred section so the margin is continuous around bends.
+                let mut corners = s.corners;
+                if s.kind.is_path() {
+                    for (p, centre) in corners.iter_mut().zip([s.a, s.a, s.b, s.b]) {
+                        let scale = 1.0 + 0.65 / s.half.max(0.1);
+                        *p = (centre.0 + (p.0 - centre.0) * scale, centre.1 + (p.1 - centre.1) * scale);
+                    }
+                }
+                corners
+            })
+            .collect();
         let r = &self.route;
         let x0 = cx as f64 * CHUNK;
         let z0 = cz as f64 * CHUNK;
@@ -380,10 +396,10 @@ impl World {
         let mut roughness = vec![1.0f64; pad * pad];
         for strip in scene.roads_in(cx, cz) {
             let reach = strip.half + scenery::CALM_TO;
-            let paved = watery && !strip.cap && !strip.casing && matches!(strip.kind, RoadKind::Service | RoadKind::Minor | RoadKind::Main | RoadKind::Major);
+            let paved = watery && !strip.cap && !strip.casing && (pavement::profiled(strip) || matches!(strip.kind, RoadKind::Service | RoadKind::Minor | RoadKind::Main | RoadKind::Major));
             // Road Ride clips the water mesh at actual pavement edges below.
             // Keep a shallow, stable bank without suppressing a whole cell of river.
-            let dry_edge = strip.half + if self.road_ride { 0.5 } else { cell * std::f64::consts::SQRT_2 };
+            let dry_edge = strip.half + if self.road_ride { cell * 0.35 } else { cell * std::f64::consts::SQRT_2 };
             let shore_edge = dry_edge + cell * 0.5;
             let bounds = if paved { reach.max(shore_edge) } else { reach };
             let span = |a: f64, b: f64, origin: f64| {
