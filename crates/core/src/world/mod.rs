@@ -413,8 +413,12 @@ impl World {
                     }
                     let at = (x0 + (i as f64 - m as f64) * cell, z0 + (j as f64 - m as f64) * cell);
                     let weight = if self.road_ride {
-                        let edge = scene.beside_route(&self.route, at).map_or(ROAD_WIDTH * 0.5, |kerb| kerb.half);
-                        smoothstep(edge + 1.2, edge + 5.0, near[k])
+                        let fallback = ((near[k] - self.route.step * 0.5).max(0.0), surface::MAX_WIDTH * 0.5);
+                        let (distance, edge) = scene.beside_route(&self.route, at).map_or(fallback, |kerb| (kerb.d, kerb.half));
+                        // A shared terrain vertex can feed a triangle up to one cell diagonal
+                        // away. Do not lift or lower an incident triangle beneath the tarmac.
+                        let protected = edge + cell * std::f64::consts::SQRT_2;
+                        smoothstep(protected, protected + 7.0, distance)
                     } else {
                         smoothstep(18.0, 40.0, near[k])
                     };
@@ -935,5 +939,26 @@ mod ground_profile_tests {
         let strip: Vec<_> = mesh.roads.positions.chunks_exact(3).filter(|p| (p[0] - 80.0).abs() <= 4.0 && (20.0..140.0).contains(&p[2])).collect();
         assert!(strip.len() > 20);
         assert!(strip.iter().all(|p| (p[1] - 102.05).abs() < 0.06));
+    }
+
+    #[test]
+    fn parallel_service_profile_does_not_raise_terrain_through_the_ridden_edge() {
+        let start = RawPoint { lat: 45.0, lon: 7.0, ele: Some(100.0) };
+        let end = RawPoint { lat: 45.006, lon: 7.0, ele: Some(100.0) };
+        let route = Arc::new(build_route("main route", &[start, end]).unwrap());
+        let geo = |x, z| {
+            let (lat, lon) = route.to_lat_lon(x, z);
+            [lat, lon]
+        };
+        let scene = Scenery { roads: vec![Road { kind: RoadKind::Service, oneway: false, bicycle: None, line: vec![geo(12.0, -180.0), geo(12.0, 180.0)] }], ..Default::default() };
+        let mut world = World::with_map_course(route, None, 0.0, Some(&scene), &[], true);
+        let before = world.chunk(0, 0);
+        world.road_profiles[0].fill(106.0);
+        let after = world.chunk(0, 0);
+        // Both vertices feed terrain triangles under the 6.5 m-wide ridden pavement.
+        for x in [0, 1] {
+            let at = (6 * (CELLS + 1) + x) * 3 + 1;
+            assert_eq!(before.positions[at], after.positions[at]);
+        }
     }
 }
