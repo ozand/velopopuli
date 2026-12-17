@@ -526,7 +526,7 @@ pub async fn ride_checkpoint_save(app: AppHandle, state: State<'_, AppState>) ->
     engine.resume(progress);
     let group = saved.request.group_room.as_deref().is_some_and(|r| !r.trim().is_empty());
     let _lock = history::lock(&state.store)?;
-    let summary = session::save_ride(&state.store, &engine, &prepared.settings, &prepared.ride_key, group, &prepared.imported_ghosts)?;
+    let summary = session::save_ride(&state.store, &engine, &prepared.settings, &prepared.route_id, &prepared.record_key, group, &prepared.imported_ghosts)?;
     checkpoint::clear(&state.store);
     Ok(summary)
 }

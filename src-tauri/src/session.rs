@@ -213,6 +213,7 @@ struct RideState<'a> {
 
 pub struct Session {
     pub route_id: String,
+    record_key: String,
     pub world: Arc<World>,
     engine: Arc<Mutex<RideEngine>>,
     settings: Arc<Mutex<Settings>>,
@@ -232,8 +233,9 @@ pub struct Prepared {
     pub settings: Settings,
     init: RideInit,
     pub imported_ghosts: Vec<String>,
-    /// The route's id with its direction and course when personalized.
-    pub ride_key: String,
+    /// The route's id and direction remain stable in ride summaries.
+    pub route_id: String,
+    pub record_key: String,
     pub road_profile: Option<u64>,
 }
 
@@ -255,7 +257,7 @@ impl Session {
         let course = req.course;
         let real_track = velopopuli_core::velodrome::track_for(route_id);
         let road_course = course == Course::Road && !group_ride && real_track.is_none();
-        let ride_key = format!("{route_id}{}{}", direction.key(), if road_course { "-road" } else { "" });
+        let directed_id = format!("{route_id}{}", direction.key());
         let mut route = load_route_in(store, route_id, direction)?;
 
         // The demo loop is synthetic, so there is no real place to fetch data for.
@@ -290,12 +292,13 @@ impl Session {
         }
         let _ = app.emit("ride:loading", "Building the world…");
 
-        let pb: Option<PersonalBest> = store.get(&format!("pb-{ride_key}"));
         let route = Arc::new(route);
         let real_terrain = dem.is_some();
         // A built-in track: the velodrome round it takes the place of what the map has there.
         let track = real_track;
         let road_profile = road_course.then(|| road_profile_signature(&route));
+        let record_key = road_profile.map_or_else(|| directed_id.clone(), |profile| format!("{directed_id}-road-{profile:016x}"));
+        let pb: Option<PersonalBest> = store.get(&format!("pb-{record_key}"));
         let mut world = match track {
             Some((track, clockwise)) => {
                 let world = World::with_map(route.clone(), dem, dem_offset, map.scenery.as_ref(), &[]).with_venue(track, clockwise);
@@ -448,7 +451,7 @@ impl Session {
                 eprintln!("Landmark at {:.0} m ({}): {} {} {}", m.distance, if m.side > 0.0 { "+" } else { "-" }, m.kind, m.name, m.detail);
             }
         }
-        Ok(Prepared { route, world, engine, settings, init, imported_ghosts, ride_key, road_profile })
+        Ok(Prepared { route, world, engine, settings, init, imported_ghosts, route_id: directed_id, record_key, road_profile })
     }
 
     /// Starts riding: `resume` carries on a ride from its checkpoint.
@@ -461,7 +464,7 @@ impl Session {
         req: &RideRequest,
         resume: Option<(RideProgress, Option<u64>)>,
     ) -> Result<(Arc<Session>, RideInit), String> {
-        let Prepared { route, world, mut engine, settings, init, imported_ghosts, ride_key, road_profile } = Self::prepare(app, store, http, req).await?;
+        let Prepared { route, world, mut engine, settings, init, imported_ghosts, route_id: directed_id, record_key, road_profile } = Self::prepare(app, store, http, req).await?;
         let route_id = req.route_id.as_str();
         if let Some((progress, saved_profile)) = resume {
             if saved_profile != road_profile && road_profile.is_some() {
@@ -506,7 +509,8 @@ impl Session {
         devices.command_trainer(TrainerCommand::UserConfig { rider_kg: settings.rider.weight_kg, bike_kg: settings.rider.bike_kg });
 
         let session = Arc::new(Session {
-            route_id: ride_key,
+            route_id: directed_id,
+            record_key,
             world,
             engine: Arc::new(Mutex::new(engine)),
             settings: Arc::new(Mutex::new(settings)),
@@ -612,7 +616,7 @@ impl Session {
         self.halt();
         let engine = self.engine.lock().unwrap();
         let settings = self.settings.lock().unwrap().clone();
-        let summary = save_ride(store, &engine, &settings, &self.route_id, self.group.is_some(), &self.imported_ghosts)?;
+        let summary = save_ride(store, &engine, &settings, &self.route_id, &self.record_key, self.group.is_some(), &self.imported_ghosts)?;
         // Saved (or too short to keep), so there's nothing left to carry on.
         checkpoint::clear(store);
         Ok(summary)
@@ -621,7 +625,7 @@ impl Session {
 
 /// Ends a ride: writes the FIT file and updates bests, profile and history.
 /// Returns `None` (and saves nothing) for demo rides or rides too short to keep.
-pub fn save_ride(store: &Store, engine: &RideEngine, settings: &Settings, route_id: &str, group: bool, imported_ghosts: &[String]) -> Result<Option<RideSummary>, String> {
+pub fn save_ride(store: &Store, engine: &RideEngine, settings: &Settings, route_id: &str, record_key: &str, group: bool, imported_ghosts: &[String]) -> Result<Option<RideSummary>, String> {
     if engine.used_simulated_input || engine.samples.len() < MIN_SAMPLES {
         return Ok(None);
     }
@@ -655,8 +659,8 @@ pub fn save_ride(store: &Store, engine: &RideEngine, settings: &Settings, route_
     } else {
         PersonalBest { climbs, segments: segment_bests, ..prev }
     };
-    store.set(&format!("pb-{route_id}"), &pb)?;
-    if is_pb {
+    store.set(&format!("pb-{record_key}"), &pb)?;
+    if is_pb && record_key == route_id {
         let mut bests: BTreeMap<String, f64> = store.get("bests").unwrap_or_default();
         bests.insert(route_id.to_string(), engine.elapsed);
         store.set("bests", &bests)?;
@@ -1001,7 +1005,7 @@ mod tests {
         assert!(!actual.used_simulated_input);
         let dir = std::env::temp_dir().join(format!("vp-dropout-{}-{}", std::process::id(), now_ms()));
         let store = Store::new(dir.clone());
-        let saved = save_ride(&store, &actual, &settings, DEMO_ROUTE_ID, false, &[]).unwrap().expect("hardware ride is saved after recovery");
+        let saved = save_ride(&store, &actual, &settings, DEMO_ROUTE_ID, DEMO_ROUTE_ID, false, &[]).unwrap().expect("hardware ride is saved after recovery");
         assert!(std::path::Path::new(&saved.file_path).is_file());
         assert_eq!(store.get::<Profile>("profile").unwrap().rides, 1);
         std::fs::remove_dir_all(dir).unwrap();
@@ -1011,6 +1015,26 @@ mod tests {
 #[cfg(test)]
 mod road_profile_tests {
     use super::*;
+
+    #[test]
+    fn road_profile_bests_do_not_change_the_history_route_or_race_best() {
+        let dir = std::env::temp_dir().join(format!("vp-road-profile-records-{}-{}", std::process::id(), now_ms()));
+        let store = Store::new(dir.clone());
+        let settings = Settings::default();
+        store.set("pb-demo", &PersonalBest { time_s: 500.0, ..Default::default() }).unwrap();
+        let mut engine = RideEngine::new(Arc::new(demo_route()), &settings, None);
+        for i in 0..900 {
+            engine.tick(0.1, RideInput { power: 200.0, cadence: Some(90.0), hr: None }, 100 * i);
+        }
+        engine.finished = true;
+        let ride = save_ride(&store, &engine, &settings, "demo", "demo-road-a", false, &[]).unwrap().unwrap();
+        assert_eq!(ride.route_id, "demo");
+        assert!(ride.is_pb);
+        assert_eq!(store.get::<PersonalBest>("pb-demo").unwrap().time_s, 500.0);
+        assert!(store.get::<PersonalBest>("pb-demo-road-a").is_some());
+        assert!(store.get::<PersonalBest>("pb-demo-road-b").is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn stored_road_signature_tracks_geometry_and_elevation() {

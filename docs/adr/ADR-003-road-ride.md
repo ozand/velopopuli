@@ -11,7 +11,7 @@ The separate route ribbon can disagree with the surrounding mapped road in width
 
 ## Decision
 
-Keep Closed Race as the default. Road Ride uses continuous OSM way matches for supported sections, then derives route metrics, ground and join geometry from the resulting center line. Require distance, heading and sequence continuity before using a map match. Keep fallback GPX geometry for unsupported sections. Keep pavement classification independent of water crossings. Remapped solo Road Rides keep separate personal bests and omit connector segments and imported ghosts measured on the original course. Checkpoints include an optional profile signature to prevent resuming on shifted geometry. Riders can still save the samples already recorded.
+Keep Closed Race as the default. Road Ride uses continuous OSM way matches for supported sections, then derives route metrics, ground and join geometry from the resulting center line. Require distance, heading and sequence continuity before using a map match. Keep fallback GPX geometry for unsupported sections. Keep pavement classification independent of water crossings. Remapped solo Road Rides keep personal bests per profile and omit connector segments and imported ghosts measured on the original course. Checkpoints include an optional profile signature to prevent resuming on shifted geometry. Riders can still save the samples already recorded.
 
 ## Alternatives Considered
 
