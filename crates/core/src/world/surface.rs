@@ -3,7 +3,7 @@
 //!
 //! OpenStreetMap records these in each road's `highway`, `surface`, `width` and `lanes` tags.
 //! The vector tiles carry only a coarse road class, so the tags are asked of the Overpass API
-//! for the roads along the route; where no answer is to be had, both are guessed from the
+//! for roads along and near the route; where no answer is to be had, both are guessed from the
 //! class (a track is gravel and narrow, a main road tarmac and wide).
 
 use serde::{Deserialize, Serialize};
@@ -197,6 +197,9 @@ pub struct Sidewalk {
 pub struct StreetDetail {
     pub markings: Option<bool>,
     pub two_way_two_lane: bool,
+    /// Number of lanes used for nearby road paint. One suppresses dividers on unmarked roads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adjacent_lanes: Option<u8>,
     /// Sidewalks attached to the left and right edges in OSM way direction.
     pub sidewalks: [Option<Sidewalk>; 2],
 }
@@ -229,7 +232,7 @@ pub struct MappedWay {
 
 /// Version of what `MappedWay` holds, and of the boundaries asked for with them; caches from
 /// older versions are fetched again.
-pub const WAY_TAGS: u32 = 7;
+pub const WAY_TAGS: u32 = 8;
 
 /// Usual carriageway width in metres for an OpenStreetMap `highway` class.
 pub fn highway_width(highway: &str) -> Option<f64> {
@@ -285,15 +288,29 @@ pub const MAX_WIDTH: f64 = 11.0;
 /// Hedges, walls and fences are asked for this far either side of the route.
 pub const BOUNDARY_RADIUS_M: f64 = 120.0;
 
-/// The Overpass QL query for every road within `radius_m` of a stretch of the route, and every
-/// hedge, wall and fence within `BOUNDARY_RADIUS_M` (read with [`parse_ways`] and
-/// [`super::parse_boundaries`]).
+/// Extra carriageway detail is needed beside the ridden road, where it is visible.
+const NEARBY_ROAD_DETAIL_RADIUS_M: f64 = 65.0;
+
+/// The Overpass query for the route's nearby ways, fords and boundaries, plus
+/// width and lane tags for adjacent carriageways in the wider corridor.
 pub fn way_query(route: &Route, from: usize, to: usize, radius_m: f64, spacing_m: f64) -> String {
     let stride = ((spacing_m / route.step).round() as usize).max(1);
     let mut line: Vec<String> = (from..to).step_by(stride).map(|i| format!("{:.5},{:.5}", route.lat[i], route.lon[i])).collect();
     line.push(format!("{:.5},{:.5}", route.lat[to - 1], route.lon[to - 1]));
     let line = line.join(",");
-    format!("[out:json][timeout:25];(way[\"highway\"](around:{radius_m:.0},{line});nw[\"ford\"][\"ford\"!=\"no\"](around:{radius_m:.0},{line});way[\"barrier\"~\"^(hedge|hedge_bank|wall|fence)$\"](around:{BOUNDARY_RADIUS_M:.0},{line}););out tags geom;")
+    format!(
+        concat!(
+            "[out:json][timeout:25];(way[\"highway\"](around:{radius:.0},{line});",
+            "way[\"highway\"~\"^((motorway|trunk|primary|secondary|tertiary)(_link)?|residential|unclassified)$\"]",
+            "[~\"^(lanes|width|est_width|lane_markings)$\"~\".+\"](around:{nearby:.0},{line});",
+            "nw[\"ford\"][\"ford\"!=\"no\"](around:{radius:.0},{line});",
+            "way[\"barrier\"~\"^(hedge|hedge_bank|wall|fence)$\"](around:{boundary:.0},{line}););out tags geom;"
+        ),
+        radius = radius_m,
+        nearby = NEARBY_ROAD_DETAIL_RADIUS_M,
+        boundary = BOUNDARY_RADIUS_M,
+        line = line,
+    )
 }
 
 #[derive(Deserialize)]
@@ -343,6 +360,7 @@ fn street_detail<'a>(tag: impl Fn(&str) -> Option<&'a str>, highway: &str) -> Op
         && tag("lanes") == Some("2")
         && !["lanes:forward", "lanes:backward"].into_iter().any(|key| tag(key).is_some_and(|count| count != "1"))
         && tag("lanes:both_ways").is_none_or(|count| count == "0");
+    let adjacent_lanes = if tag("lane_markings") == Some("no") { Some(1) } else { tag("lanes").and_then(|value| value.trim().parse::<u8>().ok()).filter(|lanes| (1..=8).contains(lanes)) };
     let markings = match tag("lane_markings") {
         Some("yes") if two_way_two_lane => Some(true),
         Some("no") => Some(false),
@@ -365,7 +383,7 @@ fn street_detail<'a>(tag: impl Fn(&str) -> Option<&'a str>, highway: &str) -> Op
         sidewalk("sidewalk:left", "sidewalk:left:width", "sidewalk:left:kerb", matches!(tag("sidewalk"), Some("left" | "both"))),
         sidewalk("sidewalk:right", "sidewalk:right:width", "sidewalk:right:kerb", matches!(tag("sidewalk"), Some("right" | "both"))),
     ];
-    (two_way_two_lane || markings.is_some() || sidewalks.iter().any(Option::is_some)).then_some(StreetDetail { markings, two_way_two_lane, sidewalks })
+    (two_way_two_lane || markings.is_some() || adjacent_lanes.is_some() || sidewalks.iter().any(Option::is_some)).then_some(StreetDetail { markings, two_way_two_lane, adjacent_lanes, sidewalks })
 }
 
 /// Roads and their tags from an Overpass reply produced with `out tags geom`.
@@ -481,4 +499,50 @@ pub fn runs<T: Copy + PartialEq>(surfaces: &[T]) -> Vec<(usize, usize, T)> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpx::demo_route;
+
+    #[test]
+    fn requests_tagged_adjacent_carriageways_without_expanding_the_full_query() {
+        let route = demo_route();
+        let query = way_query(&route, 0, route.n, 15.0, 25.0);
+        assert!(query.contains(r#"way["highway"](around:15,"#));
+        assert!(query.contains(r#"way["highway"~"^((motorway|trunk|primary|secondary|tertiary)(_link)?|residential|unclassified)$"][~"^(lanes|width|est_width|lane_markings)$"~".+"](around:65,"#));
+        assert!(query.contains(r#"nw["ford"]["ford"!="no"](around:15,"#));
+        assert!(query.contains(r#"way["barrier"~"^(hedge|hedge_bank|wall|fence)$"](around:120,"#));
+    }
+
+    #[test]
+    fn keeps_adjacent_lane_count_separate_from_ridden_road_markings() {
+        let nearby_way = |tags: serde_json::Value| {
+            let response = serde_json::json!({"elements": [{
+                "tags": tags,
+                "geometry": [{"lat": 55.0, "lon": 37.0}, {"lat": 55.001, "lon": 37.0}]
+            }]});
+            parse_ways(&response.to_string()).unwrap().remove(0)
+        };
+        let measured = nearby_way(serde_json::json!({"highway":"secondary","oneway":"yes","lanes":"3","width":"11.5 m"}));
+        let estimated = nearby_way(serde_json::json!({"highway":"secondary","oneway":"yes","lanes":"2"}));
+        let unmarked = nearby_way(serde_json::json!({"highway":"secondary","oneway":"yes","lanes":"3","lane_markings":"no"}));
+        let invalid = nearby_way(serde_json::json!({"highway":"secondary","oneway":"yes","lanes":"3;4"}));
+
+        assert_eq!(measured.width, Some(11.5));
+        assert_eq!(measured.street.unwrap().adjacent_lanes, Some(3));
+        assert_eq!(measured.street.unwrap().markings, Some(false));
+        assert_eq!(estimated.width, Some(7.0));
+        assert_eq!(estimated.street.unwrap().adjacent_lanes, Some(2));
+        assert_eq!(unmarked.width, Some(10.25));
+        assert_eq!(unmarked.street.unwrap().adjacent_lanes, Some(1));
+        assert_eq!(invalid.street.unwrap().adjacent_lanes, None);
+    }
+
+    #[test]
+    fn older_street_detail_defaults_to_unknown_adjacent_lanes() {
+        let cached: StreetDetail = serde_json::from_str(r#"{"markings":false,"two_way_two_lane":false,"sidewalks":[null,null]}"#).unwrap();
+        assert_eq!(cached.adjacent_lanes, None);
+    }
 }

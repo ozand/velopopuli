@@ -2281,10 +2281,10 @@ mod scenery {
             }
             // A main road is painted twice: white, full width, for its edge lines; then tarmac a little
             // narrower on top, whose texture coordinates span the part of the texture with the centre line.
-            let paint: Vec<bool> = (0..r.vertices() / 3).map(|k| r.colors[k * 9] > 0.7 && r.uvs[k * 6] > 0.8).collect();
+            let paint: Vec<bool> = (0..r.vertices() / 3).map(|k| r.colors[k * 9] > 0.7 && r.uvs[k * 6] > 0.8 / 8.0).collect();
             let first_tarmac = paint.iter().position(|p| !p).expect("tarmac");
             assert!(first_tarmac > 0 && paint[first_tarmac..].iter().all(|p| !p));
-            assert!(r.uvs[first_tarmac * 6..].chunks(2).all(|uv| (0.0..=0.376).contains(&uv[0])));
+            assert!(r.uvs[first_tarmac * 6..].chunks(2).all(|uv| (0.0..=0.376 / 8.0).contains(&uv[0])));
             // Seven and a half metres wide, all the way across the chunk.
             let across = vertices(mesh).iter().filter(|v| (v[0] - (cx * CHUNK + 100.0)).abs() < 20.0).map(|v| v[2]).fold((f64::MAX, f64::MIN), |(lo, hi), z| (lo.min(z), hi.max(z)));
             assert!(across.1 - across.0 > 7.5 && across.1 - across.0 < 13.0, "{across:?}");
@@ -2304,7 +2304,7 @@ mod scenery {
                     continue;
                 }
                 assert!(t.iter().all(|v| (v[0] - 300.0).hypot(v[2] - z(1500.0)) > 15.5), "road in the island: {t:?}");
-                if r.uvs[k * 6] < 0.5 {
+                if r.uvs[k * 6] < 0.5 / 8.0 {
                     tarmac += 1;
                     assert!(r.uvs[k * 6..k * 6 + 6].chunks(2).all(|uv| uv[1] == 0.3), "a centre line on the roundabout");
                 } else if r.colors[k * 9] > 0.7 {

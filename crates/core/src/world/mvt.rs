@@ -321,7 +321,7 @@ fn simplify(path: &[(f64, f64)], tolerance: f64) -> Vec<(f64, f64)> {
 }
 
 /// What the tiles call `kind`, as something to draw. `None` for what isn't drawn (runways, roads being built).
-fn road_kind(kind: &str, link: bool, rail: bool) -> Option<RoadKind> {
+pub(super) fn road_kind(kind: &str, link: bool, rail: bool) -> Option<RoadKind> {
     Some(match kind.trim_end_matches("_link") {
         "tram" | "light_rail" => RoadKind::Tram,
         _ if rail => RoadKind::Rail,
