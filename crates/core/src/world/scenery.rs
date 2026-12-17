@@ -325,6 +325,7 @@ pub struct Deck {
     pub line: Vec<(f64, f64)>,
     pub kind: RoadKind,
     pub(super) width: f64,
+    pub(super) lanes: Option<u8>,
     pub(super) shared_span: Option<(usize, usize)>,
     pub(super) platform: Option<usize>,
 }
@@ -336,6 +337,7 @@ pub(super) struct BridgePlatform {
     pub ridden: Option<(usize, usize)>,
     pub reach: f64,
     pub approaches: Vec<[(f64, f64); 4]>,
+    pub tracks: bool,
 }
 
 /// Something carried over the route: a road or railway on a bridge, or the
@@ -397,6 +399,7 @@ pub struct Scene {
     pub marked: Vec<bool>,
     /// Reserved lane widths on the left and right in the direction of the ride.
     pub(super) cycle_lanes: Vec<[Option<f64>; 2]>,
+    pub(super) paint_lanes: Vec<Option<u8>>,
     pub(super) sidewalks: Vec<[Option<super::Sidewalk>; 2]>,
     pub(super) rider_offsets: Vec<f64>,
     /// Where the route is on a trail rather than a road, per route sample.
@@ -423,7 +426,7 @@ const MATCH_COS: f64 = 0.85;
 /// A tunnel shorter than this is drawn as passing under a bridge rather than through a hill.
 const SHORT_TUNNEL_M: f64 = 50.0;
 /// Clear height under anything that crosses overhead.
-const HEADROOM: f64 = 5.4;
+pub(super) const HEADROOM: f64 = 5.4;
 const HASH: f64 = 60.0;
 
 fn bucket(x: f64, z: f64) -> (i32, i32) {
@@ -444,7 +447,7 @@ pub(super) fn nearest_on_segment(p: (f64, f64), a: (f64, f64), b: (f64, f64)) ->
 }
 
 /// Where segment `a→b` crosses `c→d`, as the fraction along `a→b`.
-fn crossing(a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64)) -> Option<f64> {
+pub(super) fn crossing(a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64)) -> Option<f64> {
     let (r, s) = ((b.0 - a.0, b.1 - a.1), (d.0 - c.0, d.1 - c.1));
     let denom = r.0 * s.1 - r.1 * s.0;
     if denom.abs() < 1e-12 {
@@ -733,6 +736,7 @@ fn node(p: (f64, f64)) -> (i64, i64) {
 
 #[derive(Clone, Copy, Default, PartialEq)]
 struct CarriagewayDetail {
+    link: bool,
     width: Option<f64>,
     lanes: Option<u8>,
 }
@@ -747,6 +751,7 @@ struct TaggedRoadPiece {
 pub(super) struct NearbyRoadDetails {
     tags: HashMap<(i32, i32), Vec<TaggedRoadPiece>>,
     centres: HashMap<(i32, i32), Vec<TaggedRoadPiece>>,
+    directions: HashMap<(i32, i32), Vec<[(f64, f64); 2]>>,
 }
 
 impl NearbyRoadDetails {
@@ -772,7 +777,7 @@ impl NearbyRoadDetails {
                 if (b.0 - a.0).hypot(b.1 - a.1) < 0.01 {
                     continue;
                 }
-                let detail = CarriagewayDetail { width: way.width, lanes };
+                let detail = CarriagewayDetail { width: way.width, lanes, link: way.highway.ends_with("_link") };
                 details.tags.entry(Self::cell(a, b)).or_default().push(TaggedRoadPiece { edge: [a, b], kind, detail });
             }
         }
@@ -789,6 +794,64 @@ impl NearbyRoadDetails {
             }
         }
         details
+    }
+
+    // Retain original travel direction before chains reverse their edges.
+    // Tile-only inference is conservative: require a sustained opposite
+    // carriageway, excluding close tram medians, short links and roundabouts.
+    fn index_directions(&mut self, route: &Route, roads: &[Road]) {
+        for road in roads.iter().filter(|r| r.oneway && r.kind.marked()) {
+            let line: Vec<_> = road.line.iter().map(|p| route.to_local(p[0], p[1])).collect();
+            for w in resample(&line, 12.0).windows(2) {
+                self.directions.entry(Self::cell(w[0], w[1])).or_default().push([w[0], w[1]]);
+            }
+        }
+    }
+
+    fn divided_lanes(&self, road: &Chain, points: &[(f64, f64)]) -> Option<u8> {
+        if !road.oneway || road.closed || !road.kind.marked() || self.directions.is_empty() {
+            return None;
+        }
+        let mut length = 0.;
+        let mut paired = 0.;
+        for w in points.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            let (x, z) = Self::cell(a, b);
+            let (dx, dz) = (b.0 - a.0, b.1 - a.1);
+            let len = dx.hypot(dz);
+            let at = ((a.0 + b.0) * 0.5, (a.1 + b.1) * 0.5);
+            let (mut own, mut opposite) = (0.0, 0.0);
+            let mut nearest = 35.0;
+            for u in x - 2..=x + 2 {
+                for v in z - 2..=z + 2 {
+                    for &[p, q] in self.directions.get(&(u, v)).into_iter().flatten() {
+                        let (tx, tz) = (q.0 - p.0, q.1 - p.1);
+                        let dot = dx * tx + dz * tz;
+                        if dot.abs() <= 0.96 * len * tx.hypot(tz) {
+                            continue;
+                        }
+                        let d = to_segment(at, p, q);
+                        if d < 1.0 {
+                            own = dot.signum();
+                        }
+                        let lateral = ((p.0 - at.0) * dz - (p.1 - at.1) * dx).abs() / len;
+                        if lateral >= 14.0 && d < nearest {
+                            nearest = d;
+                            opposite = dot.signum();
+                        }
+                    }
+                }
+            }
+            length += len;
+            if own * opposite < 0.0 {
+                paired += len;
+            }
+        }
+        (paired >= 70.0 && paired >= length * 0.6).then_some(if road.kind == RoadKind::Major { 3 } else { 2 })
+    }
+
+    pub(super) fn is_link(&self, kind: RoadKind, [a, b]: [(f64, f64); 2]) -> bool {
+        self.find(kind, a, b).is_some_and(|detail| detail.link)
     }
 
     pub(super) fn mapped_width(&self, kind: RoadKind, [a, b]: [(f64, f64); 2]) -> Option<f64> {
@@ -998,6 +1061,7 @@ struct RouteRoad {
     cycle_lanes: Vec<[Option<f64>; 2]>,
     sidewalks: Vec<[Option<super::Sidewalk>; 2]>,
     placement_lanes: Vec<Option<u8>>,
+    paint_lanes: Vec<Option<u8>>,
     trails: Vec<Option<super::surface::Trail>>,
 }
 
@@ -1018,6 +1082,7 @@ fn route_road(route: &Route, beside: &Beside, kinds: &[Option<RoadKind>], mapped
     let mut widths: Vec<f64> = kinds
         .iter()
         .map(|k| match k {
+            Some(kind @ (RoadKind::Main | RoadKind::Major)) if road_ride => kind.width(),
             Some(RoadKind::Major) => 7.5,
             Some(RoadKind::Main) => 6.8,
             Some(RoadKind::Minor) => 5.5,
@@ -1037,7 +1102,9 @@ fn route_road(route: &Route, beside: &Beside, kinds: &[Option<RoadKind>], mapped
     let mut cycle_lanes = vec![[None; 2]; route.n];
     let mut sidewalks = vec![[None; 2]; route.n];
     let mut placement_lanes = vec![None; route.n];
+    let mut paint_lanes = vec![None; route.n];
     let mut explicit_markings = vec![None; route.n];
+    let mut link = vec![false; route.n];
     let mut path_width: Vec<bool> = kinds.iter().map(|kind| kind.is_some_and(|k| k.is_path() || k == RoadKind::Track)).collect();
     let mut best = vec![f64::INFINITY; route.n];
     for way in mapped {
@@ -1072,15 +1139,25 @@ fn route_road(route: &Route, beside: &Beside, kinds: &[Option<RoadKind>], mapped
                 let street = way.street.filter(|_| road_ride && trail.is_none());
                 // One divider separates two mapped lanes even if both carry traffic in the same direction.
                 // An explicit no-markings tag is represented as one paint lane and keeps its unmarked surface.
-                explicit_markings[i] = street.and_then(|s| if s.adjacent_lanes == Some(2) && !s.two_way_two_lane { Some(true) } else { s.markings });
+                paint_lanes[i] = street.and_then(|s| s.adjacent_lanes);
+                explicit_markings[i] = street.and_then(|s| match s.adjacent_lanes {
+                    Some(1) => Some(false),
+                    Some(2) if !s.two_way_two_lane => Some(true),
+                    _ => s.markings,
+                });
                 marked[i] = highway_marked(&way.highway);
                 trails[i] = trail;
+                link[i] = way.highway.ends_with("_link");
                 path_width[i] = trail.is_some() || matches!(way.highway.as_str(), "cycleway" | "footway" | "path" | "bridleway" | "track" | "steps");
                 let mut lanes = way.cycle_lanes.unwrap_or([None; 2]);
                 // A GPS line already riding near the edge must not receive another lane shift.
                 let centred = d <= (widths[i] * 0.18).min(1.2);
                 let mut walks = street.filter(|_| centred).map_or([None; 2], |s| s.sidewalks);
-                placement_lanes[i] = street.filter(|_| centred && !matches!(way.bicycle, Some(super::BicycleAccess::Prohibited | super::BicycleAccess::UseSidepath))).and_then(|s| s.placement_lanes());
+                placement_lanes[i] = street.filter(|_| centred && !matches!(way.bicycle, Some(super::BicycleAccess::Prohibited | super::BicycleAccess::UseSidepath))).and_then(|s| {
+                    // On a confirmed divided artery the rider belongs in the
+                    // outer lane, also through a bridge. A measured offset wins.
+                    s.placement_lanes().or_else(|| s.adjacent_lanes.filter(|&n| n >= 3 && s.markings == Some(false) && !link[i] && kinds[i].is_some_and(RoadKind::marked)))
+                });
                 let (a, b) = (i.saturating_sub(1), (i + 1).min(route.n - 1));
                 if (route.x[b] - route.x[a]) * (w[1].0 - w[0].0) + (route.z[b] - route.z[a]) * (w[1].1 - w[0].1) < 0.0 {
                     lanes.swap(0, 1);
@@ -1122,12 +1199,14 @@ fn route_road(route: &Route, beside: &Beside, kinds: &[Option<RoadKind>], mapped
     tidy(&mut trails, min_run);
     for (i, (w, trail)) in widths.iter_mut().zip(&trails).enumerate() {
         let minimum = if trail.is_some() || kinds[i].is_some_and(RoadKind::is_path) { TRAIL_MIN_WIDTH } else { MIN_WIDTH };
-        *w = w.clamp(minimum, MAX_WIDTH);
+        let maximum = if road_ride && !path_width[i] { super::surface::MAX_CARRIAGEWAY_WIDTH } else { MAX_WIDTH };
+        *w = w.clamp(minimum, maximum);
     }
     let width_window = ((40.0 / route.step).round() as usize) | 1;
     if road_ride {
         // A path is a separate facility. A junction can change width without narrowing the street on approach.
-        for (from, to, _) in super::surface::runs(&path_width) {
+        let sections: Vec<_> = path_width.into_iter().zip(link).collect();
+        for (from, to, _) in super::surface::runs(&sections) {
             smooth_widths(&mut widths[from..to], width_window);
         }
     } else {
@@ -1140,7 +1219,7 @@ fn route_road(route: &Route, beside: &Beside, kinds: &[Option<RoadKind>], mapped
             *marked = value;
         }
     }
-    RouteRoad { surfaces, widths, marked, cycle_lanes, sidewalks, placement_lanes, trails }
+    RouteRoad { surfaces, widths, marked, cycle_lanes, sidewalks, placement_lanes, paint_lanes, trails }
 }
 
 impl Scene {
@@ -1225,7 +1304,10 @@ impl Scene {
         let junction_nodes = scene.profile_junctions.iter().copied().map(node).collect();
         let (roads, loose) = chains(ways, &junction_nodes);
         scene.counts.roads = roads.len();
-        let nearby = if road_ride { NearbyRoadDetails::new(route, &scenery.ways, &scenery.roads) } else { NearbyRoadDetails::default() };
+        let mut nearby = if road_ride { NearbyRoadDetails::new(route, &scenery.ways, &scenery.roads) } else { NearbyRoadDetails::default() };
+        if road_ride {
+            nearby.index_directions(route, &scenery.roads);
+        }
         let lines: Vec<_> = roads
             .iter()
             .map(|road| {
@@ -1264,9 +1346,27 @@ impl Scene {
             if roundabout {
                 road.marked[i] = false;
                 road.placement_lanes[i] = None;
+                road.paint_lanes[i] = None;
             }
         }
-        let eligible: Vec<_> = (0..route.n).map(|i| road.placement_lanes[i].is_some() && scene.kinds[i] == OPEN && road.trails[i].is_none()).collect();
+        // An untagged arterial bridge uses the two-lane fallback texture.
+        // Carry the riding side across its centre stripe, including the join.
+        if road_ride {
+            for (kind, from, to) in runs(&scene.kinds) {
+                if kind != BRIDGE {
+                    continue;
+                }
+                let fade = (12.0 / route.step).ceil() as usize;
+                for i in from.saturating_sub(fade)..=(to + fade).min(route.n - 1) {
+                    if nearest_kind[i].is_some_and(RoadKind::marked) && road.marked[i] && road.paint_lanes[i].is_none() && road.widths[i] >= 6.0 {
+                        road.placement_lanes[i].get_or_insert(2);
+                    }
+                }
+            }
+        }
+        let eligible: Vec<_> = (0..route.n)
+            .map(|i| road.placement_lanes[i].is_some() && (scene.kinds[i] == OPEN || (scene.kinds[i] == BRIDGE && nearest_kind[i].is_some_and(RoadKind::marked))) && road.trails[i].is_none())
+            .collect();
         scene.rider_offsets = vec![0.0; route.n];
         for (from, to, on) in super::surface::runs(&eligible) {
             if !on {
@@ -1281,6 +1381,14 @@ impl Scene {
                 }
             }
         }
+        // Surface textures have just one centre dash. Exposed wider
+        // sections receive their dividers from the structures mesh.
+        for (i, lanes) in road.paint_lanes.iter().enumerate() {
+            if lanes.is_some_and(|count| count >= 3) {
+                road.marked[i] = false;
+            }
+        }
+        scene.paint_lanes = road.paint_lanes;
         scene.sidewalks = road.sidewalks;
         (scene.surfaces, scene.widths, scene.marked, scene.trails) = (road.surfaces, road.widths, road.marked, road.trails);
         scene.cycle_lanes = road.cycle_lanes;
@@ -1328,8 +1436,9 @@ impl Scene {
                     continue;
                 }
             }
-            let width = nearby.find(bridge.kind, middle[0], middle[1]).and_then(|d| d.width).unwrap_or_else(|| bridge.kind.width());
-            scene.decks.push(Deck { line, kind: bridge.kind, width, shared_span, platform: None });
+            let detail = nearby.find(bridge.kind, middle[0], middle[1]).unwrap_or_default();
+            let width = detail.width.unwrap_or_else(|| bridge.kind.width());
+            scene.decks.push(Deck { line, kind: bridge.kind, width, lanes: detail.lanes, shared_span, platform: None });
         }
         let mut replaced: Vec<_> = ridden.into_values().map(|(_, index)| index).collect();
         if road_ride {
@@ -1344,7 +1453,12 @@ impl Scene {
         // Painting order within each chunk: lesser ways first, rails last, and each sort's corner patches under its lengths of road.
         let strips = &scene.road_strips;
         for list in scene.road_index.values_mut() {
-            list.sort_by_key(|&k| strips[k as usize].layer());
+            // At a fork the through carriageway repaints the overlap last,
+            // so the exit cannot punch out its continuous lane dividers.
+            list.sort_by_key(|&k| {
+                let s = &strips[k as usize];
+                (s.layer(), s.lanes.unwrap_or(0))
+            });
         }
 
         for (kind, _, _) in runs(&scene.kinds) {
@@ -1558,13 +1672,14 @@ impl Scene {
             let reference = &self.decks[own.unwrap_or(members[0])];
             let axis = [reference.line[0], *reference.line.last().unwrap()];
             let shared = own.and_then(|i| self.decks[i].shared_span);
+            let tracks = members.iter().any(|&i| self.decks[i].kind.is_rail());
             let approaches = self.tram_approaches(&members, axis);
             for i in members {
                 self.decks[i].platform = Some(self.platforms.len());
                 self.decks[i].shared_span = shared;
             }
             let reach = ring.iter().map(|&p| to_segment(p, axis[0], axis[1])).fold(0.0, f64::max);
-            self.platforms.push(BridgePlatform { ring, axis, ridden: shared, reach, approaches });
+            self.platforms.push(BridgePlatform { ring, axis, ridden: shared, reach, approaches, tracks });
         }
         // A neighbouring span across a different structure must not inherit
         // the route grade just because its centre line is within 20 metres.
@@ -1622,7 +1737,27 @@ impl Scene {
             let mitre = (2.0 / len).min(1.5);
             (tz / len * mitre, -tx / len * mitre)
         };
-        let details: Vec<_> = points.windows(2).map(|p| nearby.find(kind, p[0], p[1]).unwrap_or_default()).collect();
+        let mut details: Vec<_> = points.windows(2).map(|p| nearby.find(kind, p[0], p[1]).unwrap_or_default()).collect();
+        if self.road_ride && kind.marked() {
+            // Fill a small hole only between identical observations on this
+            // very same chain. A known one-lane exit is a hard boundary.
+            let missing: Vec<_> = details.iter().map(|d| *d == CarriagewayDetail::default()).collect();
+            for (from, to, absent) in super::surface::runs(&missing) {
+                if absent && from > 0 && to < details.len() && details[from - 1] == details[to] {
+                    let span: f64 = points[from..=to].windows(2).map(|w| (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1)).sum();
+                    if span <= 32.0 {
+                        let same = details[from - 1];
+                        details[from..to].fill(same);
+                    }
+                }
+            }
+            if details.iter().all(|d| d.lanes.is_none() && d.width.is_none()) {
+                let lanes = nearby.divided_lanes(road, points);
+                for detail in &mut details {
+                    detail.lanes = lanes;
+                }
+            }
+        }
         let half_at = |j: usize| details.get(j).and_then(|detail| detail.width).unwrap_or_else(|| kind.width()) / 2.0;
         // The stretches that are the road the route is on are drawn already.
         let ridden_ring = self.road_ride && road.closed && road.oneway;
@@ -1857,6 +1992,81 @@ mod adjacent_carriageway_tests {
     use super::*;
     use crate::gpx::{build_route, RawPoint};
     use crate::world::parse_ways;
+
+    #[test]
+    fn tile_only_dividers_require_a_sustained_opposing_carriageway() {
+        let start = RawPoint { lat: 45., lon: 7., ele: Some(100.) };
+        let end = RawPoint { lat: 45.006, ..start };
+        let route = build_route("divided road", &[start, end]).unwrap();
+        let geo = |x, z| {
+            let (lat, lon) = route.to_lat_lon(x, z);
+            [lat, lon]
+        };
+        let road = |x, sign| Road { kind: RoadKind::Main, oneway: true, bicycle: None, line: vec![geo(x, 100. * sign), geo(x, -100. * sign)] };
+        for (x, sign, lanes) in [(18., -1., Some(2)), (18., 1., None), (11., -1., None)] {
+            let scenery = Scenery { roads: vec![road(0., 1.), road(x, sign)], ..Default::default() };
+            let scene = Scene::for_course(&route, &scenery, true);
+            assert!(scene.road_strips.iter().any(|s| !s.cap && s.lanes == lanes));
+            assert!(scene.road_strips.iter().filter(|s| !s.cap).all(|s| s.lanes == lanes));
+        }
+    }
+
+    #[test]
+    fn four_lane_bridge_keeps_its_width_and_placement_up_to_a_link() {
+        use super::super::{World, PLAIN_ASPHALT};
+        use std::sync::Arc;
+        let start = RawPoint { lat: 45., lon: 7., ele: Some(100.) };
+        let end = RawPoint { lat: 45.006, ..start };
+        let route = Arc::new(build_route("wide bridge", &[start, end]).unwrap());
+        let geo = |z| {
+            let (lat, lon) = route.to_lat_lon(0., z);
+            [lat, lon]
+        };
+        let way = |a, b, highway: &str, lanes: &str| {
+            let geometry = [geo(a), geo(b)].map(|[lat, lon]| serde_json::json!({"lat":lat,"lon":lon}));
+            serde_json::json!({"tags":{"highway":highway,"lanes":lanes,"oneway":"yes","surface":"asphalt"},"geometry":geometry})
+        };
+        let tags = serde_json::json!({"elements":[way(200.,-50.,"primary","4"),way(-50.,-200.,"secondary_link","1")]});
+        let road = |a, b| Road { kind: RoadKind::Main, oneway: true, bicycle: None, line: vec![geo(a), geo(b)] };
+        let bridge = Crossing { tunnel: false, kind: RoadKind::Main, line: vec![geo(50.), geo(-50.)] };
+        let scenery = Scenery { roads: vec![road(200., 50.), road(-50., -200.)], crossings: vec![bridge], ways: parse_ways(&tags.to_string()).unwrap(), ..Default::default() };
+        let world = World::with_map_course(route.clone(), None, 0., Some(&scenery), &[], true);
+        let sample = route.n / 2;
+        assert_eq!(world.scene.kinds[sample], BRIDGE);
+        assert_eq!(world.scene.paint_lanes[sample], Some(4));
+        assert_eq!(world.road().looks[sample], PLAIN_ASPHALT);
+        assert!((world.half_width(sample + 8) * 2. - 13.5).abs() < 0.01);
+        assert!((world.half_width(sample + 13) * 2. - 3.75).abs() < 0.01);
+        assert!((world.rider_offset(sample) - 5.0625).abs() < 0.01);
+        let mesh = world.structures().lit;
+        let expected = (world.field.road_elevation(sample) + super::super::ROAD_LIFT + 0.025) as f32;
+        for divider in [-3.375, 0., 3.375] {
+            assert!(mesh.positions.chunks_exact(3).any(|p| (p[0] - divider).abs() < 0.09 && p[2].abs() < 25. && (p[1] - expected).abs() < 0.01));
+        }
+        // The same three dividers remain on a common motorway platform,
+        // even though the two carriageways are separate ways.
+        let mut common = scenery.clone();
+        let other = |x, z| {
+            let (lat, lon) = route.to_lat_lon(x, z);
+            [lat, lon]
+        };
+        common.crossings.push(Crossing { tunnel: false, kind: RoadKind::Main, line: vec![other(15., -50.), other(15., 50.)] });
+        common.infrastructure.push(super::super::Infrastructure {
+            kind: super::super::InfrastructureKind::Bridge,
+            layer: 1,
+            line: vec![other(-7., -50.), other(22., -50.), other(22., 50.), other(-7., 50.), other(-7., -50.)],
+        });
+        let shared = World::with_map_course(route.clone(), None, 0., Some(&common), &[], true);
+        assert!(shared.scene.common_deck(sample));
+        let shared_mesh = shared.structures().lit;
+        for divider in [-3.375, 0., 3.375] {
+            assert!(shared_mesh.positions.chunks_exact(3).any(|p| (p[0] - divider).abs() < 0.09 && p[2].abs() < 25. && (p[1] - expected).abs() < 0.01));
+        }
+        let plain = World::with_map_course(route, None, 0., Some(&Scenery { ways: vec![], ..scenery }), &[], true);
+        assert!((plain.half_width(sample) * 2. - RoadKind::Main.width()).abs() < 0.01);
+        assert!((plain.rider_offset(sample) - RoadKind::Main.width() / 4.).abs() < 0.01);
+        assert_eq!(plain.road().looks[sample], super::super::Surface::Asphalt as u8);
+    }
 
     #[test]
     fn parallel_carriageways_keep_their_own_width_lanes_and_transitions() {

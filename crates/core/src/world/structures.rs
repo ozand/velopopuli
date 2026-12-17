@@ -34,6 +34,31 @@ const LAMP: [f64; 3] = [1.0, 0.90, 0.66];
 const TIMBER: [f64; 3] = [0.52, 0.39, 0.26];
 const TIMBER_DARK: [f64; 3] = [0.36, 0.26, 0.17];
 
+/// Paint three metres in every twelve. Use cumulative distance, so
+/// subdividing a way or reversing the deck cannot change the spacing.
+fn paint_dividers(mesh: &mut TriMesh, lanes: u8, edges: [[P3; 2]; 2], station: f64) {
+    let mix = |a: P3, b: P3, t: f64| [0, 1, 2].map(|i| a[i] + (b[i] - a[i]) * t);
+    let distance = |a: P3, b: P3| (a[0] - b[0]).hypot(a[2] - b[2]).max(1e-6);
+    let [a, b] = edges.map(|[left, right]| mix(left, right, 0.5));
+    let length = distance(a, b);
+    let start = station.rem_euclid(12.);
+    let mut dash = -start;
+    while dash < length {
+        let (from, to) = (dash.max(0.), (dash + 3.).min(length));
+        if to > from {
+            for lane in 1..lanes {
+                let middle = f64::from(lane) / f64::from(lanes);
+                let stripe = |side: f64, t: f64| {
+                    let [u, v] = edges.map(|[left, right]| mix(left, right, middle + side * 0.075 / distance(left, right)));
+                    mix(u, v, t / length)
+                };
+                mesh.quad([stripe(-1., from), stripe(1., from), stripe(1., to), stripe(-1., to)], [0., 1., 0.], [rgb([0.91; 3]); 4]);
+            }
+        }
+        dash += 12.;
+    }
+}
+
 /// A log bridge: the logs under its planks, its handrail, and the trestles under a longer span.
 const LOG_RADIUS: f64 = 0.17;
 const RAIL_OUT: f64 = 0.22;
@@ -64,7 +89,7 @@ impl World {
     /// A point `offset` metres to the side of route sample `i` and `up` metres above the road there.
     fn beside(&self, i: usize, offset: f64, up: f64) -> P3 {
         let (tx, tz) = self.heading(i);
-        [self.route.x[i] + tz * offset, self.route.ele[i] as f64 + ROAD_LIFT + up, self.route.z[i] - tx * offset]
+        [self.route.x[i] + tz * offset, self.field.road_elevation(i) + ROAD_LIFT + up, self.route.z[i] - tx * offset]
     }
 
     pub fn structures(&self) -> Structures {
@@ -95,10 +120,34 @@ impl World {
             venue.dress(self, &mut out.lit);
         } else {
             self.paint_cycle_lanes(&mut out);
+            self.paint_road_lanes(&mut out.lit);
             self.build_sidewalks(&mut out.lit);
             self.scene.quays.draw(&mut out.lit);
         }
         out
+    }
+
+    /// The fallback route texture has only one centre stripe. Use the same
+    /// divider geometry on exposed multilane spans as on adjacent bridges.
+    fn paint_road_lanes(&self, mesh: &mut TriMesh) {
+        for (i, &lanes) in self.scene.paint_lanes.iter().take(self.route.n - 1).enumerate() {
+            let Some(lanes @ 3..=8) = lanes else { continue };
+            if self.road_follows_map(i)
+                || self.scene.platforms.iter().any(|p| p.tracks && p.ridden.is_some_and(|(from, to)| (from..=to).contains(&i)))
+                || self.scene.at_tram_merge((self.route.x[i], self.route.z[i]))
+                || self.field.kinds()[i] == TUNNEL
+                || self.timber(i)
+                || self.scene.surfaces[i] != super::Surface::Asphalt
+            {
+                continue;
+            }
+            let point = |j, side| {
+                let lift = if self.field.kinds()[j] == BRIDGE { 0.0 } else { self.rider_lift(j) };
+                self.beside(j, side * self.half_width(j), 0.025 + lift)
+            };
+            let edges = [i, i + 1].map(|j| [point(j, -1.0), point(j, 1.0)]);
+            paint_dividers(mesh, lanes, edges, i as f64 * self.route.step);
+        }
     }
 
     /// Build explicitly mapped attached walkways, leaving the mouth of crossing streets open.
@@ -216,7 +265,7 @@ impl World {
         for k in 1..=piers.min(200) {
             let i = from + ((to - from) * k) / (piers + 1);
             let (tx, tz) = self.heading(i);
-            let top = self.route.ele[i] as f64 + ROAD_LIFT - DECK_DEPTH;
+            let top = self.field.road_elevation(i) + ROAD_LIFT - DECK_DEPTH;
             let foot = |across: f64, along: f64| (self.route.x[i] + tz * across + tx * along, self.route.z[i] - tx * across + tz * along);
             let corners = [foot(-4.2, -0.7), foot(4.2, -0.7), foot(4.2, 0.7), foot(-4.2, 0.7)];
             let ground = corners.iter().map(|c| self.field.height(c.0, c.1).0).fold(f64::MAX, f64::min);
@@ -272,7 +321,7 @@ impl World {
             let (tx, tz) = self.heading(i);
             (r.x[i] + tz * across + tx * along, r.z[i] - tx * across + tz * along)
         };
-        let deck = |i: usize| r.ele[i] as f64 + ROAD_LIFT;
+        let deck = |i: usize| self.field.road_elevation(i) + ROAD_LIFT;
         for i in from..=to {
             for side in [-1.0, 1.0] {
                 let c = side * (self.half_width(i) + RAIL_OUT);
@@ -390,7 +439,7 @@ impl World {
             // Classification can extend past the abutments by a sample or two.
             // Use each height at its real station to avoid a step at the bank.
             let ends = [from, to];
-            (ends.map(|i| (self.route.x[i], self.route.z[i])), ends.map(|i| self.route.ele[i] as f64 + ROAD_LIFT - 0.02))
+            (ends.map(|i| (self.route.x[i], self.route.z[i])), ends.map(|i| self.field.road_elevation(i) + ROAD_LIFT - 0.02))
         } else {
             (platform.axis, platform.axis.map(|p| self.profiled_pavement_at(p).unwrap_or_else(|| self.field.surface(p.0, p.1).0 + 0.25)))
         };
@@ -402,6 +451,11 @@ impl World {
     /// One grade across all approaches to the ridden platform. For a separate
     /// bridge, retain its own bank levels even when it runs nearby.
     pub(super) fn bridge_approach(&self, at: (f64, f64)) -> Option<(f64, f64)> {
+        // During the initial pavement pass, get the actual street grades
+        // without feeding a recorded bridge height back into its own banks.
+        if self.ride_pavement.is_empty() {
+            return None;
+        }
         let mut nearest = 25.0;
         let mut target = None;
         for platform in self.scene.platforms.iter().filter(|p| p.ridden.is_some()) {
@@ -467,7 +521,8 @@ impl World {
     /// Paint only the features above a shared slab. No independent beams,
     /// interior concrete walls or ballast beneath embedded rails.
     fn platform_way(&self, mesh: &mut TriMesh, platform: &BridgePlatform, deck: &Deck) {
-        if !(deck.kind.is_path() || deck.kind.is_rail() || deck.kind == super::RoadKind::Pedestrian) {
+        let painted = deck.kind.is_path() || deck.kind.is_rail() || deck.kind == super::RoadKind::Pedestrian;
+        if !painted && (platform.tracks || deck.lanes.is_none_or(|n| n < 2)) {
             return;
         }
         let grade = self.platform_grade(platform);
@@ -477,7 +532,15 @@ impl World {
             let p = (deck.line[i].0 + (b.1 - a.1) * scale, deck.line[i].1 - (b.0 - a.0) * scale);
             [p.0, grade(p) + lift, p.1]
         };
+        let mut station = 0.0;
         for i in 0..deck.line.len() - 1 {
+            if !painted {
+                let half = deck.width * 0.5;
+                let edges = [i, i + 1].map(|j| [point(j, -half, 0.025), point(j, half, 0.025)]);
+                paint_dividers(mesh, deck.lanes.unwrap(), edges, station);
+                station += (deck.line[i + 1].0 - deck.line[i].0).hypot(deck.line[i + 1].1 - deck.line[i].1);
+                continue;
+            }
             let mut strip = |centre: f64, width: f64, lift: f64, colour: Rgb| {
                 let left = |j| point(j, centre - width * 0.5, lift);
                 let right = |j| point(j, centre + width * 0.5, lift);
@@ -513,7 +576,7 @@ impl World {
             if let Some((from, to)) = deck.shared_span {
                 let distance = |i: usize| (p.0 - self.route.x[i]).hypot(p.1 - self.route.z[i]);
                 let end = if distance(from) < distance(to) { from } else { to };
-                return self.route.ele[end] as f64 + ROAD_LIFT;
+                return self.field.road_elevation(end) + ROAD_LIFT;
             }
             self.profiled_pavement_at(p).unwrap_or_else(|| ground(p) + 0.25)
         };
@@ -530,6 +593,11 @@ impl World {
         };
         for i in 0..line.len() - 1 {
             mesh.quad([edge(i, -1.0, 0.0), edge(i, 1.0, 0.0), edge(i + 1, 1.0, 0.0), edge(i + 1, -1.0, 0.0)], [0.0, 1.0, 0.0], [surface; 4]);
+            if let Some(lanes @ 2..=8) = deck.lanes {
+                let inset = deck.width * 0.5 / half;
+                let edges = [i, i + 1].map(|j| [edge(j, -inset, 0.025), edge(j, inset, 0.025)]);
+                paint_dividers(mesh, lanes, edges, lengths[i]);
+            }
             mesh.quad([edge(i, -1.0, -slab), edge(i, 1.0, -slab), edge(i + 1, 1.0, -slab), edge(i + 1, -1.0, -slab)], [0.0, -1.0, 0.0], [dark; 4]);
             for s in [-1.0, 1.0] {
                 if deck.kind.is_rail() {

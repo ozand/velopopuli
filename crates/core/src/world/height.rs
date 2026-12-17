@@ -112,6 +112,9 @@ pub struct HeightField {
     dem_offset: f64,
     settled_roads: bool,
     visual_ground_fords: Option<Vec<usize>>,
+    /// Fitted deck levels, before the small rendering lift. The recorded
+    /// profile remains the source for physics and for non-bridge samples.
+    bridge_levels: HashMap<usize, f64>,
     /// Route sample indices bucketed on a fine grid, for nearest-road queries.
     grid: HashMap<(i32, i32), Vec<u32>>,
     /// (sum of elevation, count) of route samples on a coarse grid.
@@ -171,7 +174,21 @@ impl HeightField {
                 _ => 0.0,
             })
             .collect();
-        Self { route, dem, dem_offset, settled_roads: false, visual_ground_fords: None, grid, coarse, lattice: Mutex::new(HashMap::new()), mean_ele, kinds, shape, grounds: None }
+        Self {
+            route,
+            dem,
+            dem_offset,
+            settled_roads: false,
+            visual_ground_fords: None,
+            bridge_levels: HashMap::new(),
+            grid,
+            coarse,
+            lattice: Mutex::new(HashMap::new()),
+            mean_ele,
+            kinds,
+            shape,
+            grounds: None,
+        }
     }
 
     pub fn kinds(&self) -> &[u8] {
@@ -235,6 +252,38 @@ impl HeightField {
 
     pub(super) fn use_visual_ground(&mut self, fords: &[usize]) {
         self.visual_ground_fords = Some(fords.to_vec());
+    }
+
+    /// Span the last visible approach sample and the first visible exit.
+    /// A partial bridge at a route end keeps its recorded relative grade.
+    pub(super) fn fit_bridges(&mut self, pavement: &[Option<f64>]) {
+        for (kind, from, to) in super::scenery::runs(&self.kinds) {
+            if kind != BRIDGE {
+                continue;
+            }
+            let a = from.saturating_sub(1);
+            let b = (to + 1).min(self.route.n - 1);
+            let recorded = |i: usize| self.route.ele[i] as f64;
+            let bank = |i: usize| pavement[i].map(|y| y - super::ROAD_LIFT);
+            for i in from..=to {
+                let level = match (bank(a), bank(b)) {
+                    (Some(start), Some(end)) => mix(start, end, (i - a) as f64 / (b - a) as f64),
+                    (Some(start), None) => recorded(i) + start - recorded(a),
+                    (None, Some(end)) => recorded(i) + end - recorded(b),
+                    (None, None) => continue,
+                };
+                self.bridge_levels.insert(i, level);
+            }
+        }
+    }
+
+    pub(super) fn road_elevation(&self, i: usize) -> f64 {
+        if self.kinds[i] == BRIDGE {
+            if let Some(&deck) = self.bridge_levels.get(&i) {
+                return deck;
+            }
+        }
+        self.route.ele[i] as f64
     }
 
     /// Terrain before imposing a ride or road surface, without small procedural ripples.
@@ -314,7 +363,7 @@ impl HeightField {
                     let w = 1.0 / (d2 + 9.0).powi(2);
                     let k = self.kinds[i] as usize;
                     wsum[k] += w;
-                    hsum[k] += w * route.ele[i] as f64;
+                    hsum[k] += w * self.road_elevation(i);
                     if d2 < best[k].0 {
                         best[k] = (d2, i);
                     }

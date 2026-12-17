@@ -47,7 +47,7 @@ const MAX_BUILDINGS: usize = 80_000;
 /// data is retried sooner, in the hope of getting the detailed version next time.
 const MAX_AGE_MS: u64 = 180 * 86_400_000;
 const MAX_AGE_OUTLINES_MS: u64 = 14 * 86_400_000;
-const FORMAT: u32 = 2;
+const FORMAT: u32 = 3;
 const SCENERY_FORMAT: u32 = 7;
 
 #[derive(Serialize, Deserialize)]
@@ -57,6 +57,22 @@ struct Cached {
     /// False when the data came from vector tiles and so has estimated heights.
     detailed: bool,
     footprints: Vec<Footprint>,
+}
+
+impl Cached {
+    fn upgrade(mut self) -> Option<Self> {
+        if self.format == 2 {
+            // The old tile decoder only stored estimates. Detailed Overpass
+            // heights may be measured and must survive an offline upgrade.
+            if !self.detailed {
+                for f in &mut self.footprints {
+                    f.height = f.estimated_height();
+                }
+            }
+            self.format = FORMAT;
+        }
+        (self.format == FORMAT).then_some(self)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -215,7 +231,7 @@ fn scenery_with_cached_details(cached: Option<CachedScenery>) -> Scenery {
 /// downloaded. Never fails — offline simply means none (or older ones).
 pub async fn load(http: &reqwest::Client, store: &Store, route_id: &str, route: &Route, want_buildings: bool, want_scenery: bool) -> MapData {
     let (buildings_name, scenery_name) = (format!("buildings-{route_id}"), format!("scenery-{route_id}"));
-    let cached: Option<Cached> = if want_buildings { store.get(&buildings_name).filter(|c: &Cached| c.format == FORMAT) } else { None };
+    let cached = if want_buildings { store.get::<Cached>(&buildings_name).and_then(Cached::upgrade) } else { None };
     let cached_scenery: Option<CachedScenery> = if want_scenery { store.get(&scenery_name).filter(|c: &CachedScenery| matches!(c.format, 4 | 5 | 6 | SCENERY_FORMAT)) } else { None };
     let need_buildings = want_buildings && !fresh(&cached, |c| c.fetched_at, |c| if c.detailed { MAX_AGE_MS } else { MAX_AGE_OUTLINES_MS });
     let need_scenery = want_scenery && !fresh(&cached_scenery, |c| if c.format == SCENERY_FORMAT { c.fetched_at } else { 0 }, |_| MAX_AGE_MS);
@@ -320,6 +336,8 @@ pub async fn load(http: &reqwest::Client, store: &Store, route_id: &str, route: 
 
     let footprints = match overpass {
         None => cached.map(|c| c.footprints).unwrap_or_default(),
+        // Keep measured heights if a refresh fails while outline tiles are available.
+        Some(Err(_)) if cached.as_ref().is_some_and(|c| c.detailed) => cached.map(|c| c.footprints).unwrap_or_default(),
         Some(result) => {
             let fetched = match result {
                 Ok(found) => Ok((found, true)),
@@ -359,6 +377,21 @@ pub async fn load(http: &reqwest::Client, store: &Store, route_id: &str, route: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_outline_cache_is_regraded_without_overwriting_measured_height() {
+        let entry = |format, detailed| Cached {
+            format,
+            detailed,
+            fetched_at: 4,
+            footprints: vec![Footprint { id: 1, height: 18.5, ring: vec![[0., 0.], [0.001, 0.], [0.001, 0.00015], [0., 0.00015], [0., 0.]] }],
+        };
+        let old = entry(2, false).upgrade().unwrap();
+        assert_eq!(old.format, FORMAT);
+        assert_eq!(old.footprints[0].height, old.footprints[0].estimated_height());
+        assert_eq!(entry(2, true).upgrade().unwrap().footprints[0].height, 18.5);
+        assert_eq!(entry(FORMAT, false).upgrade().unwrap().footprints[0].height, 18.5);
+    }
 
     #[test]
     fn road_tag_schema_upgrade_retries_once_before_cooldown() {

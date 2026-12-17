@@ -330,7 +330,7 @@ export class World {
 
   private sideOfRoad(dist: number, side: number, height: number, out: THREE.Object3D): RoutePos {
     const p = sampleAt(this.route, dist)
-    out.position.set(p.x + Math.cos(p.heading) * side, p.ele + height, p.z - Math.sin(p.heading) * side)
+    out.position.set(p.x + Math.cos(p.heading) * side, p.ele + riderLiftAt(this.route, dist) + height, p.z - Math.sin(p.heading) * side)
     return p
   }
 
@@ -403,6 +403,7 @@ export class World {
 
   private addArch(dist: number, color: number, text: string): void {
     const p = sampleAt(this.route, dist)
+    p.ele += riderLiftAt(this.route, dist)
     const arch = new THREE.Group()
     const mat = new THREE.MeshLambertMaterial({ color })
     const half = halfWidthAt(this.route, dist) + 0.6

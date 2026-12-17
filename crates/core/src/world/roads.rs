@@ -130,6 +130,31 @@ impl Street<'_> {
     }
 }
 
+/// Retain the pieces outside all applicable street footprints. The flag
+/// distinguishes a real cut from an overlapping bounding box.
+fn outside_streets(polygon: Vec<Point>, streets: &[Street<'_>], applies: impl Fn(&RoadStrip) -> bool) -> (Vec<Vec<Point>>, bool) {
+    let mut pieces = vec![polygon];
+    let mut clipped = false;
+    for street in streets.iter().filter(|s| applies(s.strip)) {
+        if pieces.iter().all(|p| !street.overlaps(p)) {
+            continue;
+        }
+        let mut next = Vec::new();
+        for polygon in pieces {
+            if street.overlaps(&polygon) {
+                clipped |= street.split(polygon, Some(&mut next)).len() >= 3;
+            } else {
+                next.push(polygon);
+            }
+        }
+        pieces = next;
+        if pieces.is_empty() {
+            break;
+        }
+    }
+    (pieces, clipped)
+}
+
 impl Ground<'_> {
     pub(super) fn lay_network<'a>(&self, mesh: &mut TriMesh, strips: impl Iterator<Item = &'a RoadStrip> + Clone, crossings: &[Vec<(f64, f64)>]) {
         use super::RoadKind;
@@ -144,8 +169,17 @@ impl Ground<'_> {
                 Street { strip, bounds }
             })
             .collect();
+        let mut rails = Vec::new();
         for strip in strips {
-            self.lay(mesh, strip, &streets);
+            if self.road_ride && strip.kind == RoadKind::Tram {
+                if strip.steel {
+                    rails.push(strip);
+                } else {
+                    self.tram_bed(mesh, strip, &streets);
+                }
+            } else {
+                self.lay(mesh, strip, &streets);
+            }
         }
         // Keep stripes on the carriageway mesh, after the road texture. A
         // standalone footway or a bridge has no surface street to paint here.
@@ -184,6 +218,65 @@ impl Ground<'_> {
                 along = end;
             }
         }
+        // A painted pedestrian crossing must leave both rail heads visible.
+        for rail in rails {
+            self.lay(mesh, rail, &streets);
+        }
+    }
+
+    /// Only tightly flanking one-way carriageways justify filling the gap
+    /// between tracks. A parallel street on one side leaves a reserved bed.
+    fn tram_median(strip: &RoadStrip, streets: &[Street<'_>]) -> Option<[f64; 2]> {
+        let middle = ((strip.a.0 + strip.b.0) / 2., (strip.a.1 + strip.b.1) / 2.);
+        let (dx, dz) = (strip.b.0 - strip.a.0, strip.b.1 - strip.a.1);
+        let len = dx.hypot(dz).max(1e-6);
+        let mut edges = [f64::INFINITY; 2];
+        for road in streets.iter().map(|s| s.strip).filter(|s| s.oneway && s.kind.marked() && !s.casing) {
+            let (rx, rz) = (road.b.0 - road.a.0, road.b.1 - road.a.1);
+            if (dx * rx + dz * rz).abs() < 0.95 * len * rx.hypot(rz) {
+                continue;
+            }
+            let foot = super::scenery::nearest_on_segment(middle, road.a, road.b);
+            let (x, z) = (foot.0 - middle.0, foot.1 - middle.1);
+            if (x * dx + z * dz).abs() > 1.5 * len || x.hypot(z) > 9.0 {
+                continue;
+            }
+            let lateral = (x * dz - z * dx) / len;
+            let index = usize::from(lateral > 0.);
+            edges[index] = edges[index].min(lateral.abs() - road.half);
+        }
+        // A pair of tracks plus lateral clearance fits between the kerbs
+        // of two narrow streets. Wider reservations keep their own ballast.
+        (edges[0].max(0.) + edges[1].max(0.) <= 9.0).then_some(edges)
+    }
+
+    fn tram_bed(&self, mesh: &mut TriMesh, strip: &RoadStrip, streets: &[Street<'_>]) {
+        let median = Self::tram_median(strip, streets);
+        let mut corners = strip.corners;
+        if let Some(edges) = median {
+            for (i, p) in corners.iter_mut().enumerate() {
+                let centre = if i < 2 { strip.a } else { strip.b };
+                let edge = edges[usize::from(i == 1 || i == 2)];
+                let scale = (edge + 0.2).clamp(strip.half, 3.8) / strip.half;
+                *p = (centre.0 + (p.0 - centre.0) * scale, centre.1 + (p.1 - centre.1) * scale);
+            }
+        }
+        // Cut the bed at ground pavement, leaving lane paint and the street
+        // visible between the steel rails, including at a transverse crossing.
+        let polygon = corners.map(|(x, z)| [x, z, BLANK, 0.]).to_vec();
+        let (pieces, _) = outside_streets(polygon, streets, |s| !s.casing);
+        if pieces.is_empty() {
+            return;
+        }
+        let mut grade = self.grade(strip);
+        if let Some(g) = grade.as_mut() {
+            g.support = median.is_none();
+        }
+        let paved = median.is_some() || (self.on_apron)(strip.a) || (self.on_apron)(strip.b);
+        let colour = if paved { super::RoadKind::Main.colour() } else { strip.kind.colour() };
+        for polygon in pieces {
+            self.drape(mesh, &polygon, colour.map(|v| v.powf(2.2) as f32), false, grade.as_ref());
+        }
     }
 
     fn grade<'s>(&self, strip: &'s RoadStrip) -> Option<Grade<'s>> {
@@ -205,8 +298,6 @@ impl Ground<'_> {
         let marked = (strip.kind.marked() || panel.is_some()) && !strip.casing && !strip.cap;
         let surface = if strip.steel {
             STEEL
-        } else if strip.kind == super::RoadKind::Tram && grade.is_some() {
-            super::RoadKind::Main.colour()
         } else if strip.casing && !(self.on_apron)(strip.a) && !(self.on_apron)(strip.b) {
             PAINT
         } else {
@@ -248,28 +339,7 @@ impl Ground<'_> {
             // Clip walking surfaces to the outer curb, including their supports.
             // At a minor street mouth, cut a gap in the main street's edge line.
             // Main-to-main joins already paint asphalt over both casings.
-            let mut pieces = vec![polygon];
-            let mut clipped = false;
-            for road in streets.iter().filter(|s| {
-                let plain = !s.strip.kind.marked() || s.strip.lanes == Some(1);
-                plain || (walking && s.strip.casing)
-            }) {
-                if pieces.iter().all(|p| !road.overlaps(p)) {
-                    continue;
-                }
-                let mut next = Vec::new();
-                for polygon in pieces {
-                    if road.overlaps(&polygon) {
-                        clipped |= road.split(polygon, Some(&mut next)).len() >= 3;
-                    } else {
-                        next.push(polygon);
-                    }
-                }
-                pieces = next;
-                if pieces.is_empty() {
-                    return;
-                }
-            }
+            let (pieces, clipped) = outside_streets(polygon, streets, |s| !s.kind.marked() || s.lanes == Some(1) || (walking && s.casing));
             if clipped {
                 for polygon in pieces {
                     self.drape(mesh, &polygon, colour, false, grade.as_ref());
@@ -479,6 +549,71 @@ mod tests {
         assert_eq!(lane_panel(Some(3)), Some((264.0 / 1024.0, 376.0 / 1024.0)));
         assert_eq!(lane_panel(Some(8)), Some((904.0 / 1024.0, 1016.0 / 1024.0)));
         assert_eq!(lane_panel(Some(9)), None);
+    }
+
+    #[test]
+    fn tram_tracks_keep_gauge_across_paving_and_segregated_ballast() {
+        use crate::gpx::{build_route, RawPoint};
+        use crate::world::{Road, RoadKind, Scenery, World};
+        use std::sync::Arc;
+        let points = [45., 45.006].map(|lat| RawPoint { lat, lon: 7., ele: Some(100.) });
+        let route = Arc::new(build_route("tram", &points).unwrap());
+        let way = |kind, a: (f64, f64), b: (f64, f64)| Road {
+            kind,
+            oneway: true,
+            bicycle: None,
+            line: [a, b]
+                .map(|(x, z)| {
+                    let (lat, lon) = route.to_lat_lon(x, z);
+                    [lat, lon]
+                })
+                .to_vec(),
+        };
+        let scenery = Scenery {
+            roads: vec![
+                way(RoadKind::Main, (40., 0.), (40., 160.)),
+                way(RoadKind::Main, (52., 160.), (52., 0.)),
+                way(RoadKind::Tram, (44.3, 0.), (44.3, 160.)),
+                way(RoadKind::Tram, (47.7, 160.), (47.7, 0.)),
+                way(RoadKind::Tram, (60., 0.), (60., 160.)),
+                way(RoadKind::Minor, (30., 80.), (75., 80.)),
+            ],
+            ways: [40., 52.]
+                .into_iter()
+                .map(|x| {
+                    let (a, b) = (route.to_lat_lon(x, 0.), route.to_lat_lon(x, 160.));
+                    let reply = serde_json::json!({"elements":[{"tags":{"highway":"secondary","oneway":"yes","lanes":"1"},"geometry":[{"lat":a.0,"lon":a.1},{"lat":b.0,"lon":b.1}]}]});
+                    super::super::parse_ways(&reply.to_string()).unwrap().remove(0)
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let mut world = World::with_map_course(route, None, 0., Some(&scenery), &[], true);
+        let cross = world.scene.roads_in(0, 0).find(|s| s.kind == RoadKind::Minor).unwrap();
+        world.road_profiles[cross.profile_segment.unwrap().0].fill(101.);
+        let mesh = world.chunk(0, 0).roads;
+        let steel = STEEL.map(|c| c.powf(2.2) as f32);
+        let ballast = RoadKind::Tram.colour().map(|c| c.powf(2.2) as f32);
+        let asphalt = RoadKind::Main.colour().map(|c| c.powf(2.2) as f32);
+        let mut on_street = [false; 2];
+        let mut paved_gap = false;
+        let mut reserved = false;
+        for (p, colour) in mesh.positions.chunks_exact(3).zip(mesh.colors.chunks_exact(3)) {
+            if colour == ballast {
+                assert!(p[0] > 58. && (p[2] - 80.).abs() >= 2.99, "ballast overlaps asphalt at {p:?}");
+                reserved = true;
+            }
+            if colour == asphalt && (p[0] - 46.).abs() < 1.0 && p[2] < 70. {
+                paved_gap = true;
+            }
+            if colour == steel && (p[0] - 60.).abs() < 1. && (p[2] - 80.).abs() < 0.1 {
+                assert!((p[1] - 101.085).abs() < 0.01);
+                on_street[usize::from(p[0] > 60.)] = true;
+                let half_gauge = super::super::scenery::GAUGE as f32 / 2.;
+                assert!(((p[0] - 60.).abs() - half_gauge).abs() <= 0.081);
+            }
+        }
+        assert!(paved_gap && reserved && on_street == [true, true]);
     }
 
     #[test]

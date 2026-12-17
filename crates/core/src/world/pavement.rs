@@ -14,6 +14,15 @@ const PAVEMENT_LIFT: f64 = 0.05;
 #[derive(Default)]
 pub(super) struct Junctions(HashMap<(i32, i32), Vec<Junction>>);
 
+pub(super) type Underpasses = HashMap<usize, Vec<Underpass>>;
+
+#[derive(Clone, Copy)]
+pub(super) struct Underpass {
+    at: Point,
+    ceiling: f64,
+    reach: f64,
+}
+
 struct Junction {
     at: Point,
     level: f64,
@@ -124,15 +133,17 @@ impl World {
     }
 
     pub(super) fn road_top(&self, strip: &RoadStrip, at: Point) -> Option<f64> {
-        // Tramway rails embedded at the bridge mouth must keep their gauge
-        // and grade through the bank, even when terrain data drops into water.
-        if strip.kind == RoadKind::Tram && !self.scene.platforms.is_empty() {
-            let (top, weight) = self.bridge_approach(at)?;
+        if strip.kind == RoadKind::Tram {
             let (line, i) = strip.profile_segment?;
             let profile = &self.road_profiles[line];
             let t = strip_progress(strip.corners, strip.a, strip.b, at);
             let level = profile[i] + (profile[i + 1] - profile[i]) * t + PAVEMENT_LIFT;
-            return Some(level + (top - level) * weight + if strip.steel { 0.035 } else { 0.0 });
+            let top = self.bridge_approach(at).map_or(level, |(top, weight)| level + (top - level) * weight);
+            // Ground streets are profiled separately. Where the steel crosses
+            // asphalt, both rails must follow the actual junction height.
+            let pavement = self.strips_at(at).filter(|s| contains(&s.corners, at)).max_by_key(|s| s.kind);
+            let level = pavement.and_then(|s| self.road_top(s, at)).unwrap_or(top);
+            return Some(self.lower_grade(line, at, level) + if strip.steel { 0.035 } else { 0.0 });
         }
         // Junction fill caps use the level of the adjoining paved pieces.
         let surface = if strip.cap {
@@ -143,7 +154,9 @@ impl World {
         let level = self.unjoined_pavement_level(surface, at)?;
         let (line, _) = surface.profile_segment?;
         let (cx, cz) = cell(at, JUNCTION_CELL);
-        let mut correction = (0.0, None);
+        // The mouths of successive exits can overlap. Blend the incident
+        // grades instead of switching abruptly to the first strongest anchor.
+        let (mut weighted_level, mut total, mut influence) = (0.0, 0.0, 0.0_f64);
         for x in cx - 1..=cx + 1 {
             for z in cz - 1..=cz + 1 {
                 for j in self.junctions.0.get(&(x, z)).into_iter().flatten() {
@@ -152,14 +165,91 @@ impl World {
                     }
                     let distance = (at.0 - j.at.0).hypot(at.1 - j.at.1);
                     let weight = 1.0 - smoothstep(j.reach, j.reach + 5.0, distance);
-                    if weight > correction.0 {
-                        correction = (weight, Some(j.level));
+                    let contribution = weight / distance.max(0.001);
+                    weighted_level += j.level * contribution;
+                    total += contribution;
+                    influence = influence.max(weight);
+                }
+            }
+        }
+        let level = if total > 0.0 { level + (weighted_level / total - level) * influence } else { level };
+        let top = self.bridge_approach(at).map_or(level, |(top, weight)| level + (top - level) * weight);
+        Some(self.lower_grade(line, at, top))
+    }
+
+    fn lower_grade(&self, line: usize, at: Point, mut top: f64) -> f64 {
+        for crossing in self.underpasses.get(&line).into_iter().flatten() {
+            let distance = (at.0 - crossing.at.0).hypot(at.1 - crossing.at.1);
+            // Ease back to the existing grade along the lower street.
+            let weight = 1.0 - smoothstep(crossing.reach, crossing.reach + 80., distance);
+            top -= (top - crossing.ceiling).max(0.0) * weight;
+        }
+        top
+    }
+
+    /// A profiled street can otherwise cut across the top of a bridge even
+    /// after the terrain underneath has been lowered. Only an actual crossing
+    /// inside the span qualifies, never a parallel road or a junction at the end.
+    pub(super) fn find_underpasses(&self) -> Underpasses {
+        let mut crossings = Underpasses::default();
+        let mut approaches = std::collections::HashSet::new();
+        for (kind, from, to) in super::scenery::runs(self.field.kinds()) {
+            if kind != super::BRIDGE {
+                continue;
+            }
+            // The approaches themselves may meet a lower street nearby.
+            // Never propagate its clearance back onto the bridge entrance.
+            for i in [from.saturating_sub(1), (to + 1).min(self.route.n - 1)] {
+                let at = (self.route.x[i], self.route.z[i]);
+                if let Some((line, _)) = self.pavement_strip_at(at).and_then(|s| s.profile_segment) {
+                    approaches.insert(line);
+                }
+            }
+            for i in from..to {
+                let a = (self.route.x[i], self.route.z[i]);
+                let b = (self.route.x[i + 1], self.route.z[i + 1]);
+                let (cx, cz) = cell(a, CHUNK);
+                for strip in self.scene.roads_in(cx, cz).filter(|s| !s.casing && !s.steel && s.profile_segment.is_some() && (profile_kind(s.kind) || s.kind == RoadKind::Tram)) {
+                    let Some(t) = super::scenery::crossing(a, b, strip.a, strip.b) else { continue };
+                    let end_distance = ((i - from) as f64 + t).min((to - i) as f64 - t) * self.route.step;
+                    let (dx, dz) = heading(strip);
+                    let sine = ((b.0 - a.0) * dz - (b.1 - a.1) * dx).abs() / (b.0 - a.0).hypot(b.1 - a.1).max(1e-6);
+                    if end_distance < strip.half + 4.0 || sine < 0.4 {
+                        continue;
+                    }
+                    let at = (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+                    let deck = self.field.road_elevation(i) * (1.0 - t) + self.field.road_elevation(i + 1) * t + ROAD_LIFT;
+                    let entries = crossings.entry(strip.profile_segment.unwrap().0).or_default();
+                    if !entries.iter().any(|e| (e.at.0 - at.0).hypot(e.at.1 - at.1) < 1.0) {
+                        entries.push(Underpass { at, ceiling: deck - super::DECK_DEPTH - super::scenery::HEADROOM, reach: (self.half_width(i) + 3.0) / sine });
                     }
                 }
             }
         }
-        let level = correction.1.map_or(level, |junction| level + (junction - level) * correction.0);
-        Some(self.bridge_approach(at).map_or(level, |(top, weight)| level + (top - level) * weight))
+        // A branch of the lower road must start at the same height as its
+        // parent. Follow only incident ground profiles near the crossing.
+        let mut branches = Vec::new();
+        for joint in self.junctions.0.values().flatten() {
+            for source in &joint.lines {
+                for crossing in crossings.get(source).into_iter().flatten() {
+                    if (joint.at.0 - crossing.at.0).hypot(joint.at.1 - crossing.at.1) > crossing.reach + 35.0 {
+                        continue;
+                    }
+                    for &target in &joint.lines {
+                        if !crossings.contains_key(&target) && !approaches.contains(&target) {
+                            branches.push((target, *crossing));
+                        }
+                    }
+                }
+            }
+        }
+        for (line, crossing) in branches {
+            let entries = crossings.entry(line).or_default();
+            if !entries.iter().any(|e| e.at == crossing.at) {
+                entries.push(crossing);
+            }
+        }
+        crossings
     }
 
     pub(super) fn covered_road_edge(&self, strip: &RoadStrip, at: Point) -> bool {
@@ -278,6 +368,9 @@ impl World {
 
     /// Changes only the displayed position. GPS, profile and ride distance use the route.
     pub fn rider_lift(&self, i: usize) -> f64 {
+        if self.field.kinds().get(i) == Some(&super::BRIDGE) {
+            return self.field.road_elevation(i) - self.route.ele[i] as f64;
+        }
         self.ride_pavement.get(i).copied().flatten().map_or(0.0, |pavement| pavement - self.route.ele[i] as f64 - ROAD_LIFT)
     }
 }
@@ -306,6 +399,21 @@ mod tests {
 
     fn way(kind: RoadKind, points: &[Point]) -> Road {
         Road { kind, oneway: false, bicycle: None, line: points.iter().map(|&(x, z)| point(x, z)).collect() }
+    }
+
+    #[test]
+    fn overlapping_exit_grades_are_continuous_in_both_directions() {
+        let road = way(RoadKind::Main, &[(-100., 0.), (100., 0.)]);
+        let scenery = Scenery { roads: vec![road], ..Default::default() };
+        let mut world = World::with_map_course(route(&[(-100., 0.), (100., 0.)]), None, 0., Some(&scenery), &[], true);
+        for (x, level) in [(-5., 99.), (5., 101.)] {
+            let at = (x, 0.);
+            world.junctions.0.entry(cell(at, JUNCTION_CELL)).or_default().push(Junction { at, level, reach: 7., lines: vec![0] });
+        }
+        let y = |x| world.profiled_pavement_at((x, 0.)).unwrap();
+        assert!((y(0.) - 100.).abs() < 0.01);
+        assert!((y(-0.1) - y(0.1)).abs() < 0.1);
+        assert!((y(-5.) - 99.).abs() < 0.01 && (y(5.) - 101.).abs() < 0.01);
     }
 
     #[test]
@@ -413,6 +521,87 @@ mod tests {
     }
 
     #[test]
+    fn both_bridge_ends_meet_visual_pavement_even_with_bad_recorded_altitudes() {
+        use crate::world::{Dem, BRIDGE, ROAD_SECTION, TILE};
+        for height in [90.0, 110.0] {
+            let mut route = route(&[(-160., 0.), (160., 0.)]);
+            Arc::make_mut(&mut route).ele.fill(height);
+            let bridge = Crossing { tunnel: false, kind: RoadKind::Main, line: vec![point(-55., 0.), point(55., 0.)] };
+            let roads = vec![way(RoadKind::Main, &[(-160., 0.), (-55., 0.)]), way(RoadKind::Main, &[(55., 0.), (160., 0.)])];
+            let scenery = Scenery { roads, crossings: vec![bridge], ..Default::default() };
+            let (zoom, keys) = Dem::plan(&route).unwrap();
+            let mut dem = Dem::new(zoom);
+            let flat = [128, 100, 0].repeat(TILE * TILE);
+            for key in keys {
+                dem.insert_rgb(key, &flat, 3);
+            }
+            let world = World::with_map_course(route.clone(), Some(dem), 0., Some(&scenery), &[], true);
+            let road = world.road();
+            let mid = route.n / 2;
+            assert_eq!(world.field.kinds()[mid], BRIDGE);
+            let top = |i| route.ele[i] as f64 + ROAD_LIFT + world.rider_lift(i);
+            for i in 1..route.n {
+                assert!((top(i) - top(i - 1)).abs() < 0.05);
+                assert!((road.positions[(i * ROAD_SECTION + 2) * 3 + 1] as f64 - top(i)).abs() < 0.001);
+            }
+            assert!(world.field.height(route.x[mid], route.z[mid]).0 < top(mid) - 4.0);
+            assert!(route.ele.iter().all(|&y| y == height));
+        }
+    }
+
+    #[test]
+    fn a_partial_bridge_continues_the_recorded_slope_from_its_one_visible_bank() {
+        let mut route = route(&[(-160., 0.), (160., 0.)]);
+        for (i, height) in Arc::make_mut(&mut route).ele.iter_mut().enumerate() {
+            *height = 110. + i as f32 * 0.1;
+        }
+        let bridge = Crossing { tunnel: false, kind: RoadKind::Main, line: vec![point(-200., 0.), point(-50., 0.)] };
+        let scenery = Scenery { crossings: vec![bridge], ..Default::default() };
+        let world = World::with_map_course(route.clone(), None, 0., Some(&scenery), &[], true);
+        let bank = world.field.kinds().iter().position(|&k| k == OPEN).unwrap();
+        assert!(bank > 2);
+        let top = |i| route.ele[i] as f64 + world.rider_lift(i);
+        for i in 1..=bank {
+            assert!((top(i) - top(i - 1) - 0.1).abs() < 0.001);
+        }
+    }
+
+    #[test]
+    fn only_a_transverse_lower_street_needs_clearance_under_the_deck() {
+        let route = route(&[(-160., 0.), (160., 0.)]);
+        let bridge = Crossing { tunnel: false, kind: RoadKind::Main, line: vec![point(-55., 0.), point(55., 0.)] };
+        let roads = vec![way(RoadKind::Main, &[(0., -180.), (0., 180.)]), way(RoadKind::Minor, &[(15., -20.), (15., -180.)])];
+        let scenery = Scenery { roads, crossings: vec![bridge], ..Default::default() };
+        let world = World::with_map_course(route.clone(), None, 0., Some(&scenery), &[], true);
+        let deck = world.field.road_elevation(route.n / 2) + ROAD_LIFT;
+        let level = |x, z| {
+            let [lat, lon] = point(x, z);
+            world.profiled_pavement_at(route.to_local(lat, lon)).unwrap()
+        };
+        assert!((deck - level(0., 0.)) >= super::super::DECK_DEPTH + super::super::scenery::HEADROOM - 0.01);
+        assert!((level(15., -25.) - 100.05).abs() < 0.01);
+        assert!((level(0., -125.) - 100.05).abs() < 0.01);
+    }
+
+    #[test]
+    fn lower_tram_and_connected_ramp_stay_under_the_bridge() {
+        let route = route(&[(-160., 0.), (160., 0.)]);
+        let bridge = Crossing { tunnel: false, kind: RoadKind::Main, line: vec![point(-55., 0.), point(55., 0.)] };
+        let roads = vec![way(RoadKind::Tram, &[(-15., -120.), (-15., 120.)]), way(RoadKind::Main, &[(0., -120.), (0., 120.)]), way(RoadKind::Minor, &[(0., 24.), (65., 50.)])];
+        let scenery = Scenery { roads, crossings: vec![bridge], ..Default::default() };
+        let world = World::with_map_course(route.clone(), None, 0., Some(&scenery), &[], true);
+        let [lat, lon] = point(-15., 0.);
+        let at = route.to_local(lat, lon);
+        let (cx, cz) = cell(at, CHUNK);
+        let rail = world.scene.roads_in(cx, cz).find(|s| s.steel && to_segment(at, s.a, s.b) < 1.).unwrap();
+        assert!(world.road_top(rail, at).unwrap() < 95.);
+        let [lat, lon] = point(0., 24.);
+        let joint = route.to_local(lat, lon);
+        let levels: Vec<_> = world.strips_at(joint).filter(|s| to_segment(joint, s.a, s.b) < 1.).map(|s| world.road_top(s, joint).unwrap()).collect();
+        assert!(levels.len() >= 2 && levels.iter().all(|y| (y - levels[0]).abs() < 0.01));
+    }
+
+    #[test]
     fn bridge_and_unmapped_intervals_keep_the_ridden_ribbon() {
         let route = route(&[(-150.0, 0.0), (150.0, 0.0)]);
         let bridge = Crossing { tunnel: false, kind: RoadKind::Main, line: vec![point(-55.0, 0.0), point(55.0, 0.0)] };
@@ -420,7 +609,7 @@ mod tests {
         let scenery = Scenery { roads: vec![road], crossings: vec![bridge], ..Default::default() };
         let world = World::with_map_course(route.clone(), None, 0.0, Some(&scenery), &[], true);
         assert_ne!(world.road().looks[30], ROAD_ON_MAP);
-        assert_eq!(world.rider_lift(30), 0.0);
+        assert!((world.rider_lift(30) + ROAD_LIFT - PAVEMENT_LIFT).abs() < 1e-6);
 
         let fallback = World::with_map_course(route, None, 0.0, None, &[], true);
         assert!(fallback.road().looks.iter().all(|&look| look != ROAD_ON_MAP));
