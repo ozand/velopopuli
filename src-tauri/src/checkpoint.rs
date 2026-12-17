@@ -39,7 +39,9 @@ pub struct CheckpointInfo {
     pub saved_at: u64,
     pub duration_s: f64,
     pub distance_m: f64,
-    /// Recent enough to carry on; otherwise it can only be saved or discarded.
+    /// Simulated rides can be resumed or discarded.
+    pub is_demo: bool,
+    /// Recent enough to carry on.
     pub can_carry_on: bool,
 }
 
@@ -57,6 +59,7 @@ pub fn info(store: &Store) -> Option<CheckpointInfo> {
     let c = load(store)?;
     Some(CheckpointInfo {
         can_carry_on: now_ms().saturating_sub(c.saved_at) < CARRY_ON_FOR_MS && !c.progress.finished,
+        is_demo: c.progress.used_simulated_input,
         duration_s: c.progress.elapsed,
         distance_m: c.progress.ridden,
         route_name: c.route_name,
@@ -131,6 +134,7 @@ mod tests {
         save(&store, &request, &engine, &mut saved);
         let found = info(&store).expect("saved");
         assert!(found.can_carry_on);
+        assert!(!found.is_demo);
         assert_eq!(found.request.laps, Some(0));
         assert!((found.duration_s - engine.lock().unwrap().elapsed).abs() < 1e-9);
         assert_eq!(load(&store).unwrap().progress.samples.len(), engine.lock().unwrap().samples.len());
@@ -147,6 +151,9 @@ mod tests {
         engine.lock().unwrap().used_simulated_input = true;
         ride(2, &mut clock);
         save(&store, &request, &engine, &mut saved);
+        let demo_info = info(&store).expect("saved demo checkpoint");
+        assert!(demo_info.can_carry_on);
+        assert_eq!(serde_json::to_value(demo_info).unwrap()["isDemo"], true);
         fresh.resume(load(&store).unwrap().progress);
         let demo_dir = dir.join("demo-only");
         let demo_store = Store::new(demo_dir.clone());

@@ -269,6 +269,7 @@ fn grid_response(mesh: GridMesh) -> Response {
 pub async fn ride_start(app: AppHandle, state: State<'_, AppState>, request: RideRequest) -> Res<RideInit> {
     if let Some(old) = state.session.lock().unwrap().take() {
         old.halt();
+        state.demo.disconnect(&state.devices);
     }
     // Carrying on a ride cut short: its own request, and where it got to.
     let (request, progress) = if request.resume {
@@ -443,7 +444,9 @@ pub async fn ride_finish(app: AppHandle, state: State<'_, AppState>) -> Res<Opti
     leave_overlay(&app, &state);
     let _lock = history::lock(&state.store)?;
     let Some(session) = state.session.lock().unwrap().take() else { return Ok(None) };
-    session.finish(&state.store)
+    let result = session.finish(&state.store);
+    state.demo.disconnect(&state.devices);
+    result
 }
 
 #[tauri::command]
@@ -461,6 +464,9 @@ pub fn ride_checkpoint(state: State<AppState>) -> Option<checkpoint::CheckpointI
 #[tauri::command]
 pub async fn ride_checkpoint_save(app: AppHandle, state: State<'_, AppState>) -> Res<Option<RideSummary>> {
     let saved = checkpoint::load(&state.store).ok_or("That ride is no longer there to save.")?;
+    if saved.progress.used_simulated_input {
+        return Err("Demo rides cannot be saved.".into());
+    }
     let prepared = Session::prepare(&app, &state.store, &state.http, &saved.request).await?;
     let mut engine = prepared.engine;
     engine.resume(saved.progress);
@@ -485,6 +491,7 @@ pub fn ride_abort(app: AppHandle, state: State<AppState>) {
     leave_overlay(&app, &state);
     if let Some(session) = state.session.lock().unwrap().take() {
         session.halt();
+        state.demo.disconnect(&state.devices);
     }
 }
 

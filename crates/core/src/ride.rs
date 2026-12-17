@@ -406,6 +406,11 @@ impl RideEngine {
         }
     }
 
+    /// Once a ride has started on hardware, a dropout must never switch it to the demo rider.
+    pub fn allows_simulation(&self) -> bool {
+        self.elapsed == 0.0 || self.used_simulated_input
+    }
+
     /// Advances the ride by `dt` seconds. `wall_ms` is the current Unix time, used to stamp samples.
     pub fn tick(&mut self, dt: f64, input: RideInput, wall_ms: u64) {
         self.power = input.power;

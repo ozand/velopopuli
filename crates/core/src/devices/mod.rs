@@ -195,9 +195,12 @@ impl Hub {
             .collect()
     }
 
-    fn best(&self, metric: Metric, now_ms: u64) -> Option<(f64, Transport)> {
+    fn best(&self, metric: Metric, now_ms: u64, allow_simulation: bool) -> Option<(f64, Transport)> {
         let mut best: Option<((bool, u8), f64, Transport)> = None;
         for d in &self.devices {
+            if !allow_simulation && d.transport == Transport::Sim {
+                continue;
+            }
             let Some((v, t)) = self.latest.get(&d.id).and_then(|l| l.values[metric as usize]) else { continue };
             if now_ms.saturating_sub(t) > STALE_MS {
                 continue;
@@ -211,14 +214,18 @@ impl Hub {
     }
 
     pub fn telemetry(&self, use_virtual_power: bool, now_ms: u64) -> Telemetry {
-        let mut power = self.best(Metric::Power, now_ms);
+        self.ride_telemetry(use_virtual_power, now_ms, true)
+    }
+
+    pub fn ride_telemetry(&self, use_virtual_power: bool, now_ms: u64, allow_simulation: bool) -> Telemetry {
+        let mut power = self.best(Metric::Power, now_ms, allow_simulation);
         if use_virtual_power && power.is_none_or(|(_, source)| source == Transport::Sim) {
-            let wheel = self.best(Metric::WheelSpeed, now_ms);
+            let wheel = self.best(Metric::WheelSpeed, now_ms, allow_simulation);
             power = wheel.filter(|&(_, source)| source != Transport::Sim || power.is_none()).map(|(speed, source)| (virtual_power(speed), source)).or(power);
         }
         // A hardware ride should carry only measured cadence and heart rate.
-        let allow_simulated = power.is_none_or(|(_, source)| source == Transport::Sim);
-        let supplemental = |metric| self.best(metric, now_ms).filter(|&(_, source)| allow_simulated || source != Transport::Sim);
+        let allow_simulated = allow_simulation && power.is_none_or(|(_, source)| source == Transport::Sim);
+        let supplemental = |metric| self.best(metric, now_ms, allow_simulated);
         let cadence = supplemental(Metric::Cadence);
         let hr = supplemental(Metric::Hr);
         Telemetry {
@@ -230,9 +237,9 @@ impl Hub {
         }
     }
 
-    /// The id of the first connected trainer that accepts commands.
+    /// The id of the first controllable connected trainer, preferring hardware.
     pub fn trainer(&self) -> Option<&str> {
-        self.devices.iter().find(|d| d.controllable && d.status == DeviceStatus::Connected).map(|d| d.id.as_str())
+        self.devices.iter().filter(|d| d.controllable && d.status == DeviceStatus::Connected).min_by_key(|d| d.transport == Transport::Sim).map(|d| d.id.as_str())
     }
 
     pub fn is_empty(&self) -> bool {

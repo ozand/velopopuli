@@ -690,12 +690,16 @@ export function Ride({ request, onExit, onDevices, onFinish }: Props): React.JSX
                 {hud.noSensors ? (
                   <>
                     <h2>No sensors connected</h2>
-                    <p className="muted">Connect a trainer or power meter, or try the route with a simulated rider.</p>
+                    <p className="muted">
+                      {hud.canUseDemo
+                        ? 'Connect a trainer or power meter, or try the route with a simulated rider.'
+                        : 'Reconnect your trainer or power meter to continue.'}
+                    </p>
                     <div className="row">
                       <button className="primary" onClick={onDevices}>
                         Connect devices
                       </button>
-                      <button onClick={() => void api.devices.demoAdd()}>Use demo rider</button>
+                      {hud.canUseDemo && <button onClick={() => void api.devices.demoAdd()}>Use demo rider</button>}
                     </div>
                   </>
                 ) : hud.paused ? (

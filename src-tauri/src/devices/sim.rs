@@ -79,6 +79,12 @@ impl DemoRider {
         });
     }
 
+    pub fn disconnect(&self, devices: &Devices) {
+        if devices.contains(DEMO_ID) {
+            devices.remove(DEMO_ID);
+        }
+    }
+
     /// Current flat-road effort, if the demo rider is active.
     pub fn target(&self, devices: &Devices) -> Option<f64> {
         if !devices.contains(DEMO_ID) {

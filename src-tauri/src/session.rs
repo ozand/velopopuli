@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use chrono::{Local, Offset, TimeZone};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
-use velopopuli_core::devices::{obc, TrainerCommand};
+use velopopuli_core::devices::{obc, Telemetry, TrainerCommand};
 use velopopuli_core::fit::encode_fit;
 use velopopuli_core::fitness::{estimate_ftp, power_curve};
 use velopopuli_core::gamify::{apply_ride, streaks, RideFacts};
@@ -181,6 +181,7 @@ struct RideState<'a> {
     finished: bool,
     has_power: bool,
     no_sensors: bool,
+    can_use_demo: bool,
     has_trainer: bool,
     lat: f64,
     lon: f64,
@@ -713,6 +714,14 @@ impl Drop for Session {
     }
 }
 
+fn advance_ride(engine: &mut RideEngine, dt: f64, wall_ms: u64, read: impl FnOnce(bool) -> Telemetry) -> Telemetry {
+    let tel = read(engine.allows_simulation());
+    let elapsed = engine.elapsed;
+    engine.tick(dt, RideInput { power: tel.power, cadence: tel.cadence, hr: tel.hr }, wall_ms);
+    engine.used_simulated_input |= tel.simulated && engine.elapsed > elapsed;
+    tel
+}
+
 /// The simulation loop: 50 Hz physics, 20 Hz state to the UI, 1 Hz commands to the trainer.
 #[allow(clippy::too_many_arguments)]
 fn run(
@@ -743,14 +752,10 @@ fn run(
             let s = settings.lock().unwrap();
             (s.trainer.clone(), s.rider.ftp)
         };
-        let tel = devices.telemetry(trainer.virtual_power);
-
         let mut engine = engine.lock().unwrap();
         engine.freewheel = trainer.freewheel;
         let was_freewheeling = engine.freewheeling;
-        let elapsed = engine.elapsed;
-        engine.tick(dt, RideInput { power: tel.power, cadence: tel.cadence, hr: tel.hr }, now_ms());
-        engine.used_simulated_input |= tel.simulated && engine.elapsed > elapsed;
+        let tel = advance_ride(&mut engine, dt, now_ms(), |allow| devices.telemetry(trainer.virtual_power, allow));
         // The resistance eases off as soon as the rider stops pedalling, and comes back in steps.
         let share = engine.resistance_share();
         let easing = engine.freewheeling != was_freewheeling || (engine.moving && share > 0.0 && share < 1.0);
@@ -892,6 +897,7 @@ fn run(
                 finished: engine.finished,
                 has_power: tel.has_power,
                 no_sensors: devices.is_empty(),
+                can_use_demo: engine.allows_simulation(),
                 has_trainer: devices.has_trainer(),
                 lat: engine.pos.lat,
                 lon: engine.pos.lon,
@@ -922,5 +928,50 @@ fn run(
     devices.command_trainer(TrainerCommand::Simulation { grade: 0.0, crr: 0.004, cw: 0.2 });
     if let Some(smart) = smart {
         smart.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use velopopuli_core::devices::{DeviceInfo, DeviceKind, DeviceStatus, Hub, Readings, Transport};
+
+    #[test]
+    fn hardware_ride_saves_after_signal_loss_with_demo_still_reporting() {
+        let mut hub = Hub::default();
+        for (id, transport) in [("demo", Transport::Sim), ("trainer", Transport::Ble)] {
+            hub.add(DeviceInfo { id: id.into(), name: id.into(), transport, kind: DeviceKind::Trainer, status: DeviceStatus::Connected, controllable: true, readings: Readings::default() });
+        }
+        let settings = Settings::default();
+        let route = Arc::new(demo_route());
+        let mut demo = RideEngine::new(route.clone(), &settings, None);
+        let simulated = Readings { power: Some(190.0), cadence: Some(80.0), hr: Some(130.0), ..Default::default() };
+        let hardware = Readings { power: Some(215.0), ..Default::default() };
+        hub.report("demo", simulated.clone(), 1000);
+        assert!(advance_ride(&mut demo, 0.1, 1000, |allow| hub.ride_telemetry(false, 1000, allow)).simulated);
+        assert!(demo.used_simulated_input);
+
+        let mut actual = RideEngine::new(route, &settings, None);
+        hub.report("trainer", hardware.clone(), 2000);
+        let tel = advance_ride(&mut actual, 0.1, 2000, |allow| hub.ride_telemetry(false, 2000, allow));
+        assert_eq!(tel.power, 215.0);
+        assert_eq!(hub.trainer(), Some("trainer"));
+
+        hub.report("demo", simulated, 7000);
+        assert!(hub.telemetry(false, 7000).simulated, "an unrestricted ride would switch to demo");
+        let tel = advance_ride(&mut actual, 0.1, 7000, |allow| hub.ride_telemetry(false, 7000, allow));
+        assert_eq!(tel, Telemetry::default(), "missing trainer data stays missing");
+
+        for now in (7100..80_000).step_by(100) {
+            hub.report("trainer", hardware.clone(), now);
+            advance_ride(&mut actual, 0.1, now, |allow| hub.ride_telemetry(false, now, allow));
+        }
+        assert!(!actual.used_simulated_input);
+        let dir = std::env::temp_dir().join(format!("vp-dropout-{}-{}", std::process::id(), now_ms()));
+        let store = Store::new(dir.clone());
+        let saved = save_ride(&store, &actual, &settings, DEMO_ROUTE_ID, false, &[]).unwrap().expect("hardware ride is saved after recovery");
+        assert!(std::path::Path::new(&saved.file_path).is_file());
+        assert_eq!(store.get::<Profile>("profile").unwrap().rides, 1);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

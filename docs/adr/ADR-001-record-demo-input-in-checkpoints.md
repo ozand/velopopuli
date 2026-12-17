@@ -17,7 +17,9 @@ process that received that telemetry. Existing summaries contain no input source
 
 Record whether the ride consumed any simulated telemetry. Carry that flag in
 checkpoints and skip the activity export and personal metrics for flagged rides.
-Checkpoints without the flag keep their existing behavior.
+A ride that has already started with hardware uses hardware for the rest of the
+ride, including after resuming and during sensor dropouts. The demo device is
+removed when a session ends so the next ride starts without leftover simulation.
 
 ## Alternatives Considered
 
@@ -35,6 +37,8 @@ manual identification. Checkpoints gain one optional field.
 - Simulated telemetry is identified only when selected for the ride.
 - A resumed demo ride writes no FIT file, history, profile, or bests.
 - A legacy checkpoint still saves an ordinary ride.
+- After a demo ride, a hardware ride survives a stale trainer signal without
+  selecting fresh simulator data and can save when the signal returns.
 
 ## References
 

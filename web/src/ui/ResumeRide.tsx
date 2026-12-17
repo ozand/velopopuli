@@ -30,7 +30,8 @@ export function ResumeRide({
   const [busy, setBusy] = useState('')
   const [error, setError] = useState('')
   const [discarding, setDiscarding] = useState(false)
-  const { routeName, durationS, distanceM, savedAt, canCarryOn } = checkpoint
+  const { routeName, durationS, distanceM, savedAt, canCarryOn, isDemo } = checkpoint
+  const rideName = `${isDemo ? 'demo ride' : 'ride'} on ${routeName}`
 
   const save = async (): Promise<void> => {
     setBusy('save')
@@ -54,7 +55,7 @@ export function ResumeRide({
   return (
     <div className="modal-backdrop">
       <div className="modal resume-ride">
-        <h2>{canCarryOn ? `Carry on your ride on ${routeName}?` : `Your ride on ${routeName} wasn't saved`}</h2>
+        <h2>{canCarryOn ? `Carry on your ${rideName}?` : `Your ${rideName} wasn't saved`}</h2>
         <p>
           VeloPopuli closed before the ride ended, {ago(savedAt)}.{' '}
           <strong>
@@ -62,11 +63,11 @@ export function ResumeRide({
           </strong>{' '}
           ridden so far.
         </p>
-        {canCarryOn ? (
+        {isDemo && <p className="muted small">Demo rides are excluded from Progress and FIT export.</p>}
+        {canCarryOn && (
           <p className="muted small">Carry on from where you were, and the clock picks up where it stopped. The time away is left out, as if you'd paused.</p>
-        ) : (
-          <p className="muted small">It's too long ago to carry on, but you can still save what you rode.</p>
         )}
+        {!canCarryOn && !isDemo && <p className="muted small">It's too long ago to carry on, but you can still save what you rode.</p>}
         {error && <div className="error">{error}</div>}
         {discarding ? (
           <div className="row wrap">
@@ -83,9 +84,11 @@ export function ResumeRide({
                 Carry on
               </button>
             )}
-            <button className={canCarryOn ? '' : 'primary'} disabled={busy !== ''} onClick={() => void save()}>
-              {busy === 'save' ? 'Saving…' : 'Save what you rode'}
-            </button>
+            {!isDemo && (
+              <button className={canCarryOn ? '' : 'primary'} disabled={busy !== ''} onClick={() => void save()}>
+                {busy === 'save' ? 'Saving…' : 'Save what you rode'}
+              </button>
+            )}
             <button className="ghost" disabled={busy !== ''} onClick={() => setDiscarding(true)}>
               Discard
             </button>
