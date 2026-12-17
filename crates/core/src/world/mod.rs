@@ -215,6 +215,9 @@ impl World {
         let tree_line = (3600.0 - route.lat0.abs() * 38.0).max(600.0);
         let mut field = HeightField::with_kinds(route.clone(), dem, dem_offset, scene.kinds.clone());
         field.settle_roads(road_ride);
+        if road_ride {
+            field.use_regional_ground(&scene.fords);
+        }
         let mut junction_points = std::mem::take(&mut scene.profile_junctions);
         junction_points.extend(scene.profile_lines.iter().flat_map(|line| line.first().into_iter().chain(line.last()).copied()));
         let road_profiles =
@@ -363,7 +366,6 @@ impl World {
         let scene = &self.scene;
         // Water needs real terrain to lie in: on generated hills a lake would be draped over the slopes.
         let watery = self.field.has_dem() && scene.water.touches(cx, cz);
-        let regional_ground = self.road_ride && !self.field.has_dem() && !self.ride_pavement.is_empty();
         // Heights on a grid padded by a margin: one cell so that normals match across chunk
         // seams, and more where there is water, whose level is settled between neighbours.
         let m = if watery { 3 } else { 1 };
@@ -425,12 +427,7 @@ impl World {
                 let at = (x0 + (i as f64 - m as f64) * cell, z0 + (j as f64 - m as f64) * cell);
                 let k = j * pad + i;
                 let p = self.field.probe(at.0, at.1, if shore { 0.0 } else { roughness[k] });
-                h[k] = if regional_ground && p.road == p.open && p.open < BLEND && !p.trench && !scene.fords.iter().any(|&f| (self.route.x[f] - at.0).hypot(self.route.z[f] - at.1) <= FORD_REACH) {
-                    let regional = self.field.roadbed_ground(at.0, at.1) - 0.20;
-                    regional + (p.ground - regional) * smoothstep(25.0, BLEND, p.open)
-                } else {
-                    p.ground
-                };
+                h[k] = p.ground;
                 near[k] = p.road;
                 open[k] = p.open;
                 trench[k] = p.trench;

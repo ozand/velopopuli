@@ -359,6 +359,9 @@ mod tests {
         assert_eq!(looks[12], ROAD_ON_MAP);
         assert_ne!(looks[22], ROAD_ON_MAP);
         assert_eq!(route.ele[22], 104.0);
+        let (x, z) = (route.x[22], route.z[22] + 9.0);
+        let foundation = world.field.surface(x, z).0;
+        assert!((foundation - (world.field.roadbed_ground(x, z) - 0.20)).abs() < 0.01);
         let visual = |i| route.ele[i] as f64 + world.rider_lift(i);
         for i in 15..32 {
             assert!((visual(i + 1) - visual(i)).abs() < 0.15);
