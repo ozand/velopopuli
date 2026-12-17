@@ -188,6 +188,16 @@ fn fresh<T>(cached: &Option<T>, fetched_at: impl Fn(&T) -> u64, max_age: impl Fn
     cached.as_ref().is_some_and(|c| now_ms().saturating_sub(fetched_at(c)) < max_age(c))
 }
 
+fn scenery_with_cached_details(cached: Option<CachedScenery>) -> Scenery {
+    cached.map_or_else(Scenery::default, |entry| Scenery {
+        ways: entry.scenery.ways,
+        boundaries: entry.scenery.boundaries,
+        mapped_fords: entry.scenery.mapped_fords,
+        way_tags: entry.scenery.way_tags,
+        ..Scenery::default()
+    })
+}
+
 /// Buildings and scenery for a route: from the cache where present and fresh, otherwise
 /// downloaded. Never fails — offline simply means none (or older ones).
 pub async fn load(http: &reqwest::Client, store: &Store, route_id: &str, route: &Route, want_buildings: bool, want_scenery: bool) -> MapData {
@@ -230,12 +240,7 @@ pub async fn load(http: &reqwest::Client, store: &Store, route_id: &str, route: 
     let mut tile_buildings: Option<Vec<Footprint>> = None;
     let mut scenery = match tiles {
         Some(Ok(mut tiles)) => {
-            let mut scenery = Scenery::default();
-            if let Some(entry) = cached_scenery {
-                scenery.ways = entry.scenery.ways;
-                scenery.boundaries = entry.scenery.boundaries;
-                scenery.way_tags = entry.scenery.way_tags;
-            }
+            let mut scenery = scenery_with_cached_details(cached_scenery);
             fetched_at = now_ms();
             scenery_format = SCENERY_FORMAT;
             let mut footprints = Vec::new();
@@ -334,4 +339,20 @@ pub async fn load(http: &reqwest::Client, store: &Store, route_id: &str, route: 
         }
     };
     MapData { footprints, scenery }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tile_refresh_keeps_previously_mapped_fords() {
+        let ford = [45.0, 7.0];
+        let cached =
+            CachedScenery { format: SCENERY_FORMAT, fetched_at: 0, surfaces_tried_at: 0, scenery: Scenery { mapped_fords: vec![ford], way_tags: WAY_TAGS, tiles: vec![[1, 2]], ..Default::default() } };
+        let refreshed = scenery_with_cached_details(Some(cached));
+        assert_eq!(refreshed.mapped_fords, vec![ford]);
+        assert_eq!(refreshed.way_tags, WAY_TAGS);
+        assert!(refreshed.tiles.is_empty());
+    }
 }

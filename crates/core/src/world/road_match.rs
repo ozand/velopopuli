@@ -20,12 +20,16 @@ struct Segment {
     nodes: [Point; 2],
     oneway: bool,
     access_penalty: f64,
+    chainage: f64,
+    loop_length: Option<f64>,
+    structure: bool,
 }
 
 #[derive(Clone, Copy)]
 struct Candidate {
     segment: Segment,
     foot: Point,
+    chainage: f64,
 }
 
 struct Choice {
@@ -50,11 +54,27 @@ fn transition(from: Option<Candidate>, to: Option<Candidate>, step: f64) -> f64 
                 return f64::INFINITY;
             }
             if a.segment.way == b.segment.way {
-                return (distance(a.foot, b.foot) - step).abs() * 0.3;
+                let delta = (a.chainage - b.chainage).abs();
+                let delta = a.segment.loop_length.map_or(delta, |length| delta.min((length - delta).abs()));
+                return if delta <= step * 2.4 { (delta - step).abs() * 0.3 } else { f64::INFINITY };
             }
             // Shared vertices at or close to the rider identify a junction. Parallel roads
             // merely close in plan view must not be joined by an invented segment.
-            let junction = a.segment.nodes.iter().any(|&p| distance(a.foot, p) <= step * 2.0 && b.segment.nodes.iter().any(|&q| distance(p, q) <= 1.0 && distance(q, b.foot) <= step * 2.0));
+            let connects = |left: Candidate, right: Candidate| {
+                left.segment.nodes.iter().any(|&p| {
+                    if distance(left.foot, p) > step * 2.0 || distance(right.foot, p) > step * 2.0 {
+                        return false;
+                    }
+                    let [u, v] = right.segment.nodes;
+                    if left.segment.structure || right.segment.structure {
+                        distance(p, u).min(distance(p, v)) <= 1.0
+                    } else {
+                        // Tile simplification can omit the straight road's vertex at a T-junction.
+                        distance(p, nearest_on_segment(p, u, v)) <= 1.0
+                    }
+                })
+            };
+            let junction = connects(a, b) || connects(b, a);
             if junction {
                 1.0
             } else {
@@ -69,10 +89,12 @@ fn transition(from: Option<Candidate>, to: Option<Candidate>, step: f64) -> f64 
 pub fn match_road(route: &Route, scenery: &Scenery) -> Option<(Route, Vec<bool>)> {
     let point = |i| (route.x[i], route.z[i]);
     let mut index: HashMap<(i32, i32), Vec<Segment>> = HashMap::new();
-    let roads = scenery.roads.iter().filter(|r| !r.kind.is_rail()).map(|r| (&r.line, r.oneway, r.bicycle.map_or(0.0, super::BicycleAccess::match_penalty)));
-    let crossings = scenery.crossings.iter().filter(|r| !r.kind.is_rail()).map(|r| (&r.line, false, 0.0));
-    for (way, (line, oneway, access_penalty)) in roads.chain(crossings).enumerate() {
+    let roads = scenery.roads.iter().filter(|r| !r.kind.is_rail()).map(|r| (&r.line, r.oneway, r.bicycle.map_or(0.0, super::BicycleAccess::match_penalty), false));
+    let crossings = scenery.crossings.iter().filter(|r| !r.kind.is_rail()).map(|r| (&r.line, false, 0.0, true));
+    for (way, (line, oneway, access_penalty, structure)) in roads.chain(crossings).enumerate() {
         let local: Vec<_> = line.iter().map(|p| route.to_local(p[0], p[1])).collect();
+        let loop_length = local.first().zip(local.last()).filter(|&(a, b)| distance(*a, *b) < 1.0).map(|_| local.windows(2).map(|pair| distance(pair[0], pair[1])).sum());
+        let mut chainage = 0.0;
         for pair in local.windows(2) {
             let nodes = [pair[0], pair[1]];
             let length = distance(nodes[0], nodes[1]);
@@ -87,8 +109,9 @@ pub fn match_road(route: &Route, scenery: &Scenery) -> Option<(Route, Vec<bool>)
             for i in 0..pieces {
                 let ends = [at(i), at(i + 1)];
                 let middle = ((ends[0].0 + ends[1].0) / 2.0, (ends[0].1 + ends[1].1) / 2.0);
-                index.entry(cell(middle)).or_default().push(Segment { way, ends, nodes, oneway, access_penalty });
+                index.entry(cell(middle)).or_default().push(Segment { way, ends, nodes, oneway, access_penalty, chainage: chainage + distance(nodes[0], ends[0]), loop_length, structure });
             }
+            chainage += length;
         }
     }
     let mut rows: Vec<Vec<Choice>> = Vec::with_capacity(route.n);
@@ -111,7 +134,8 @@ pub fn match_road(route: &Route, scenery: &Scenery) -> Option<(Route, Vec<bool>)
                     let foot = nearest_on_segment(p, a, b);
                     let d = distance(p, foot);
                     if d <= REACH {
-                        candidates.push((Candidate { segment, foot }, d + 2.0 * (1.0 - alignment) + segment.access_penalty));
+                        let chainage = segment.chainage + distance(a, foot);
+                        candidates.push((Candidate { segment, foot, chainage }, d + 2.0 * (1.0 - alignment) + segment.access_penalty));
                     }
                 }
             }
@@ -207,7 +231,7 @@ mod tests {
     #[test]
     fn stays_on_the_connected_road_through_noisy_points_and_a_junction() {
         let raw = coast(&[(0., 0.), (40., 1.), (57., 6.), (67., 6.), (80., 1.), (140., 0.), (143., 40.), (140., 100.)]);
-        let roads = vec![road(&[(0., 0.), (140., 0.)]), road(&[(140., 0.), (140., 105.)]), road(&[(0., 10.), (140., 10.)])];
+        let roads = vec![road(&[(0., 0.), (185., 0.)]), road(&[(140., 0.), (140., 105.)]), road(&[(0., 10.), (140., 10.)])];
         let (route, matched) = match_road(&raw, &Scenery { roads, ..Default::default() }).unwrap();
         let metre = |i| route.lon[i] * 111_000.0;
         let level = |i| route.lat[i] * -111_000.0;
@@ -223,6 +247,16 @@ mod tests {
         let (route, matched) = match_road(&raw, &Scenery { roads, ..Default::default() }).unwrap();
         assert_eq!(matched.last(), Some(&false));
         assert!((route.lat.last().unwrap() * -111_000.0 - 40.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn a_single_hairpin_way_cannot_jump_between_its_arms() {
+        let same_way = Segment { way: 7, ends: [(0.0, 0.0), (10.0, 0.0)], nodes: [(0.0, 0.0), (10.0, 0.0)], oneway: false, access_penalty: 0.0, chainage: 0.0, loop_length: None, structure: false };
+        let from = Candidate { segment: same_way, foot: (3.0, 0.0), chainage: 3.0 };
+        let adjacent_arm = Candidate { foot: (4.0, 3.0), chainage: 83.0, ..from };
+        assert!(transition(Some(from), Some(adjacent_arm), 5.0).is_infinite());
+        let next = Candidate { foot: (8.0, 0.0), chainage: 8.0, ..from };
+        assert!(transition(Some(from), Some(next), 5.0).is_finite());
     }
 
     #[test]
@@ -261,7 +295,7 @@ mod junction_tests {
             assert!(dem.insert_rgb(key, &pixels, 3));
         }
         let scenery = Scenery { roads, crossings, ..Default::default() };
-        let world = World::with_map(route, Some(dem), 0.0, Some(&scenery), &[]).with_road_ride(true);
+        let world = World::with_map_course(route, Some(dem), 0.0, Some(&scenery), &[], true);
         assert!(world.scene.overbridges.iter().any(|b| b.deck > 104.0));
         let ground = world.chunk(0, 0);
         assert!(ground.roads.positions.chunks_exact(3).any(|p| p[0].abs() < 3.0 && (2.5..5.5).contains(&p[2]) && (p[1] - 100.07).abs() < 0.12));

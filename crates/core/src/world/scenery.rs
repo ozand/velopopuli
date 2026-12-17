@@ -350,6 +350,7 @@ pub struct SceneryCounts {
 /// Scenery placed in a route's local frame.
 #[derive(Default)]
 pub struct Scene {
+    road_ride: bool,
     pub(super) forest: Mask,
     pub(super) water: Mask,
     pub(super) strips: HashMap<(i32, i32), Vec<Strip>>,
@@ -632,12 +633,15 @@ impl<'a> Beside<'a> {
     /// keeps close beside the route for some way — and so may be the road the route is on — the
     /// route sample it is beside and its distance from it. A road that merely merges with the
     /// route, or leaves it, is close only briefly.
-    fn shadowed(&self, road: &Chain, points: &[(f64, f64)]) -> Vec<Option<(usize, f64)>> {
+    fn shadowed(&self, road: &Chain, points: &[(f64, f64)], road_ride: bool) -> Vec<Option<(usize, f64)>> {
         let n = points.len().max(1) - 1;
         if road.kind.is_rail() {
             return vec![None; n];
         }
-        let reach = if road.oneway {
+        let roundabout = road_ride && road.closed && road.oneway;
+        let reach = if roundabout {
+            SAME_ROAD_M
+        } else if road.oneway {
             SAME_ONEWAY_M
         } else if road.kind.is_path() {
             SAME_PATH_M
@@ -648,7 +652,8 @@ impl<'a> Beside<'a> {
             .map(|k| {
                 let (a, b) = (points[k], points[k + 1]);
                 let middle = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
-                let i = self.nearest(middle, reach).filter(|_| self.along(a, b, reach, SAME_COS))?;
+                let cosine = if roundabout { 0.8 } else { SAME_COS };
+                let i = self.nearest(middle, reach).filter(|_| self.along(a, b, reach, cosine))?;
                 Some((i, (self.route.x[i] - middle.0).hypot(self.route.z[i] - middle.1)))
             })
             .collect();
@@ -656,7 +661,8 @@ impl<'a> Beside<'a> {
         let mut k = 0;
         while k < n {
             let run = (k..n).take_while(|&j| found[j].is_some()).count();
-            if run > 0 && (k..k + run).map(length).sum::<f64>() < SAME_FOR_M {
+            let min_run = if roundabout { 15.0 } else { SAME_FOR_M };
+            if run > 0 && (k..k + run).map(length).sum::<f64>() < min_run {
                 found[k..k + run].fill(None);
             }
             k += run.max(1);
@@ -980,8 +986,12 @@ fn route_road(route: &Route, beside: &Beside, kinds: &[Option<RoadKind>], mapped
 
 impl Scene {
     pub fn new(route: &Route, scenery: &Scenery) -> Self {
+        Self::for_course(route, scenery, false)
+    }
+
+    pub(super) fn for_course(route: &Route, scenery: &Scenery, road_ride: bool) -> Self {
         let local = |line: &[[f64; 2]]| line.iter().map(|p| route.to_local(p[0], p[1])).collect::<Vec<_>>();
-        let mut scene = Scene { tiles: scenery.tiles.iter().map(|t| (t[0], t[1])).collect(), ..Default::default() };
+        let mut scene = Scene { road_ride, tiles: scenery.tiles.iter().map(|t| (t[0], t[1])).collect(), ..Default::default() };
 
         for area in &scenery.areas {
             let rings: Vec<Vec<(f64, f64)>> = area.rings.iter().map(|r| local(r)).collect();
@@ -1042,13 +1052,15 @@ impl Scene {
         let mut nearest_road = vec![f64::INFINITY; route.n];
         // … and what kind of road that is, for guessing its surface where it isn't mapped.
         let mut nearest_kind: Vec<Option<RoadKind>> = vec![None; route.n];
+        let mut roundabout = vec![false; route.n];
         for road in &roads {
-            for (i, d) in beside.shadowed(road, &road.points()).into_iter().flatten() {
+            for (i, d) in beside.shadowed(road, &road.points(), road_ride).into_iter().flatten() {
                 let range = i.saturating_sub(3)..(i + 4).min(route.n);
-                for (claim, kind) in nearest_road[range.clone()].iter_mut().zip(&mut nearest_kind[range]) {
-                    if d < *claim {
-                        *claim = d;
-                        *kind = Some(road.kind);
+                for j in range {
+                    if d < nearest_road[j] {
+                        nearest_road[j] = d;
+                        nearest_kind[j] = Some(road.kind);
+                        roundabout[j] = road_ride && road.closed && road.oneway;
                     }
                 }
             }
@@ -1058,7 +1070,12 @@ impl Scene {
             *ground = ground.or(structure);
         }
         let covered: Vec<bool> = (0..route.n).map(|i| scene.covers(route, route.x[i], route.z[i])).collect();
-        let road = route_road(route, &beside, &nearest_kind, &scenery.ways, &covered);
+        let mut road = route_road(route, &beside, &nearest_kind, &scenery.ways, &covered);
+        for (marked, roundabout) in road.marked.iter_mut().zip(roundabout) {
+            if roundabout {
+                *marked = false;
+            }
+        }
         (scene.surfaces, scene.widths, scene.marked, scene.trails) = (road.surfaces, road.widths, road.marked, road.trails);
         scene.cycle_lanes = road.cycle_lanes;
         scene.banks = super::berms::banks(route, &scene.trails, &scene.widths, &scene.kinds);
@@ -1190,7 +1207,7 @@ impl Scene {
             ribbons.extend([(-GAUGE / 2.0, RAIL_HEAD / 2.0, true, false), (GAUGE / 2.0, RAIL_HEAD / 2.0, true, false)]);
         }
         // The stretches that are the road the route is on are drawn already.
-        let same: Vec<bool> = beside.shadowed(road, &points).into_iter().map(|claim| claim.is_some_and(|(i, d)| d <= nearest_road[i] + 1.0)).collect();
+        let same: Vec<bool> = beside.shadowed(road, &points, self.road_ride).into_iter().map(|claim| claim.is_some_and(|(i, d)| d <= nearest_road[i] + 1.0)).collect();
         let length = |i: usize| (points[i + 1].0 - points[i].0).hypot(points[i + 1].1 - points[i].1);
         let mut along = 0.0;
         for i in 0..n - 1 {

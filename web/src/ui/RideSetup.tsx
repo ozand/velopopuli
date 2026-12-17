@@ -33,6 +33,7 @@ export function RideSetup(props: { route: RouteMeta; room?: string; onCancel: ()
   // Any other route can be ridden backwards, or there and back (not in a group ride: everyone rides the same way).
   const [course, setCourse] = useState<Course>('race')
   const [chosenDirection, setDirection] = useState<RouteDirection>('forward')
+  const remapRoad = course === 'road' && !isTrack && !group
   const rideId = isTrack && clockwise ? `${route.id}-clockwise` : route.id
   const segmentConnectors = connectors.filter((c) => c.findsSegments && c.status.connected)
   const nameOf = (id: string | undefined): string => connectors.find((c) => c.info.id === id)?.info.name ?? id ?? 'a service'
@@ -167,7 +168,7 @@ export function RideSetup(props: { route: RouteMeta; room?: string; onCancel: ()
           </>
         )}
 
-        {!isDemo && forward && (
+        {!isDemo && forward && !remapRoad && (
           <>
             {!lapRide && (
               <>
@@ -300,7 +301,7 @@ export function RideSetup(props: { route: RouteMeta; room?: string; onCancel: ()
               props.onStart({
                 routeId: rideId,
                 workoutId: workoutId || null,
-                ghostIds: lapRide || !forward ? [] : ghostIds,
+                ghostIds: lapRide || !forward || remapRoad ? [] : ghostIds,
                 groupRoom: group ? room : null,
                 laps: lapRide ? Number(laps) : null,
                 direction,

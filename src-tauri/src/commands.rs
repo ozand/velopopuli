@@ -315,7 +315,7 @@ pub async fn ride_start(app: AppHandle, state: State<'_, AppState>, request: Rid
     // Carrying on a ride cut short: its own request, and where it got to.
     let (request, progress) = if request.resume {
         let saved = checkpoint::load(&state.store).ok_or("That ride can't be carried on any more.")?;
-        (saved.request, Some(saved.progress))
+        (saved.request, Some((saved.progress, saved.road_profile)))
     } else {
         (request, None)
     };
@@ -510,7 +510,13 @@ pub async fn ride_checkpoint_save(app: AppHandle, state: State<'_, AppState>) ->
     }
     let prepared = Session::prepare(&app, &state.store, &state.http, &saved.request).await?;
     let mut engine = prepared.engine;
-    engine.resume(saved.progress);
+    let mut progress = saved.progress;
+    if prepared.road_profile.is_some() && saved.road_profile != prepared.road_profile {
+        progress.finished = false;
+        progress.climb_times.clear();
+        progress.new_segment_bests.clear();
+    }
+    engine.resume(progress);
     let group = saved.request.group_room.as_deref().is_some_and(|r| !r.trim().is_empty());
     let _lock = history::lock(&state.store)?;
     let summary = session::save_ride(&state.store, &engine, &prepared.settings, &prepared.ride_key, group, &prepared.imported_ghosts)?;

@@ -232,8 +232,15 @@ pub struct Prepared {
     pub settings: Settings,
     init: RideInit,
     pub imported_ghosts: Vec<String>,
-    /// The route's id with its direction: personal bests and best times are kept under it.
+    /// The route's id with its direction and course when personalized.
     pub ride_key: String,
+    pub road_profile: Option<u64>,
+}
+
+fn road_profile_signature(route: &Route) -> u64 {
+    // Quantize the geometry before hashing so harmless floating-point differences survive restart.
+    let coordinates = (0..route.n).flat_map(|i| [(route.lat[i] * 1_000_000.0).round() as i64, (route.lon[i] * 1_000_000.0).round() as i64, (route.ele[i] as f64 * 10.0).round() as i64]);
+    coordinates.fold(0xcbf29ce484222325, |hash, v| (hash ^ v as u64).wrapping_mul(0x100000001b3))
 }
 
 impl Session {
@@ -245,7 +252,10 @@ impl Session {
         let group_ride = req.group_room.as_deref().is_some_and(|r| !r.trim().is_empty());
         let direction = if group_ride || velopopuli_core::velodrome::track_for(route_id).is_some() { Direction::Forward } else { req.direction };
         let forward = direction == Direction::Forward;
-        let ride_key = format!("{route_id}{}", direction.key());
+        let course = req.course;
+        let real_track = velopopuli_core::velodrome::track_for(route_id);
+        let road_course = course == Course::Road && !group_ride && real_track.is_none();
+        let ride_key = format!("{route_id}{}{}", direction.key(), if road_course { "-road" } else { "" });
         let mut route = load_route_in(store, route_id, direction)?;
 
         // The demo loop is synthetic, so there is no real place to fetch data for.
@@ -267,8 +277,7 @@ impl Session {
             mapdata::load(http, store, route_id, &route, want_buildings, want_scenery)
         );
         // A route with no elevation of its own takes it from the terrain — except on bridges and in tunnels.
-        let course = req.course;
-        let matched = if course == Course::Road && !group_ride && velopopuli_core::velodrome::track_for(route_id).is_none() { map.scenery.as_ref().and_then(|s| match_road(&route, s)) } else { None };
+        let matched = if road_course { map.scenery.as_ref().and_then(|s| match_road(&route, s)) } else { None };
         let support = matched.map(|(rebuilt, support)| {
             route = rebuilt;
             support
@@ -285,7 +294,8 @@ impl Session {
         let route = Arc::new(route);
         let real_terrain = dem.is_some();
         // A built-in track: the velodrome round it takes the place of what the map has there.
-        let track = velopopuli_core::velodrome::track_for(route_id);
+        let track = real_track;
+        let road_profile = road_course.then(|| road_profile_signature(&route));
         let mut world = match track {
             Some((track, clockwise)) => {
                 let world = World::with_map(route.clone(), dem, dem_offset, map.scenery.as_ref(), &[]).with_venue(track, clockwise);
@@ -303,7 +313,7 @@ impl Session {
                     .collect();
                 world.with_buildings(&footprints)
             }
-            None => World::with_map(route.clone(), dem, dem_offset, map.scenery.as_ref(), &map.footprints).with_road_ride(req.course == Course::Road),
+            None => World::with_map_course(route.clone(), dem, dem_offset, map.scenery.as_ref(), &map.footprints, req.course == Course::Road),
         };
         // Automated check only: VP_SMOKE_SURFACE=<0–4> lays the whole route in one surface.
         if let Some(s) = std::env::var("VP_SMOKE_SURFACE")
@@ -384,14 +394,14 @@ impl Session {
             })
             .collect();
         // Segments and ghosts are measured along the route as drawn, so they only count going that way.
-        if forward {
+        if forward && !road_course {
             segments.extend(library::route_segments(store, route_id));
         }
         let workout = match &req.workout_id {
             Some(id) => Some(library::load_workout(store, id).ok_or("That workout is no longer in your library.")?),
             None => None,
         };
-        let ghosts = if forward { library::load_ghosts(store, route_id, &req.ghost_ids) } else { Vec::new() };
+        let ghosts = if forward && !road_course { library::load_ghosts(store, route_id, &req.ghost_ids) } else { Vec::new() };
         let imported_ghosts = ghosts.iter().map(|g| g.id.clone()).collect();
         let options = RideOptions { workout: workout.clone(), ghosts, segments: segments.clone(), segment_bests: pb.as_ref().map(|p| p.segments.clone()).unwrap_or_default(), laps: req.laps };
         let mut engine = RideEngine::with_options(route.clone(), &settings, pb.clone(), options);
@@ -438,7 +448,7 @@ impl Session {
                 eprintln!("Landmark at {:.0} m ({}): {} {} {}", m.distance, if m.side > 0.0 { "+" } else { "-" }, m.kind, m.name, m.detail);
             }
         }
-        Ok(Prepared { route, world, engine, settings, init, imported_ghosts, ride_key })
+        Ok(Prepared { route, world, engine, settings, init, imported_ghosts, ride_key, road_profile })
     }
 
     /// Starts riding: `resume` carries on a ride from its checkpoint.
@@ -449,11 +459,14 @@ impl Session {
         devices: Arc<Devices>,
         demo: Arc<DemoRider>,
         req: &RideRequest,
-        resume: Option<RideProgress>,
+        resume: Option<(RideProgress, Option<u64>)>,
     ) -> Result<(Arc<Session>, RideInit), String> {
-        let Prepared { route, world, mut engine, settings, init, imported_ghosts, ride_key } = Self::prepare(app, store, http, req).await?;
+        let Prepared { route, world, mut engine, settings, init, imported_ghosts, ride_key, road_profile } = Self::prepare(app, store, http, req).await?;
         let route_id = req.route_id.as_str();
-        if let Some(progress) = resume {
+        if let Some((progress, saved_profile)) = resume {
+            if saved_profile != road_profile && road_profile.is_some() {
+                return Err("The mapped road profile changed. Save the recorded part of the ride from the recovery prompt.".into());
+            }
             engine.resume(progress);
             crate::diag::event("ride", format!("carried on from a checkpoint: {:.0} m and {:.0} s ridden", engine.ridden, engine.elapsed));
         }
@@ -510,7 +523,7 @@ impl Session {
         });
         *session.thread.lock().unwrap() = Some(thread);
         if checkpoint::enabled() {
-            let saver = checkpoint::spawn(store.dir().to_path_buf(), req.clone(), session.engine.clone(), session.stop.clone());
+            let saver = checkpoint::spawn(store.dir().to_path_buf(), req.clone(), session.engine.clone(), session.stop.clone(), road_profile);
             *session.checkpointer.lock().unwrap() = Some(saver);
         }
         Ok((session, init))
@@ -992,5 +1005,25 @@ mod tests {
         assert!(std::path::Path::new(&saved.file_path).is_file());
         assert_eq!(store.get::<Profile>("profile").unwrap().rides, 1);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod road_profile_tests {
+    use super::*;
+
+    #[test]
+    fn stored_road_signature_tracks_geometry_and_elevation() {
+        let route = demo_route();
+        let same = route.clone();
+        let mut shifted = route.clone();
+        let mut raised = route;
+        let at = shifted.n / 2;
+        shifted.lon[at] += 0.00005;
+        raised.ele[at] += 0.5;
+        let signature = road_profile_signature(&same);
+        assert_eq!(road_profile_signature(&same.clone()), signature);
+        assert_ne!(road_profile_signature(&shifted), signature);
+        assert_ne!(road_profile_signature(&raised), signature);
     }
 }

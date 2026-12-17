@@ -28,6 +28,8 @@ pub struct Checkpoint {
     /// Unix ms.
     pub saved_at: u64,
     pub progress: RideProgress,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub road_profile: Option<u64>,
 }
 
 /// What the launch prompt shows about a ride cut short.
@@ -73,7 +75,7 @@ pub fn clear(store: &Store) {
 }
 
 /// Saves the ride so far, once it's long enough to keep and whenever it has moved on.
-fn save(store: &Store, request: &RideRequest, engine: &Mutex<RideEngine>, saved_samples: &mut usize) {
+fn save(store: &Store, request: &RideRequest, engine: &Mutex<RideEngine>, saved_samples: &mut usize, road_profile: Option<u64>) {
     let (progress, route_name) = {
         let engine = engine.lock().unwrap();
         if engine.samples.len() < MIN_SAMPLES || engine.samples.len() == *saved_samples {
@@ -82,14 +84,14 @@ fn save(store: &Store, request: &RideRequest, engine: &Mutex<RideEngine>, saved_
         (engine.progress(), engine.route.name.clone())
     };
     *saved_samples = progress.samples.len();
-    let checkpoint = Checkpoint { request: request.clone(), route_name, saved_at: now_ms(), progress };
+    let checkpoint = Checkpoint { request: request.clone(), route_name, saved_at: now_ms(), progress, road_profile };
     if let Err(e) = store.set(KEY, &checkpoint) {
         crate::diag::event("ride", format!("checkpoint not saved: {e}"));
     }
 }
 
 /// Saves the ride every [`EVERY`] until `stop` is set.
-pub fn spawn(dir: PathBuf, request: RideRequest, engine: Arc<Mutex<RideEngine>>, stop: Arc<AtomicBool>) -> JoinHandle<()> {
+pub fn spawn(dir: PathBuf, request: RideRequest, engine: Arc<Mutex<RideEngine>>, stop: Arc<AtomicBool>, road_profile: Option<u64>) -> JoinHandle<()> {
     std::thread::spawn(move || {
         let store = Store::new(dir);
         let mut saved_samples = 0;
@@ -98,7 +100,7 @@ pub fn spawn(dir: PathBuf, request: RideRequest, engine: Arc<Mutex<RideEngine>>,
             std::thread::sleep(Duration::from_millis(250));
             if last.elapsed() >= EVERY {
                 last = Instant::now();
-                save(&store, &request, &engine, &mut saved_samples);
+                save(&store, &request, &engine, &mut saved_samples, road_profile);
             }
         }
     })
@@ -127,11 +129,11 @@ mod tests {
         let mut clock = now_ms();
         let mut saved = 0;
         ride(30, &mut clock);
-        save(&store, &request, &engine, &mut saved);
+        save(&store, &request, &engine, &mut saved, None);
         assert!(info(&store).is_none(), "too short to keep yet");
 
         ride(60, &mut clock);
-        save(&store, &request, &engine, &mut saved);
+        save(&store, &request, &engine, &mut saved, None);
         let found = info(&store).expect("saved");
         assert!(found.can_carry_on);
         assert!(!found.is_demo);
@@ -150,7 +152,7 @@ mod tests {
         // A demo can be enabled in the middle of any route and carried on later.
         engine.lock().unwrap().used_simulated_input = true;
         ride(2, &mut clock);
-        save(&store, &request, &engine, &mut saved);
+        save(&store, &request, &engine, &mut saved, None);
         let demo_info = info(&store).expect("saved demo checkpoint");
         assert!(demo_info.can_carry_on);
         assert_eq!(serde_json::to_value(demo_info).unwrap()["isDemo"], true);

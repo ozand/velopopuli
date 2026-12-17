@@ -1352,6 +1352,15 @@ mod vector_tiles {
     }
 
     #[test]
+    fn reverse_oneway_has_the_actual_travel_direction() {
+        let features = [line(&[(100, 100), (500, 100)], &[0, 0, 1, 1])];
+        let bytes = layer_with("streets", &["kind", "oneway_reverse"], &["residential", "true"], &features);
+        let tile = parse_tile(&bytes, MAP_ZOOM, 8466, 5890).unwrap();
+        assert!(tile.roads[0].oneway);
+        assert!(tile.roads[0].line[0][1] > tile.roads[0].line[1][1]);
+    }
+
+    #[test]
     fn lists_the_tiles_along_a_route() {
         let route = build_route("flat", &straight(3000.0, |_| Some(100.0))).unwrap();
         let tiles = corridor_tiles(&route, 350.0);
@@ -1800,7 +1809,7 @@ mod scenery {
     #[test]
     fn paved_water_crossings_keep_the_road_surface() {
         let route = Arc::new(build_route("paved crossings", &straight(3000.0, |_| Some(100.0))).unwrap());
-        let main = |from, to| Road { kind: RoadKind::Main, oneway: false, line: geo(&route, &[(0.0, from), (0.0, to)]) };
+        let main = |from, to| Road { kind: RoadKind::Main, oneway: false, bicycle: None, line: geo(&route, &[(0.0, from), (0.0, to)]) };
         let mut scenery = Scenery {
             tiles: corridor_tiles(&route, 500.0).into_iter().map(|(x, y)| [x, y]).collect(),
             roads: vec![main(0.0, 900.0), main(1100.0, 3000.0)],
@@ -1851,7 +1860,7 @@ mod scenery {
         ]});
         let mapped_fords = parse_way_details(&fixture.to_string()).unwrap().fords;
         assert_eq!(mapped_fords.len(), 2);
-        let scenery = Scenery { roads: vec![Road { kind: RoadKind::Path, oneway: false, line: geo(&route, &[(0.0, 0.0), (0.0, 3000.0)]) }], mapped_fords, ..Default::default() };
+        let scenery = Scenery { roads: vec![Road { kind: RoadKind::Path, oneway: false, bicycle: None, line: geo(&route, &[(0.0, 0.0), (0.0, 3000.0)]) }], mapped_fords, ..Default::default() };
         let world = World::with_map(route.clone(), None, 0.0, Some(&scenery), &[]);
         let mesh = world.road();
         assert_eq!(world.fords().len(), 2);

@@ -183,11 +183,15 @@ impl World {
     /// A world with OpenStreetMap scenery (forests, water, bridges, tunnels) and buildings.
     /// The scenery comes first: bridges and tunnels reshape the ground the buildings stand on.
     pub fn with_map(route: Arc<Route>, dem: Option<Dem>, dem_offset: f64, scenery: Option<&Scenery>, footprints: &[Footprint]) -> Self {
-        let Some(scenery) = scenery else { return Self::new(route, dem, dem_offset).with_buildings(footprints) };
-        let scene = Scene::new(&route, scenery);
+        Self::with_map_course(route, dem, dem_offset, scenery, footprints, false)
+    }
+
+    pub fn with_map_course(route: Arc<Route>, dem: Option<Dem>, dem_offset: f64, scenery: Option<&Scenery>, footprints: &[Footprint], road_ride: bool) -> Self {
+        let Some(scenery) = scenery else { return Self::new(route, dem, dem_offset).with_road_ride(road_ride).with_buildings(footprints) };
+        let scene = Scene::for_course(&route, scenery, road_ride);
         let tree_line = (3600.0 - route.lat0.abs() * 38.0).max(600.0);
         let field = HeightField::with_kinds(route.clone(), dem, dem_offset, scene.kinds.clone());
-        Self { route, field, buildings: Buildings::default(), scene, tree_line, road_ride: false, venue: None }.with_buildings(footprints)
+        Self { route, field, buildings: Buildings::default(), scene, tree_line, road_ride, venue: None }.with_buildings(footprints)
     }
 
     pub fn with_road_ride(mut self, road_ride: bool) -> Self {
@@ -755,7 +759,14 @@ impl World {
             // section carries on a sample past each end, so the embankment narrows over firm ground.
             let slim = self.timber(i) || self.timber(i.saturating_sub(1)) || self.timber((i + 1).min(n - 1));
             let edge = self.half_width(i);
-            let (foot, beyond) = if slim { (edge + 0.3, 0.05) } else { (edge + 2.6, 0.4) };
+            let (foot, beyond) = if slim {
+                (edge + 0.3, 0.05)
+            } else if self.road_ride && kinds[i] == OPEN {
+                // The surround already provides a verge. A second shoulder overlaps side roads.
+                (edge, 0.0)
+            } else {
+                (edge + 2.6, 0.4)
+            };
             let mut offsets = [-foot - beyond, -foot, -edge, edge, foot, foot + beyond];
             // A velodrome's grass bank falls away from the raised outside edge as steeply as it
             // rises; on the inside the infield meets the track almost at once.
