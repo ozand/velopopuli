@@ -14,9 +14,7 @@ use futures::future::select_ok;
 use futures::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use velopopuli_core::gpx::Route;
-use velopopuli_core::world::{
-    corridor_tiles, overpass_query, parse_overpass, parse_tile, parse_way_details, route_corridor, way_query, Footprint, MapTile, Scenery, WayDetails, MAP_ZOOM, WAY_TAGS,
-};
+use velopopuli_core::world::{corridor_tiles, overpass_query, parse_overpass, parse_tile, parse_way_details, route_corridor, way_query, Footprint, MapTile, Scenery, WayDetails, MAP_ZOOM, WAY_TAGS};
 
 use crate::now_ms;
 use crate::store::Store;

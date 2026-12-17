@@ -33,8 +33,8 @@ pub use road_match::match_road;
 pub use scenery::{route_structures, Area, AreaKind, Crossing, Deck, Overbridge, Road, RoadKind, Scene, Scenery, SceneryCounts, Waterway, WaterwayKind};
 pub use structures::Structures;
 pub use surface::{
-    highway_marked, highway_width, hiking_grade, is_trail, mtb_grade, parse_way_details, parse_ways, runs as surface_runs, smooth_widths, tagged_width, way_query, BicycleAccess, MappedWay, Surface, Trail,
-    WayDetails, FORD, SINGLETRACK, SINGLETRACK_WIDTH, TIMBER, TRACK, UNMARKED, WAY_TAGS,
+    highway_marked, highway_width, hiking_grade, is_trail, mtb_grade, parse_way_details, parse_ways, runs as surface_runs, smooth_widths, tagged_width, way_query, BicycleAccess, MappedWay, Surface,
+    Trail, WayDetails, FORD, SINGLETRACK, SINGLETRACK_WIDTH, TIMBER, TRACK, UNMARKED, WAY_TAGS,
 };
 pub use trees::{sprite_frame, tree_model, Climate as TreeClimate, BIRCH, BROADLEAF, BUSH, COLUMN, KINDS as TREE_KINDS, PINE, SPRITES_FROM, SPRITE_SPREAD, SPRUCE, TREE_FLOATS};
 pub use venue::Venue;

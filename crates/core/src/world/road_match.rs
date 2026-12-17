@@ -19,6 +19,7 @@ struct Segment {
     ends: [Point; 2],
     nodes: [Point; 2],
     oneway: bool,
+    access_penalty: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -68,9 +69,9 @@ fn transition(from: Option<Candidate>, to: Option<Candidate>, step: f64) -> f64 
 pub fn match_road(route: &Route, scenery: &Scenery) -> Option<(Route, Vec<bool>)> {
     let point = |i| (route.x[i], route.z[i]);
     let mut index: HashMap<(i32, i32), Vec<Segment>> = HashMap::new();
-    let roads = scenery.roads.iter().filter(|r| !r.kind.is_rail()).map(|r| (&r.line, r.oneway));
-    let crossings = scenery.crossings.iter().filter(|r| !r.kind.is_rail()).map(|r| (&r.line, false));
-    for (way, (line, oneway)) in roads.chain(crossings).enumerate() {
+    let roads = scenery.roads.iter().filter(|r| !r.kind.is_rail()).map(|r| (&r.line, r.oneway, r.bicycle.map_or(0.0, super::BicycleAccess::match_penalty)));
+    let crossings = scenery.crossings.iter().filter(|r| !r.kind.is_rail()).map(|r| (&r.line, false, 0.0));
+    for (way, (line, oneway, access_penalty)) in roads.chain(crossings).enumerate() {
         let local: Vec<_> = line.iter().map(|p| route.to_local(p[0], p[1])).collect();
         for pair in local.windows(2) {
             let nodes = [pair[0], pair[1]];
@@ -86,7 +87,7 @@ pub fn match_road(route: &Route, scenery: &Scenery) -> Option<(Route, Vec<bool>)
             for i in 0..pieces {
                 let ends = [at(i), at(i + 1)];
                 let middle = ((ends[0].0 + ends[1].0) / 2.0, (ends[0].1 + ends[1].1) / 2.0);
-                index.entry(cell(middle)).or_default().push(Segment { way, ends, nodes, oneway });
+                index.entry(cell(middle)).or_default().push(Segment { way, ends, nodes, oneway, access_penalty });
             }
         }
     }
@@ -110,7 +111,7 @@ pub fn match_road(route: &Route, scenery: &Scenery) -> Option<(Route, Vec<bool>)
                     let foot = nearest_on_segment(p, a, b);
                     let d = distance(p, foot);
                     if d <= REACH {
-                        candidates.push((Candidate { segment, foot }, d + 2.0 * (1.0 - alignment)));
+                        candidates.push((Candidate { segment, foot }, d + 2.0 * (1.0 - alignment) + segment.access_penalty));
                     }
                 }
             }
@@ -200,7 +201,7 @@ mod tests {
     }
 
     fn road(line: &[(f64, f64)]) -> Road {
-        Road { kind: RoadKind::Main, oneway: false, line: line.iter().map(|&(x, z)| point(x, z)).collect() }
+        Road { kind: RoadKind::Main, oneway: false, bicycle: None, line: line.iter().map(|&(x, z)| point(x, z)).collect() }
     }
 
     #[test]
@@ -249,8 +250,8 @@ mod junction_tests {
             [lat, lon]
         };
         let roads = vec![
-            Road { kind: RoadKind::Main, oneway: false, line: vec![geo(-235.0, 0.0), geo(0.0, 0.0), geo(235.0, 0.0)] },
-            Road { kind: RoadKind::Minor, oneway: false, line: vec![geo(0.0, 0.0), geo(0.0, 60.0)] },
+            Road { kind: RoadKind::Main, oneway: false, bicycle: None, line: vec![geo(-235.0, 0.0), geo(0.0, 0.0), geo(235.0, 0.0)] },
+            Road { kind: RoadKind::Minor, oneway: false, bicycle: None, line: vec![geo(0.0, 0.0), geo(0.0, 60.0)] },
         ];
         let crossings = vec![Crossing { kind: RoadKind::Main, tunnel: false, line: vec![geo(55.0, -55.0), geo(55.0, 55.0)] }];
         let (zoom, keys) = Dem::plan(&route).unwrap();
