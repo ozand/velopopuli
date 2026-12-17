@@ -68,11 +68,18 @@ The road ridden is a separate ribbon (`World::road` → `RoadMesh`) along the ro
 
 ### Shared bridges and engineered banks
 
-Road Ride uses the same OSM way-detail request for bridge outlines, bridge ways, retaining walls, embankments, railings and tagged sidewalks. Way tag version 11 refreshes older caches. The optional infrastructure list defaults to empty when loading earlier data.
+Road Ride uses the same OSM way-detail request for bridge outlines, bridge ways, retaining walls, embankments, railings and tagged sidewalks. Way tag version 12 refreshes older caches and requests directional lane counts. The optional infrastructure list defaults to empty when loading earlier data.
 
 - **Bridge membership** uses the span ends and midpoint inside a closed bridge outline, allowing for vector tile rounding. Explicit layer differences keep structures separate. A common slab supports the roads and paths at their mapped offsets. Tram rails follow its grade. At the ends, connected carriageways that converge around the tracks share pavement up to their junction. A continuing divided street keeps its median.
 - **Bank selection** uses the water polygon and its islands to identify the dry side. The renderer looks for aligned embankments, retaining walls and railings beside that edge. A tagged sidewalk along a river or canal with a parallel main street on the dry side can also qualify over a continuous 20 m section. This requires terrain and water data.
 - **Visual estimates** use a 1.65 m drop to the water. Raised urban walks of at least 40 m can receive a standard guard where a continuous run has no mapped rail sections. Explicit sections determine their own openings. Intersecting streets and route crossings break the wall.
+
+### Road Ride checks at changes of level
+
+- Fit a bridge between the visible approach heights. Use this same grade for the rider, deck, markings and side structures. Keep the recorded training profile separate. Reserve clearance on lower streets and tram tracks crossing the span.
+- Where tram tracks occupy a narrow gap between aligned carriageways, extend the paving under the rails. Keep ballast on a separate reservation. At a road crossing the rail heads follow the pavement.
+- Compare a competing sidewalk or exit with the surface occupied by the recorded track. Prefer a connected through street on an ambiguous approach. Preserve confident runs on separate paths and departures onto mapped links.
+- For buildings, prefer measured heights and storeys. Use building type and a stable footprint-based estimate when needed. Building cache format 3 upgrades old tile estimates on read and preserves previously downloaded detailed heights.
 
 ### Matching the route to the map
 
@@ -81,7 +88,7 @@ For a solo **Road ride**, the route first matches against nearby map segments us
 [`scenery.rs`](../../crates/core/src/world/scenery.rs) works out which mapped road the route is on, sample by sample. A mapped way matches if it's within 6 m and runs the same way (direction cosine 0.94 or better) for at least 40 m. A match decides, for each sample:
 
 - **Surface** ([`surface.rs`](../../crates/core/src/world/surface.rs), `Surface::from_osm`): `surface=asphalt` and the like → tarmac; `concrete*` → concrete; `sett`, `cobblestone`, `paving_stones` and the like → cobbles; `gravel`, `fine_gravel`, `compacted` → gravel; `dirt`, `earth`, `ground`, `grass`, `mud` → dirt. With no tag, a track or path defaults to dirt or gravel and a road to tarmac. The route's own road tags come from Overpass: a 15 m strip round the route, sampled every 25 m, in stretches of 20 km.
-- **Width:** a `width` tag if there is one; otherwise `lanes × 3.25 + 0.5`; otherwise a figure for the road's class (`highway_width`: primary 7 m, residential 5 m, track 3 m, path 2 m, and so on). It's clamped to 2.4–11 m, and changes only after a run of at least 30 m.
+- **Width:** a `width` tag if there is one; otherwise `lanes × 3.25 + 0.5`; otherwise a figure for the road's class (`highway_width`: primary 7 m, residential 5 m, track 3 m, path 2 m, and so on). Road Ride accommodates up to eight mapped traffic lanes (26.5 m). Width smoothing stops at a slip road or a path boundary. A sustained pair of opposing one-way streets can supply estimated dividers when detailed tags are unavailable.
 - **Centre line:** only on main roads (motorway, trunk, primary, secondary and tertiary, and their slip roads, `highway_marked`). Anything smaller is tarmac with no line (look 5).
 - **Cycling infrastructure:** Shortbread distinguishes dedicated cycleways, footways and steps. For matched roads, Overpass adds bicycle access and any explicit `cycleway:left/right/both=lane` tags. Lane dividers follow the mapped side and use a tagged width where available. Reversing the ride keeps the divider on the same geographic side. A generic lane tag without a side does not produce a divider.
 - **Trail grade:** a path or track counts as a trail (`is_trail`). Its grade comes from `mtb:scale` (or `mtb:scale:imba`), else is estimated from the hiking scale `sac_scale` (0–4). Steps count as S2. Trails narrower than 2.5 m are **singletrack**, 1.5 m wide unless tagged.

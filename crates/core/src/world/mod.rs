@@ -131,6 +131,7 @@ pub struct World {
     road_ride: bool,
     road_profiles: Vec<Vec<f64>>,
     junctions: pavement::Junctions,
+    underpasses: pavement::Underpasses,
     ride_pavement: Vec<Option<f64>>,
     mapped_intervals: Vec<bool>,
     left_traffic: bool,
@@ -197,6 +198,7 @@ impl World {
             road_ride: false,
             road_profiles: Vec::new(),
             junctions: Default::default(),
+            underpasses: Default::default(),
             ride_pavement: Vec::new(),
             mapped_intervals: Vec::new(),
             left_traffic: false,
@@ -232,6 +234,7 @@ impl World {
             road_ride,
             road_profiles,
             junctions: Default::default(),
+            underpasses: Default::default(),
             ride_pavement: Vec::new(),
             mapped_intervals: Vec::new(),
             left_traffic: false,
@@ -242,12 +245,28 @@ impl World {
         world.mapped_intervals = world.mapped_intervals();
         if road_ride {
             // Fit the visible ribbon through gaps to the surrounding ground as well.
-            // Keep the GPX height for simulation and for structures with their own grade.
+            // Determine the banks before fitting bridge decks to the visible surface.
             let line: Vec<_> = world.route.x.iter().copied().zip(world.route.z.iter().copied()).collect();
             let gap_grade = profiles::corridor_profile(&line, profiles::NEARBY_PROFILE_RADIUS, |x, z| world.field.roadbed_ground(x, z));
             for (i, elevation) in world.ride_pavement.iter_mut().enumerate() {
                 if elevation.is_none() && world.field.kinds()[i] == OPEN && !world.scene.fords.iter().any(|&f| f.abs_diff(i) <= 1) {
                     *elevation = Some(gap_grade[i] + ROAD_LIFT);
+                }
+            }
+            world.field.fit_bridges(&world.ride_pavement);
+            world.underpasses = world.find_underpasses();
+            // Shared decks also affect the pavement immediately outside their
+            // outlines. Resolve these approaches once the deck grade is known.
+            if !world.scene.platforms.is_empty() || !world.underpasses.is_empty() {
+                for i in 0..world.route.n {
+                    let at = (world.route.x[i], world.route.z[i]);
+                    if let Some(height) = world.ride_pavement[i] {
+                        if let Some(y) = world.profiled_pavement_at(at) {
+                            world.ride_pavement[i] = Some(y);
+                        } else if let Some((top, weight)) = world.bridge_approach(at) {
+                            world.ride_pavement[i] = Some(height + (top - height) * weight);
+                        }
+                    }
                 }
             }
             world.scene.quays = quays::Quays::new(&world, scenery);
@@ -503,12 +522,12 @@ impl World {
                     }
                     let at = (x0 + (i as f64 - m as f64) * cell, z0 + (j as f64 - m as f64) * cell);
                     let weight = if self.road_ride {
-                        let fallback = ((near[k] - self.route.step * 0.5).max(0.0), surface::MAX_WIDTH * 0.5);
+                        let fallback = ((near[k] - self.route.step * 0.5).max(0.0), surface::MAX_CARRIAGEWAY_WIDTH * 0.5);
                         // A vertex near the end of a mapped road can still feed a triangle
                         // beneath an adjacent fallback interval up to one cell diagonal away.
                         let diagonal = cell * std::f64::consts::SQRT_2;
                         let influence = |distance, half| smoothstep(half + diagonal, half + diagonal + 7.0, distance);
-                        let reach = surface::MAX_WIDTH * 0.5 + diagonal + 7.0;
+                        let reach = fallback.1 + diagonal + 7.0;
                         let kerb = (fallback.0 < reach).then(|| scene.beside_route_within(&self.route, at, reach + self.route.step * 0.5)).flatten();
                         match kerb {
                             Some(kerb) => {
@@ -581,7 +600,7 @@ impl World {
             // triangles by their actual excess, preserving the longitudinal grade.
             let mut lower = vec![0.0_f64; h.len()];
             let local = |(x, z): (f64, f64)| ((x - x0) / cell + m as f64, (z - z0) / cell + m as f64);
-            for strip in banked.iter().filter(|s| pavement::profiled(s)) {
+            for strip in banked.iter().filter(|s| pavement::profiled(s) || s.kind == RoadKind::Tram) {
                 let mut check = |(fx, fz): (f64, f64)| {
                     if fx < 0.0 || fz < 0.0 || fx >= (pad - 1) as f64 || fz >= (pad - 1) as f64 {
                         return;

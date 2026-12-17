@@ -244,7 +244,7 @@ pub struct MappedWay {
 
 /// Version of what `MappedWay` holds, and of the boundaries asked for with them; caches from
 /// older versions are fetched again.
-pub const WAY_TAGS: u32 = 11;
+pub const WAY_TAGS: u32 = 12;
 
 /// Usual carriageway width in metres for an OpenStreetMap `highway` class.
 pub fn highway_width(highway: &str) -> Option<f64> {
@@ -296,6 +296,8 @@ pub fn tagged_width(width: Option<&str>, lanes: Option<&str>) -> Option<f64> {
 /// The narrowest and widest the route's road is drawn, whatever the map says.
 pub const MIN_WIDTH: f64 = 2.4;
 pub const MAX_WIDTH: f64 = 11.0;
+/// Upper bound for Road Ride carriageways with eight explicitly mapped lanes.
+pub(super) const MAX_CARRIAGEWAY_WIDTH: f64 = 8.0 * 3.25 + 0.5;
 
 /// Hedges, walls and fences are asked for this far either side of the route.
 pub const BOUNDARY_RADIUS_M: f64 = 120.0;
@@ -314,7 +316,7 @@ pub fn way_query(route: &Route, from: usize, to: usize, radius_m: f64, spacing_m
         concat!(
             "[out:json][timeout:25];(way[\"highway\"](around:{radius:.0},{line});",
             "way[\"highway\"~\"^((motorway|trunk|primary|secondary|tertiary)(_link)?|residential|unclassified)$\"]",
-            "[~\"^(lanes|width|est_width|lane_markings)$\"~\".+\"](around:{nearby:.0},{line});",
+            "[~\"^(lanes|lanes:forward|lanes:backward|width|est_width|lane_markings)$\"~\".+\"](around:{nearby:.0},{line});",
             "node[\"highway\"=\"crossing\"][~\"^(crossing|crossing:markings)$\"~\"^(unmarked|no|none)$\"](around:{radius:.0},{line});",
             "way[\"man_made\"~\"^(bridge|embankment|quay)$\"](around:{nearby:.0},{line});",
             "way[\"bridge\"][\"bridge\"!=\"no\"](around:{nearby:.0},{line});",
@@ -365,6 +367,24 @@ fn cycle_lanes<'a>(tag: impl Fn(&str) -> Option<&'a str>) -> Option<[Option<f64>
     lanes.iter().any(Option::is_some).then_some(lanes)
 }
 
+/// Lane counts belong to the individual way, including both directions on
+/// an undivided street. A partial set of directional tags is insufficient.
+fn lane_count<'a>(tag: &impl Fn(&str) -> Option<&'a str>) -> Option<u8> {
+    let count = |value: &str| value.trim().parse::<u8>().ok().filter(|n| (1..=8).contains(n));
+    if let Some(total) = tag("lanes") {
+        return count(total);
+    }
+    match tag("oneway") {
+        Some("yes" | "1" | "true") => return count(tag("lanes:forward")?),
+        Some("-1") => return count(tag("lanes:backward")?),
+        _ => {}
+    }
+    let forward = count(tag("lanes:forward")?)?;
+    let backward = count(tag("lanes:backward")?)?;
+    let centre = tag("lanes:both_ways").map_or(Some(0), |value| value.parse::<u8>().ok())?;
+    (forward + backward).checked_add(centre).filter(|&n| n <= 8)
+}
+
 fn street_detail<'a>(tag: impl Fn(&str) -> Option<&'a str>, highway: &str) -> Option<StreetDetail> {
     let ordinary_road = matches!(highway, "residential" | "unclassified" | "tertiary" | "secondary" | "primary");
     let motor_road = ordinary_road || highway.ends_with("_link") || matches!(highway, "motorway" | "trunk");
@@ -383,7 +403,7 @@ fn street_detail<'a>(tag: impl Fn(&str) -> Option<&'a str>, highway: &str) -> Op
         });
     }
     let two_way = matches!(tag("oneway"), None | Some("no" | "0" | "false")) && !matches!(tag("junction"), Some("roundabout" | "circular"));
-    let lane_count = tag("lanes").and_then(|value| value.trim().parse::<u8>().ok()).filter(|lanes| (1..=8).contains(lanes));
+    let lane_count = lane_count(&tag);
     let traffic_lanes = lane_count.filter(|&count| ordinary_road && two_way && count >= 2).and_then(|count| {
         let count_tag = |key| tag(key).map(|value| value.trim().parse::<u8>().ok());
         let center = count_tag("lanes:both_ways").unwrap_or(Some(0))?;
@@ -399,7 +419,7 @@ fn street_detail<'a>(tag: impl Fn(&str) -> Option<&'a str>, highway: &str) -> Op
         known_two_directions.then_some(count)
     });
     let two_way_two_lane = traffic_lanes == Some(2);
-    let adjacent_lanes = if tag("lane_markings") == Some("no") { Some(1) } else { lane_count };
+    let adjacent_lanes = if tag("lane_markings") == Some("no") { Some(1) } else { lane_count.or_else(|| highway.ends_with("_link").then_some(1)) };
     let markings = match tag("lane_markings") {
         Some("yes") if two_way_two_lane => Some(true),
         Some("no") => Some(false),
@@ -522,7 +542,9 @@ fn mapped_way(e: &Element) -> Option<MappedWay> {
     Some(MappedWay {
         highway: highway.to_string(),
         surface: tag("surface").and_then(Surface::from_osm),
-        width: tagged_width(tag("width").or(tag("est_width")), tag("lanes")),
+        width: tagged_width(tag("width").or(tag("est_width")), tag("lanes"))
+            .or_else(|| lane_count(&tag).map(|lanes| f64::from(lanes) * 3.25 + 0.5))
+            .or_else(|| highway.ends_with("_link").then(|| highway_width(highway)).flatten()),
         bicycle: tag("bicycle").and_then(BicycleAccess::from_osm),
         cycle_lanes: cycle_lanes(tag),
         street: street_detail(tag, highway),
@@ -615,7 +637,7 @@ mod tests {
         let route = demo_route();
         let query = way_query(&route, 0, route.n, 15.0, 25.0);
         assert!(query.contains(r#"way["highway"](around:15,"#));
-        assert!(query.contains(r#"way["highway"~"^((motorway|trunk|primary|secondary|tertiary)(_link)?|residential|unclassified)$"][~"^(lanes|width|est_width|lane_markings)$"~".+"](around:65,"#));
+        assert!(query.contains(r#"way["highway"~"^((motorway|trunk|primary|secondary|tertiary)(_link)?|residential|unclassified)$"][~"^(lanes|lanes:forward|lanes:backward|width|est_width|lane_markings)$"~".+"](around:65,"#));
         assert!(query.contains(r#"nw["ford"]["ford"!="no"](around:15,"#));
         assert!(query.contains(r#"way["barrier"~"^(hedge|hedge_bank|wall|fence)$"](around:120,"#));
     }
@@ -672,6 +694,19 @@ mod tests {
         assert_eq!(unmarked.width, Some(10.25));
         assert_eq!(unmarked.street.unwrap().adjacent_lanes, Some(1));
         assert_eq!(invalid.street.unwrap().adjacent_lanes, None);
+    }
+
+    #[test]
+    fn directional_lane_tags_and_unpainted_links_resolve_consistently() {
+        let way = |tags: serde_json::Value| {
+            let data = serde_json::json!({"elements":[{"tags":tags,"geometry":[{"lat":1.0,"lon":1.0},{"lat":1.0,"lon":1.001}]}]});
+            let way = parse_ways(&data.to_string()).unwrap().remove(0);
+            (way.width, way.street.and_then(|s| s.adjacent_lanes))
+        };
+        assert_eq!(way(serde_json::json!({"highway":"primary","lanes:forward":"3","lanes:backward":"2"})), (Some(16.75), Some(5)));
+        assert_eq!(way(serde_json::json!({"highway":"primary","lanes:forward":"3"})), (None, None));
+        assert_eq!(way(serde_json::json!({"highway":"primary","oneway":"yes","lanes:forward":"3"})), (Some(10.25), Some(3)));
+        assert_eq!(way(serde_json::json!({"highway":"secondary_link"})), (Some(4.5), Some(1)));
     }
 
     #[test]
