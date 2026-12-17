@@ -147,6 +147,19 @@ export interface Planned {
   estimate: { seconds: number; watts: number }
 }
 
+export interface RecordingReview {
+  name: string
+  text: string
+  outline: [number, number][][]
+  gaps: { from: [number, number]; to: [number, number]; distance: number; seconds: number }[]
+}
+
+export interface RouteImportResult {
+  added: RouteMeta[]
+  problems: string[]
+  reviews: RecordingReview[]
+}
+
 export interface RouteMeta {
   id: string
   name: string

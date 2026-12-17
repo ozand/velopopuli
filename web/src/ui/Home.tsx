@@ -2,28 +2,126 @@ import { useEffect, useMemo, useState } from 'react'
 import { errorText } from '../bridge'
 import { fmtDist, fmtEle, fmtTime } from '../core/fmt'
 import { api, useSettings, useStored } from '../state'
-import type { ConnectorEntry, RideRequest, RouteMeta } from '../types'
+import type { ConnectorEntry, Planned, RecordingReview, RideRequest, RouteImportResult, RouteMeta } from '../types'
 import { RemoteImport } from './RemoteImport'
 import { RideSetup } from './RideSetup'
 
-export function RoutePreview({ outline }: { outline: [number, number][] }): React.JSX.Element {
-  const path = useMemo(() => {
-    if (outline.length < 2) return ''
-    const cos = Math.cos((outline[0][0] * Math.PI) / 180)
-    const pts = outline.map(([lat, lon]) => [lon * cos, -lat])
-    const xs = pts.map((p) => p[0])
-    const ys = pts.map((p) => p[1])
+type LatLon = [number, number]
+
+export function RoutePreview({ outline, pieces, repairs }: { outline?: LatLon[]; pieces?: LatLon[][]; repairs?: LatLon[][] }): React.JSX.Element {
+  const paths = useMemo(() => {
+    const recorded = pieces ?? [outline ?? []]
+    const proposed = repairs ?? []
+    const points = recorded.concat(proposed).flat()
+    if (points.length < 2) return { recorded: '', proposed: '' }
+    const cos = Math.cos((points[0][0] * Math.PI) / 180)
+    const xs = points.map((p) => p[1] * cos)
+    const ys = points.map((p) => -p[0])
     const minX = Math.min(...xs)
     const minY = Math.min(...ys)
     const scale = Math.min(220 / (Math.max(...xs) - minX || 1), 100 / (Math.max(...ys) - minY || 1))
     const offX = (240 - (Math.max(...xs) - minX) * scale) / 2
     const offY = (120 - (Math.max(...ys) - minY) * scale) / 2
-    return pts.map((p, i) => `${i ? 'L' : 'M'}${(offX + (p[0] - minX) * scale).toFixed(1)} ${(offY + (p[1] - minY) * scale).toFixed(1)}`).join('')
-  }, [outline])
+    const draw = (lines: LatLon[][]): string =>
+      lines
+        .map((line) =>
+          line.map(([lat, lon], i) => `${i ? 'L' : 'M'}${(offX + (lon * cos - minX) * scale).toFixed(1)} ${(offY + (-lat - minY) * scale).toFixed(1)}`).join('')
+        )
+        .join('')
+    return { recorded: draw(recorded), proposed: draw(proposed) }
+  }, [outline, pieces, repairs])
   return (
-    <svg viewBox="0 0 240 120" className="route-preview">
-      <path d={path} />
+    <svg viewBox="0 0 240 120" className="route-preview" aria-hidden="true">
+      <path d={paths.recorded} />
+      {paths.proposed && <path d={paths.proposed} strokeDasharray="4 3" />}
     </svg>
+  )
+}
+
+function ReviewGpx({
+  recording,
+  onAdded,
+  onClose
+}: {
+  recording: RecordingReview
+  onAdded: (route: RouteMeta) => void
+  onClose: () => void
+}): React.JSX.Element {
+  const { settings } = useSettings()
+  const [proposals, setProposals] = useState<Partial<Record<number, Planned>>>({})
+  const [busy, setBusy] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState('')
+  const plan = async (index: number): Promise<void> => {
+    setBusy(true)
+    setError('')
+    const gap = recording.gaps[index]
+    try {
+      const proposed = await api.geo.plan([gap.from, gap.to], [])
+      setProposals((current) => ({ ...current, [index]: proposed }))
+    } catch (err) {
+      setError(`Could not repair gap ${index + 1}. ${errorText(err)}`)
+    } finally {
+      setBusy(false)
+    }
+  }
+  const save = async (): Promise<void> => {
+    const repairs = recording.gaps.map((_, index) => proposals[index]?.gpx)
+    if (!repairs.every((repair) => repair !== undefined)) return
+    setSaving(true)
+    setError('')
+    try {
+      onAdded(await api.routes.saveRepaired(recording.name, recording.text, repairs))
+    } catch (err) {
+      setError(errorText(err))
+      setSaving(false)
+    }
+  }
+  const lines = recording.gaps.flatMap(({ from, to }, index) => {
+    const proposal = proposals[index]
+    return proposal ? [[from, ...proposal.line, to]] : []
+  })
+  return (
+    <div className="modal-backdrop">
+      <div className="modal gpx-review" role="dialog" aria-modal="true" aria-label="Review GPX gaps">
+        <h2>Review GPX gaps</h2>
+        <p>{recording.name}</p>
+        <RoutePreview pieces={recording.outline} repairs={lines} />
+        <p className="muted">Dashes show proposed repairs. Planning sends the ends of that gap to BRouter.</p>
+        <ol>
+          {recording.gaps.map((gap, index) => (
+            <li key={index}>
+              <span>
+                {fmtDist(gap.distance, settings.units, 2)} gap · {fmtTime(gap.seconds)}
+              </span>{' '}
+              {proposals[index] ? (
+                <button disabled={busy || saving} onClick={() => setProposals((current) => ({ ...current, [index]: undefined }))}>
+                  Undo repair
+                </button>
+              ) : (
+                <button disabled={busy || saving} onClick={() => void plan(index)}>
+                  Plan repair
+                </button>
+              )}
+            </li>
+          ))}
+        </ol>
+        {busy && <p role="status">Planning repair…</p>}
+        {error && (
+          <p className="error" role="alert">
+            {error}
+          </p>
+        )}
+        <div className="row">
+          <button autoFocus disabled={saving} onClick={onClose}>
+            Cancel import
+          </button>
+          <button className="primary" disabled={busy || saving || recording.gaps.some((_, index) => !proposals[index])} onClick={() => void save()}>
+            Import repaired route
+          </button>
+        </div>
+      </div>
+    </div>
   )
 }
 
@@ -41,6 +139,9 @@ export function Home({ onRide }: { onRide: (request: RideRequest) => void }): Re
   /** Connected services whose rides can be imported as routes. */
   const [sources, setSources] = useState<ConnectorEntry[]>([])
   const [importing, setImporting] = useState<ConnectorEntry | null>(null)
+  const [reviews, setReviews] = useState<RecordingReview[]>([])
+  const [reviewNumber, setReviewNumber] = useState(0)
+  const [reading, setReading] = useState(false)
   useEffect(() => void api.routes.demoMeta().then(setDemo), [])
   useEffect(() => void api.routes.tracksMeta().then(setTracks), [])
   useEffect(() => void api.connectors.list().then((all) => setSources(all.filter((c) => c.importsRoutes && c.listsRides && c.status.connected))), [])
@@ -48,6 +149,16 @@ export function Home({ onRide }: { onRide: (request: RideRequest) => void }): Re
   const add = (added: RouteMeta[], problems: string[]): void => {
     if (added.length) saveRoutes([...added, ...(routes ?? [])])
     setError(problems.join(' · '))
+  }
+
+  const handleImport = (result: RouteImportResult): void => {
+    add(result.added, result.problems)
+    setReviews(result.reviews)
+  }
+
+  const nextReview = (): void => {
+    setReviews((pending) => pending.slice(1))
+    setReviewNumber((n) => n + 1)
   }
 
   const remove = (route: RouteMeta): void => {
@@ -64,19 +175,24 @@ export function Home({ onRide }: { onRide: (request: RideRequest) => void }): Re
   const onDrop = async (e: React.DragEvent): Promise<void> => {
     e.preventDefault()
     setDragging(false)
+    if (reading || reviews.length || !routes) return
     const files = [...e.dataTransfer.files].filter((f) => /\.gpx$/i.test(f.name))
     if (!files.length) return setError('Drop .gpx files to import them.')
-    const added: RouteMeta[] = []
-    const problems: string[] = []
+    setReading(true)
+    const batch: RouteImportResult = { added: [], problems: [], reviews: [] }
     for (const f of files) {
       const name = f.name.replace(/\.gpx$/i, '')
       try {
-        added.push(await api.routes.importText(name, await f.text()))
+        const result = await api.routes.reviewText(name, await f.text())
+        batch.added.push(...result.added)
+        batch.problems.push(...result.problems)
+        batch.reviews.push(...result.reviews)
       } catch (err) {
-        problems.push(`${name}: ${errorText(err)}`)
+        batch.problems.push(`${name}: ${errorText(err)}`)
       }
     }
-    add(added, problems)
+    handleImport(batch)
+    setReading(false)
   }
 
   const card = (r: RouteMeta, builtIn: boolean): React.JSX.Element => (
@@ -136,12 +252,14 @@ export function Home({ onRide }: { onRide: (request: RideRequest) => void }): Re
           ))}
           <button
             className="primary"
-            onClick={() =>
-              void api.routes.importDialog().then(
-                (r) => add(r.added, r.problems),
-                (err) => setError(errorText(err))
-              )
-            }
+            disabled={reading || reviews.length > 0 || !routes}
+            onClick={() => {
+              setReading(true)
+              void api.routes
+                .importDialog()
+                .then(handleImport, (err) => setError(errorText(err)))
+                .finally(() => setReading(false))
+            }}
           >
             Import GPX…
           </button>
@@ -184,6 +302,17 @@ export function Home({ onRide }: { onRide: (request: RideRequest) => void }): Re
             <button onClick={() => setJoining(false)}>Cancel</button>
           </div>
         </div>
+      )}
+      {reviews[0] && (
+        <ReviewGpx
+          key={reviewNumber}
+          recording={reviews[0]}
+          onAdded={(route) => {
+            add([route], [])
+            nextReview()
+          }}
+          onClose={nextReview}
+        />
       )}
       {importing && <RemoteImport connector={importing} onAdded={(route) => add([route], [])} onClose={() => setImporting(null)} />}
       {setup && <RideSetup route={setup.route} room={setup.room} onCancel={() => setSetup(null)} onStart={(r) => (setSetup(null), onRide(r))} />}

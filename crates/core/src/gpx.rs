@@ -69,26 +69,32 @@ pub fn haversine(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     2.0 * EARTH_R * a.sqrt().min(1.0).asin()
 }
 
-/// Extracts track points (falling back to route points) and the route name from GPX text.
-pub fn parse_gpx(text: &str) -> Result<(String, Vec<RawPoint>), String> {
+mod recording;
+pub use recording::{inspect_recording, RecordingGap};
+
+fn read_gpx_doc(text: &str) -> Result<roxmltree::Document<'_>, String> {
     let text = text.trim_start_matches('\u{feff}');
     let opts = roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() };
-    let doc = roxmltree::Document::parse_with_options(text, opts).map_err(|e| format!("This is not a valid GPX file ({e})."))?;
+    roxmltree::Document::parse_with_options(text, opts).map_err(|e| format!("This is not a valid GPX file ({e})."))
+}
 
-    let collect = |tag: &str| -> Vec<RawPoint> {
-        doc.descendants()
-            .filter(|n| n.is_element() && n.tag_name().name() == tag)
-            .filter_map(|n| {
-                let lat: f64 = n.attribute("lat")?.trim().parse().ok()?;
-                let lon: f64 = n.attribute("lon")?.trim().parse().ok()?;
-                if !lat.is_finite() || !lon.is_finite() || lat.abs() > 90.0 || lon.abs() > 180.0 {
-                    return None;
-                }
-                let ele = n.children().find(|c| c.is_element() && c.tag_name().name() == "ele").and_then(|c| c.text()).and_then(|t| t.trim().parse::<f64>().ok()).filter(|e| e.is_finite());
-                Some(RawPoint { lat, lon, ele })
-            })
-            .collect()
-    };
+fn read_point(n: roxmltree::Node<'_, '_>) -> Option<RawPoint> {
+    let lat: f64 = n.attribute("lat")?.trim().parse().ok()?;
+    let lon: f64 = n.attribute("lon")?.trim().parse().ok()?;
+    if !lat.is_finite() || !lon.is_finite() || lat.abs() > 90.0 || lon.abs() > 180.0 {
+        return None;
+    }
+    let ele = n.children().find(|c| c.has_tag_name("ele")).and_then(|c| c.text()).and_then(|t| t.trim().parse::<f64>().ok()).filter(|e| e.is_finite());
+    Some(RawPoint { lat, lon, ele })
+}
+
+/// Extracts track points (falling back to route points) and the route name from GPX text.
+pub fn parse_gpx(text: &str) -> Result<(String, Vec<RawPoint>), String> {
+    parse_gpx_document(&read_gpx_doc(text)?)
+}
+
+fn parse_gpx_document(doc: &roxmltree::Document<'_>) -> Result<(String, Vec<RawPoint>), String> {
+    let collect = |tag: &str| -> Vec<RawPoint> { doc.descendants().filter(|n| n.is_element() && n.tag_name().name() == tag).filter_map(read_point).collect() };
     let mut points = collect("trkpt");
     if points.len() < 2 {
         points = collect("rtept");

@@ -23,6 +23,7 @@ import type {
   RideState,
   RideSummary,
   RouteDirection,
+  RouteImportResult,
   RouteList,
   RouteMeta,
   Segment,
@@ -44,7 +45,9 @@ export const api = {
     del: (name: string) => invoke<void>('kv_del', { name })
   },
   routes: {
-    importDialog: () => invoke<{ added: RouteMeta[]; problems: string[] }>('routes_import_dialog'),
+    importDialog: () => invoke<RouteImportResult>('routes_import_dialog'),
+    reviewText: (name: string, text: string) => invoke<RouteImportResult>('routes_review_text', { name, text }),
+    saveRepaired: (name: string, text: string, repairs: string[]) => invoke<RouteMeta>('routes_save_repaired_gpx', { name, text, repairs }),
     importText: (name: string, text: string) => invoke<RouteMeta>('routes_import_text', { name, text }),
     importRemote: (id: string, rideId: string, name: string) => invoke<RouteMeta>('route_import_connector', { id, rideId, name }),
     demoMeta: () => invoke<RouteMeta>('demo_meta'),
