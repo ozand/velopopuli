@@ -357,12 +357,28 @@ impl Ground<'_> {
         if (self.route)(midpoint).is_some_and(|kerb| kerb.d < kerb.half + 0.3) {
             return;
         }
-        let outward = [midpoint.0 - (strip.a.0 + strip.b.0) * 0.5, 0.0, midpoint.1 - (strip.a.1 + strip.b.1) * 0.5];
-        let low_a = [a[0], ground_a.min(a[1]), a[2]];
-        let low_b = [b[0], ground_b.min(b[1]), b[2]];
+        // A low kerb meets a graded verge. At each end follow the actual
+        // mitre outward so successive pieces share the same toe on a bend.
+        let (start, end) = if left { (left_a, left_b) } else { (right_a, right_b) };
+        let toe = |p: [f64; 3], ground: f64| {
+            let width = ((p[1] - ground - 0.08) * 2.0).clamp(0.0, 3.0);
+            let t = ((p[0] - start.0).hypot(p[2] - start.1) / (end.0 - start.0).hypot(end.1 - start.1).max(1e-6)).clamp(0.0, 1.0);
+            let centre = (strip.a.0 + (strip.b.0 - strip.a.0) * t, strip.a.1 + (strip.b.1 - strip.a.1) * t);
+            let scale = width / (p[0] - centre.0).hypot(p[2] - centre.1).max(1e-6);
+            let (x, z) = (p[0] + (p[0] - centre.0) * scale, p[2] + (p[2] - centre.1) * scale);
+            if width <= 0.0 || (self.covered_edge)(strip, (x, z)) {
+                return [p[0], ground.min(p[1]), p[2]];
+            }
+            let y = super::on_mesh(self.h, self.pad, (x - self.x0) / self.cell + self.m as f64, (z - self.z0) / self.cell + self.m as f64);
+            [x, (y - 0.08).min(p[1] - 0.08), z]
+        };
+        let low_a = toe(a, ground_a);
+        let low_b = toe(b, ground_b);
+        let outward = [midpoint.0 - (strip.a.0 + strip.b.0) * 0.5, 1.0, midpoint.1 - (strip.a.1 + strip.b.1) * 0.5];
+        let colour = if low_a[0] != a[0] || low_a[2] != a[2] || low_b[0] != b[0] || low_b[2] != b[2] { [0.15, 0.23, 0.05] } else { ROADBED };
         let uv = [[BLANK as f32, 0.0]; 3];
-        mesh.triangle([a, b, low_a], outward, [ROADBED; 3], uv);
-        mesh.triangle([b, low_b, low_a], outward, [ROADBED; 3], uv);
+        mesh.triangle([a, b, low_a], outward, [colour; 3], uv);
+        mesh.triangle([b, low_b, low_a], outward, [colour; 3], uv);
     }
 
     /// Lays a convex piece of road, cut along the terrain's triangles.
@@ -509,10 +525,11 @@ mod tests {
                 assert!((normal[2] + 0.025).abs() < 1e-4);
             } else {
                 support += 1;
-                assert!((point[0] - 9.0).abs() < 1e-4, "skirt crossed a hidden edge: {point:?}");
+                assert!((9.0..=12.0).contains(&point[0]), "verge crossed a hidden edge: {point:?}");
             }
         }
         assert!(paved > 0 && support > 0);
+        assert!(mesh.positions.chunks_exact(3).any(|p| p[0] > 11.9 && p[1] < 98.1));
 
         // A footway crossing the same street is clipped up to both kerbs,
         // including its vertical support. Only marked crossings add paint.
