@@ -121,8 +121,8 @@ impl World {
         self.strips_at(at).filter(|s| matches!(s.kind, RoadKind::Main | RoadKind::Major | RoadKind::Minor | RoadKind::Service))
     }
 
-    // A mapped sidewalk often has its own noisy DEM profile. Fit its vertices
-    // to the adjoining street before junctions, terrain and meshes sample them.
+    // The pavement on either arm of a junction may be close to the same
+    // sidewalk. Use the connected street grades, then rebuild path junctions.
     pub(super) fn align_verges(&mut self, scenery: &super::Scenery) {
         use super::InfrastructureKind::{Embankment, RetainingWall};
         let walls: Vec<_> = scenery
@@ -142,34 +142,40 @@ impl World {
                 if k == i && i > 0 {
                     continue;
                 }
-                let (ux, uz) = heading(path);
-                let mut best = None;
-                let mut score = f64::INFINITY;
+                let original = self.road_profiles[line][k];
+                let mut low = f64::NEG_INFINITY;
+                let mut high = f64::INFINITY;
                 for street in self.streets_at(at) {
                     let foot = nearest_on_segment(at, street.a, street.b);
                     let edge = (at.0 - foot.0).hypot(at.1 - foot.1) - street.half;
-                    if edge > 9.0 {
+                    if edge >= 18.0 {
                         continue;
                     }
+                    // Beyond a segment end, only a real junction can supply
+                    // the grade. Do not extend an approach along a parallel road.
                     let (dx, dz) = heading(street);
-                    let alignment = (dx * ux + dz * uz).abs();
-                    // A crossing follows the pavement only at the mouth. A
-                    // parallel sidewalk shares the grade across its grass strip.
-                    let reach = if alignment > 0.8 { 4.0 } else { 1.5 };
-                    let rank = edge.max(0.) + (1. - alignment) * 2.;
-                    if rank >= score {
+                    if ((at.0 - foot.0) * dx + (at.1 - foot.1) * dz).abs() > 1.0 {
                         continue;
                     }
-                    let Some(y) = self.unjoined_pavement_level(street, foot) else { continue };
-                    let delta = y - PAVEMENT_LIFT - self.road_profiles[line][k];
+                    let Some(y) = self.road_top(street, foot) else { continue };
+                    let delta = y - PAVEMENT_LIFT - original;
                     if delta.abs() >= 3.0 || walls.iter().any(|&(a, b)| super::scenery::crossing(at, foot, a, b).is_some()) {
                         continue;
                     }
-                    let weight = (1. - smoothstep(reach, reach + 5., edge)) * (1. - smoothstep(2., 3., delta.abs()));
-                    score = rank;
-                    best = Some(delta * weight);
+                    // A corner can be close to two streets. Keep the path
+                    // within a gentle crossfall of each, easing back to its
+                    // independent grade beyond the grass strip.
+                    let weight = (1. - smoothstep(6., 18., edge)) * (1. - smoothstep(2.5, 3., delta.abs()));
+                    let allowance = (edge - 4.).max(0.) * 0.045;
+                    if delta < -allowance {
+                        high = high.min((delta + allowance) * weight);
+                    } else if delta > allowance {
+                        low = low.max((delta - allowance) * weight);
+                    }
                 }
-                if let Some(adjustment) = best {
+                // Do not build a mound at the foot of a rising branch.
+                let adjustment = 0.0_f64.max(low).min(high);
+                if adjustment != 0. {
                     anchors.push((line, k, adjustment));
                 }
             }
@@ -604,6 +610,25 @@ mod tests {
                 assert!((v[1] as f64 - 100. - 0.03 * v[0] as f64 - PAVEMENT_LIFT + super::super::height::SHOULDER_DROP).abs() < 0.03);
             }
         }
+    }
+
+    #[test]
+    fn path_turning_across_a_rising_branch_has_no_single_vertex_mound() {
+        let r = route(&[(-60., 0.), (60., 0.)]);
+        let sc = Scenery {
+            roads: vec![way(RoadKind::Main, &[(-100., 0.), (100., 0.)]), way(RoadKind::Minor, &[(0., -50.), (0., 80.)]), way(RoadKind::Footway, &[(-60., 6.), (-8., 6.), (-6., 8.), (-6., 50.)])],
+            ..Default::default()
+        };
+        let mut world = World::with_map_course(r.clone(), None, 0., Some(&sc), &[], true);
+        for s in &world.scene.road_strips {
+            if let Some((id, _)) = s.profile_segment {
+                world.road_profiles[id].fill(if s.kind == RoadKind::Main { 100. } else { 101.6 });
+            }
+        }
+        world.align_verges(&sc);
+        let [lat, lon] = point(-6., 8.);
+        let y = world.profiled_pavement_at(r.to_local(lat, lon)).unwrap();
+        assert!((y - 100.05).abs() < 0.12, "corner height {y}");
     }
 
     #[test]

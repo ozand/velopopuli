@@ -246,6 +246,9 @@ impl World {
             venue: None,
         };
         if road_ride {
+            // First get the street grades. Where paths meet one another the
+            // final junctions must use the adjusted path heights instead.
+            world.junctions = world.find_junctions(junction_points.iter().copied());
             world.align_verges(scenery);
         }
         world.junctions = world.find_junctions(junction_points);
@@ -825,7 +828,14 @@ impl World {
             // Over a tunnel the mesh is the floor of its trench; the trees belong on the land above.
             let (ty, d) = if corners.iter().any(|&c| trench[c]) { self.field.surface(tx, tz) } else { (on_mesh(&h, pad, fx, fz), on_mesh(&near, pad, fx, fz)) };
             let drop = corners.iter().map(|&c| h[c]).fold(f64::MIN, f64::max) - corners.iter().map(|&c| h[c]).fold(f64::MAX, f64::min);
-            ((surveyed || (d >= 9.0 && ty <= self.tree_line)) && (drop <= 8.0 || corners.iter().any(|&c| trench[c])) && !self.buildings.covers(tx, tz) && !self.on_grounds(tx, tz)).then_some(ty)
+            // The broad off-road exclusion for procedural scatter otherwise
+            // clears a nine-metre strip on both sides of a two-metre park path.
+            let clear = d >= 9.0
+                || (self.road_ride
+                    && d >= 3.5
+                    && (scene.forest.at(tx, tz) || scene.grass.at(tx, tz))
+                    && scene.beside_route(&self.route, (tx, tz)).is_some_and(|k| k.d > k.half + 2.0 && (k.half <= 1.8 || scene.grass.at(tx, tz))));
+            ((surveyed || (clear && ty <= self.tree_line)) && (drop <= 8.0 || corners.iter().any(|&c| trench[c])) && !self.buildings.covers(tx, tz) && !self.on_grounds(tx, tz)).then_some(ty)
         };
         let mapped = scene.covers(&self.route, x0 + CHUNK / 2.0, z0 + CHUNK / 2.0);
 

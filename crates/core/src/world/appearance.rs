@@ -311,7 +311,7 @@ impl Roof {
         // Each pair gives a fraction of the run and its fraction of the rise.
         let profile: &[(f64, f64)] = match shape {
             // Quarter ellipse sampled at 22.5 degree intervals, from eave to ridge.
-            Shape::Round => &[(0., 0.), (0.07612, 0.38268), (0.29289, 0.70711), (0.61732, 0.92388), (1., 1.)],
+            Shape::Round => &[(0., 0.), (0.07612, 0.38268), (1. - std::f64::consts::FRAC_1_SQRT_2, std::f64::consts::FRAC_1_SQRT_2), (0.61732, 0.92388), (1., 1.)],
             Shape::Gambrel | Shape::Mansard => &[(0., 0.), (0.3, 0.7), (1., 1.)],
             _ => &[],
         };
