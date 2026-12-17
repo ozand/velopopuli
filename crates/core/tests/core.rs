@@ -1849,6 +1849,30 @@ mod scenery {
     }
 
     #[test]
+    fn nearby_asphalt_stays_continuous_across_a_water_polygon() {
+        let route = Arc::new(build_route("nearby paved crossings", &straight(3000.0, |_| Some(100.0))).unwrap());
+        let main = |x, from, to| Road { kind: RoadKind::Main, oneway: false, line: geo(&route, &[(x, from), (x, to)]) };
+        let scenery = Scenery {
+            areas: vec![Area { kind: AreaKind::Water, rings: vec![geo(&route, &[(60.0, 970.0), (215.0, 970.0), (215.0, 1120.0), (60.0, 1120.0)])] }],
+            roads: vec![main(103.0, 850.0, 1240.0), main(177.0, 850.0, 955.0), main(177.0, 1135.0, 1240.0)],
+            crossings: vec![Crossing { tunnel: false, kind: RoadKind::Main, line: geo(&route, &[(177.0, 955.0), (177.0, 1135.0)]) }],
+            ..Default::default()
+        };
+        let world = World::with_map(route.clone(), Some(level_ground(&route, 100.0)), 0.0, Some(&scenery), &[]);
+        let mesh = world.chunk(0, 1);
+        for along in [1015.0, 1045.0, 1075.0] {
+            let at = |p: &[f32], x: f32, radius: f32| (p[0] - x).abs() < radius && (p[2] - z(along) as f32).abs() < 5.1;
+            let paved: Vec<_> = mesh.roads.positions.chunks(3).filter(|p| at(p, 103.0, 4.0)).collect();
+            assert!(!paved.is_empty(), "missing pavement at {along}");
+            assert!(paved.iter().all(|p| p[1] > 99.9), "pavement drapes below the water at {along}");
+            assert!(!mesh.water.chunks(3).any(|p| at(p, 103.0, 5.0)), "water overlaps the pavement at {along}");
+            assert!(mesh.water.chunks(3).any(|p| at(p, 177.0, 6.0) && p[1] < 100.0), "water under the bridge is missing at {along}");
+        }
+        assert_eq!(world.scene.counts.road_bridges, 1);
+        assert!(world.fords().is_empty());
+    }
+
+    #[test]
     fn mapped_ford_nodes_and_ways_are_used_on_trails() {
         let route = Arc::new(build_route("mapped fords", &straight(3000.0, |_| Some(100.0))).unwrap());
         let locations = geo(&route, &[(0.0, 1000.0), (0.0, 1995.0), (0.0, 2005.0), (0.0, 2500.0)]);

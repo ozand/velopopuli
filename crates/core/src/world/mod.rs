@@ -267,22 +267,37 @@ impl World {
         let mut near = vec![0.0f64; pad * pad];
         let mut open = vec![0.0f64; pad * pad];
         let mut trench = vec![false; pad * pad];
-        // Where water stands (0 to 1: it shallows to nothing against a road), and the level of its surface.
-        let mut lake = vec![0.0f64; pad * pad];
+        // Water depth weight starts at 1 and is reduced near roads or cleared outside the water polygon.
+        let mut lake = vec![1.0f64; pad * pad];
         let mut level = vec![f64::INFINITY; pad * pad];
         // Under a road the ground loses its fine unevenness, or the road would ripple with it.
         let mut roughness = vec![1.0f64; pad * pad];
         for strip in scene.roads_in(cx, cz) {
             let reach = strip.half + scenery::CALM_TO;
+            let paved = watery && !strip.cap && !strip.casing && matches!(strip.kind, RoadKind::Service | RoadKind::Minor | RoadKind::Main | RoadKind::Major);
+            let dry_edge = strip.half + cell * std::f64::consts::SQRT_2;
+            let shore_edge = dry_edge + cell * 0.5;
+            let bounds = if paved { reach.max(shore_edge) } else { reach };
             let span = |a: f64, b: f64, origin: f64| {
-                ((((a.min(b) - reach - origin) / cell).ceil() + m as f64).max(0.0) as usize, ((((a.max(b) + reach - origin) / cell).floor() + m as f64 + 1.0).max(0.0) as usize).min(pad))
+                ((((a.min(b) - bounds - origin) / cell).ceil() + m as f64).max(0.0) as usize, ((((a.max(b) + bounds - origin) / cell).floor() + m as f64 + 1.0).max(0.0) as usize).min(pad))
             };
             let ((i0, i1), (j0, j1)) = (span(strip.a.0, strip.b.0, x0), span(strip.a.1, strip.b.1, z0));
+            let (dx, dz) = (strip.b.0 - strip.a.0, strip.b.1 - strip.a.1);
+            let length_sq = dx * dx + dz * dz;
             for j in j0..j1 {
                 for i in i0..i1 {
-                    let d = scenery::to_segment((x0 + (i as f64 - m as f64) * cell, z0 + (j as f64 - m as f64) * cell), strip.a, strip.b);
+                    let at = (x0 + (i as f64 - m as f64) * cell, z0 + (j as f64 - m as f64) * cell);
+                    let d = scenery::to_segment(at, strip.a, strip.b);
                     let k = j * pad + i;
                     roughness[k] = roughness[k].min(smoothstep(strip.half + scenery::CALM_FROM, reach, d));
+                    if paved {
+                        // Keep every terrain triangle under the carriageway dry. Stop at the
+                        // mapped segment ends so the approaches do not cover a bridge's span.
+                        let along = (at.0 - strip.a.0) * dx + (at.1 - strip.a.1) * dz;
+                        if (0.0..=length_sq).contains(&along) {
+                            lake[k] = lake[k].min(smoothstep(dry_edge, shore_edge, d));
+                        }
+                    }
                 }
             }
         }
@@ -300,8 +315,10 @@ impl World {
                 trench[k] = p.trench;
                 // A road that crosses water without a mapped bridge stays on a causeway.
                 if mapped_water && !p.trench {
-                    lake[k] = smoothstep(4.0, 12.0, p.open);
+                    lake[k] = lake[k].min(smoothstep(4.0, 12.0, p.open));
                     level[k] = p.surface - WATER_DROP;
+                } else {
+                    lake[k] = 0.0;
                 }
             }
         }
