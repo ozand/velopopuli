@@ -839,7 +839,8 @@ textarea {
   gap: 8px;
 }
 .gap,
-.standings {
+.standings,
+.ride-coordinates {
   background: rgba(20, 24, 18, 0.72);
   -webkit-backdrop-filter: blur(6px);
   backdrop-filter: blur(6px);
@@ -888,6 +889,40 @@ textarea {
 }
 .standings .me {
   font-weight: 700;
+}
+.ride-coordinates {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  text-shadow: none;
+}
+.ride-coordinates input {
+  border: 0;
+  background: transparent;
+  padding: 4px;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  user-select: text;
+}
+.ride-coordinates button {
+  min-width: 62px;
+  min-height: 28px;
+  padding: 3px 6px;
+  font-size: 12px;
+}
+.ride-coordinates :focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.ride-coordinates-status {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
 }
 .minimap {
   height: 190px;

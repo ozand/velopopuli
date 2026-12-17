@@ -276,6 +276,8 @@ pub(super) struct RoadStrip {
     pub oneway: bool,
     /// Number of lanes used to draw interior separators.
     pub lanes: Option<u8>,
+    /// Connected ground road and segment used for the longitudinal profile.
+    pub profile_segment: Option<(usize, usize)>,
     /// The white that shows along each edge of a main road. A main road is drawn twice: first
     /// this, full width, then its tarmac a little narrower on top. Where main roads merge or
     /// cross, the tarmac of each covers the other's edge, so lines run only round the outside.
@@ -357,6 +359,7 @@ pub struct Scene {
     pub(super) water: Mask,
     pub(super) strips: HashMap<(i32, i32), Vec<Strip>>,
     road_strips: Vec<RoadStrip>,
+    pub(super) profile_lines: Vec<Vec<(f64, f64)>>,
     /// Per chunk, the road strips that reach into it, in painting order.
     road_index: HashMap<(i32, i32), Vec<u32>>,
     /// Route samples on a fine grid, for finding where other roads meet the route.
@@ -563,7 +566,7 @@ fn classified_structures(route: &Route, scenery: &Scenery) -> (Vec<u8>, Vec<Opti
 }
 
 /// A line with extra points put in so that none are more than `spacing` apart.
-fn resample(line: &[(f64, f64)], spacing: f64) -> Vec<(f64, f64)> {
+pub(super) fn resample(line: &[(f64, f64)], spacing: f64) -> Vec<(f64, f64)> {
     let mut points: Vec<(f64, f64)> = Vec::new();
     for w in line.windows(2) {
         let steps = ((w[1].0 - w[0].0).hypot(w[1].1 - w[0].1) / spacing).ceil().max(1.0) as usize;
@@ -1042,7 +1045,9 @@ fn route_road(route: &Route, beside: &Beside, kinds: &[Option<RoadKind>], mapped
                     widths[i] = w;
                 }
                 let street = way.street.filter(|_| road_ride && trail.is_none());
-                explicit_markings[i] = street.and_then(|s| s.markings);
+                // One divider separates two mapped lanes even if both carry traffic in the same direction.
+                // An explicit no-markings tag is represented as one paint lane and keeps its unmarked surface.
+                explicit_markings[i] = street.and_then(|s| if s.adjacent_lanes == Some(2) && !s.two_way_two_lane { Some(true) } else { s.markings });
                 marked[i] = highway_marked(&way.highway);
                 trails[i] = trail;
                 path_width[i] = trail.is_some() || matches!(way.highway.as_str(), "cycleway" | "footway" | "path" | "bridleway" | "track" | "steps");
@@ -1319,6 +1324,13 @@ impl Scene {
             return;
         }
         let n = points.len();
+        let profile_line = if self.road_ride && !matches!(kind, RoadKind::Steps) {
+            let index = self.profile_lines.len();
+            self.profile_lines.push(points.to_vec());
+            Some(index)
+        } else {
+            None
+        };
         // On a loop the last point is the first again.
         let closed = road.closed && n > 3;
         let unit = |a: (f64, f64), b: (f64, f64)| {
@@ -1382,7 +1394,24 @@ impl Scene {
             for (offset, half, steel, casing) in ribbons {
                 let at = |p: (f64, f64), n: (f64, f64), across: f64| (p.0 + n.0 * (offset + across), p.1 + n.1 * (offset + across));
                 let corners = [at(a, na, -half[0]), at(a, na, half[0]), at(b, nb, half[1]), at(b, nb, -half[1])];
-                self.add_strip(beside, RoadStrip { a, b, corners, along: ends, half: offset.abs() + half[0].max(half[1]), kind, steel, joins: false, oneway: road.oneway, casing, cap: false, lanes });
+                self.add_strip(
+                    beside,
+                    RoadStrip {
+                        a,
+                        b,
+                        corners,
+                        along: ends,
+                        half: offset.abs() + half[0].max(half[1]),
+                        kind,
+                        steel,
+                        joins: false,
+                        oneway: road.oneway,
+                        casing,
+                        cap: false,
+                        lanes,
+                        profile_segment: profile_line.map(|line| (line, i)),
+                    },
+                );
             }
             // A bend too sharp to mitre is rounded off with a patch.
             let (u, v) = headings(i);
@@ -1394,7 +1423,21 @@ impl Scene {
 
     /// A round patch of a road's surface (and of its edge line, if it has one).
     fn add_cap(&mut self, beside: &Beside, at: (f64, f64), kind: RoadKind, half: f64, edged: bool) {
-        let cap = |half: f64, casing: bool| RoadStrip { a: at, b: at, corners: [at; 4], along: (0.0, 0.0), half, kind, steel: false, joins: false, oneway: true, casing, cap: true, lanes: None };
+        let cap = |half: f64, casing: bool| RoadStrip {
+            a: at,
+            b: at,
+            corners: [at; 4],
+            along: (0.0, 0.0),
+            half,
+            kind,
+            steel: false,
+            joins: false,
+            oneway: true,
+            casing,
+            cap: true,
+            lanes: None,
+            profile_segment: None,
+        };
         if edged {
             self.add_strip(beside, cap(half, true));
             self.add_strip(beside, cap(half - EDGE_LINE, false));

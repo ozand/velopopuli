@@ -13,3 +13,4 @@
 | [ADR-009](ADR-009-shortbread-water-layers.md) Decode signed waterline layers in Shortbread | Proposed |
 | [ADR-010](ADR-010-desktop-stdio-mcp.md) Serve workout MCP over desktop stdio | Proposed |
 | [ADR-011](ADR-011-nearby-carriageway-detail.md) Apply OSM carriageway detail to nearby road strips | Proposed |
+| [ADR-012](ADR-012-road-corridor-profiles.md) Use corridor profiles for roads on the terrain | Proposed |

@@ -1098,9 +1098,10 @@ mod buildings {
             .collect();
         let pick = |v: &[f32], w: usize| near.iter().flat_map(|&t| v[t * 3 * w..(t + 1) * 3 * w].to_vec()).collect::<Vec<f32>>();
         let mesh = velopopuli_core::world::TriMesh { positions: pick(&all.positions, 3), normals: pick(&all.normals, 3), colors: pick(&all.colors, 3), uvs: pick(&all.uvs, 2) };
-        // House: 4 walls × 2 triangles, a pitched roof of 4 and 2 gable ends. Barn: 6 walls × 2,
-        // plus its L-shaped flat roof in 3 or 4 triangles depending on how it is cut up.
-        assert!([29 * 9, 30 * 9].contains(&mesh.positions.len()), "{} floats", mesh.positions.len());
+        // The walls and roofs take 29 or 30 triangles. Each of the ten walls can add
+        // two triangles where the solid foundation splits off from the windowed facade.
+        let triangles = mesh.positions.len() / 9;
+        assert!((29..=50).contains(&triangles), "{triangles} triangles");
         assert_eq!(mesh.normals.len(), mesh.positions.len());
         assert_eq!(mesh.colors.len(), mesh.positions.len());
         assert_eq!(mesh.uvs.len(), mesh.positions.len() / 3 * 2);
@@ -1135,7 +1136,7 @@ mod buildings {
         }
         // Only the barn has a flat roof (300 m²); the house's is pitched.
         assert!(close(flat_roof_area, 300.0, 0.5), "flat roof area {flat_roof_area}");
-        // All 20 wall triangles of the two buildings, plus the house's two gable ends.
+        // The ten walls still face out when split into foundation and facade panels.
         assert!(walls_facing_out >= 21, "{walls_facing_out} wall faces point outward");
 
         // Eaves sit the building's height above the average ground at its corners

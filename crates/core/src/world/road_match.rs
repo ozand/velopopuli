@@ -4,7 +4,8 @@ use std::collections::HashMap;
 
 use crate::gpx::{build_route_with_step, RawPoint, Route};
 
-use super::scenery::{nearest_on_segment, Scenery};
+use super::scenery::{nearest_on_segment, resample, RoadKind, Scenery};
+use super::BicycleAccess;
 
 type Point = (f64, f64);
 
@@ -85,13 +86,49 @@ fn transition(from: Option<Candidate>, to: Option<Candidate>, step: f64) -> f64 
     }
 }
 
+/// Shortbread draws a busway as a minor road without retaining its highway type.
+/// Identify those vectors from the detailed OSM geometry, where bicycle access is known.
+fn restricted_busways(route: &Route, scenery: &Scenery) -> HashMap<(i32, i32), Vec<[Point; 2]>> {
+    let mut index: HashMap<(i32, i32), Vec<[Point; 2]>> = HashMap::new();
+    for way in scenery.ways.iter().filter(|w| w.highway == "busway" && !matches!(w.bicycle, Some(BicycleAccess::Allowed | BicycleAccess::Limited))) {
+        let local: Vec<_> = way.line.iter().map(|p| route.to_local(p[0], p[1])).collect();
+        for pair in resample(&local, REACH).windows(2) {
+            let [a, b] = [pair[0], pair[1]];
+            let middle = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
+            index.entry(cell(middle)).or_default().push([a, b]);
+        }
+    }
+    index
+}
+
+fn on_restricted_busway(index: &HashMap<(i32, i32), Vec<[Point; 2]>>, ends: [Point; 2], middle: Point) -> bool {
+    let (cx, cz) = cell(middle);
+    let [a, b] = ends;
+    let (dx, dz) = (b.0 - a.0, b.1 - a.1);
+    (cx - 1..=cx + 1).any(|x| {
+        (cz - 1..=cz + 1).any(|z| {
+            index.get(&(x, z)).is_some_and(|pieces| {
+                pieces.iter().any(|&[u, v]| {
+                    let (vx, vz) = (v.0 - u.0, v.1 - u.1);
+                    let span = vx.hypot(vz);
+                    span > 0.01 && (dx * vx + dz * vz).abs() >= 0.95 * dx.hypot(dz) * span && distance(middle, nearest_on_segment(middle, u, v)) <= 0.9
+                })
+            })
+        })
+    })
+}
+
 /// Keeps the GPX wherever there is no supported way. None means the input route can be reused.
 pub fn match_road(route: &Route, scenery: &Scenery) -> Option<(Route, Vec<bool>)> {
     let point = |i| (route.x[i], route.z[i]);
     let mut index: HashMap<(i32, i32), Vec<Segment>> = HashMap::new();
-    let roads = scenery.roads.iter().filter(|r| !r.kind.is_rail()).map(|r| (&r.line, r.oneway, r.bicycle.map_or(0.0, super::BicycleAccess::match_penalty), false));
-    let crossings = scenery.crossings.iter().filter(|r| !r.kind.is_rail()).map(|r| (&r.line, false, 0.0, true));
-    for (way, (line, oneway, access_penalty, structure)) in roads.chain(crossings).enumerate() {
+    let busways = restricted_busways(route, scenery);
+    let roads = scenery.roads.iter().filter(|r| !r.kind.is_rail()).map(|r| {
+        let check_busway = r.kind == RoadKind::Minor && !matches!(r.bicycle, Some(BicycleAccess::Allowed | BicycleAccess::Limited));
+        (&r.line, r.oneway, r.bicycle.map_or(0.0, BicycleAccess::match_penalty), false, check_busway)
+    });
+    let crossings = scenery.crossings.iter().filter(|r| !r.kind.is_rail()).map(|r| (&r.line, false, 0.0, true, false));
+    for (way, (line, oneway, access_penalty, structure, check_busway)) in roads.chain(crossings).enumerate() {
         let local: Vec<_> = line.iter().map(|p| route.to_local(p[0], p[1])).collect();
         let loop_length = local.first().zip(local.last()).filter(|&(a, b)| distance(*a, *b) < 1.0).map(|_| local.windows(2).map(|pair| distance(pair[0], pair[1])).sum());
         let mut chainage = 0.0;
@@ -109,6 +146,9 @@ pub fn match_road(route: &Route, scenery: &Scenery) -> Option<(Route, Vec<bool>)
             for i in 0..pieces {
                 let ends = [at(i), at(i + 1)];
                 let middle = ((ends[0].0 + ends[1].0) / 2.0, (ends[0].1 + ends[1].1) / 2.0);
+                if check_busway && on_restricted_busway(&busways, ends, middle) {
+                    continue;
+                }
                 index.entry(cell(middle)).or_default().push(Segment { way, ends, nodes, oneway, access_penalty, chainage: chainage + distance(nodes[0], ends[0]), loop_length, structure });
             }
             chainage += length;
@@ -226,6 +266,54 @@ mod tests {
 
     fn road(line: &[(f64, f64)]) -> Road {
         Road { kind: RoadKind::Main, oneway: false, bicycle: None, line: line.iter().map(|&(x, z)| point(x, z)).collect() }
+    }
+
+    #[test]
+    fn keeps_an_imported_route_off_a_bus_only_centre_carriageway() {
+        let raw = coast(&[(0., 0.), (220., 0.)]);
+        let bus = Road { kind: RoadKind::Minor, ..road(&[(0., 0.), (220., 0.)]) };
+        let east = Road { oneway: true, ..road(&[(0., 4.), (220., 4.)]) };
+        let west = Road { oneway: true, ..road(&[(220., -5.), (0., -5.)]) };
+        let tags = |bicycle| {
+            serde_json::json!({"elements": [{
+                "tags": {"highway": "busway", "lanes": "2", "bicycle": bicycle, "surface": "asphalt"},
+                "geometry": [{"lat":0., "lon":0.}, {"lat":0., "lon":220. / 111_000.}]
+            }]})
+            .to_string()
+        };
+        let ways = crate::world::parse_ways(&tags("no")).unwrap();
+        let scenery = Scenery { roads: vec![bus.clone(), east, west], ways: ways.clone(), ..Default::default() };
+        let (chosen, _) = match_road(&raw, &scenery).unwrap();
+        assert!((chosen.sample_at(100.).lat * -111_000.0 - 4.0).abs() < 0.1);
+
+        let lone_busway = Scenery { roads: vec![bus], ways, ..Default::default() };
+        assert!(match_road(&raw, &lone_busway).is_none());
+        let permitted = Scenery { ways: crate::world::parse_ways(&tags("yes")).unwrap(), ..scenery };
+        let (chosen, _) = match_road(&raw, &permitted).unwrap();
+        assert!(chosen.sample_at(100.).lat.abs() < 1e-7);
+    }
+
+    #[test]
+    fn road_ride_shows_a_divider_between_two_mapped_oneway_lanes_unless_unmarked() {
+        let route = Arc::new(coast(&[(0., 0.), (220., 0.)]));
+        let mapped = |paint| {
+            crate::world::parse_ways(
+                &serde_json::json!({"elements": [{
+                    "tags": {"highway": "secondary", "oneway": "yes", "lanes": "2", "surface": "asphalt", "lane_markings": paint},
+                    "geometry": [{"lat":0., "lon":0.}, {"lat":0., "lon":220. / 111_000.}]
+                }]})
+                .to_string(),
+            )
+            .unwrap()
+        };
+        let road = Road { oneway: true, ..road(&[(0., 0.), (220., 0.)]) };
+        let scenery = Scenery { roads: vec![road], ways: mapped(""), ..Default::default() };
+        let world = World::with_map_course(route.clone(), None, 0.0, Some(&scenery), &[], true);
+        assert!(world.scene.marked[20]);
+        assert!((world.half_width(20) * 2.0 - 7.0).abs() < 0.01);
+        let unmarked = Scenery { ways: mapped("no"), ..scenery };
+        let world = World::with_map_course(route, None, 0.0, Some(&unmarked), &[], true);
+        assert!(!world.scene.marked[20]);
     }
 
     #[test]
