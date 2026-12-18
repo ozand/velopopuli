@@ -38,37 +38,84 @@ impl Providers {
     }
 
     pub(super) async fn request<T>(&mut self, http: &Client, query: &str, parse: impl Fn(&str) -> Result<T, String>) -> Result<(T, String), String> {
+        // Ride queries grant the server 25 seconds. Allow transfer time
+        // without consuming the entire 45-second failover budget.
+        self.request_with_limit(http, query, Duration::from_secs(28), parse).await
+    }
+
+    async fn request_with_limit<T>(&mut self, http: &Client, query: &str, limit: Duration, parse: impl Fn(&str) -> Result<T, String>) -> Result<(T, String), String> {
         if self.0.is_empty() {
             return Err("No valid Overpass endpoint configured.".into());
         }
         let mut error = "The OpenStreetMap servers are busy. Try again later.".to_owned();
         for (i, endpoint) in self.0.iter().enumerate() {
-            if RETRY_AT.lock().unwrap().get(endpoint).is_some_and(|&until| now_ms() < until) {
-                continue;
-            }
-            // Reserve time for failover, but let the final provider use the
-            // remaining caller budget on a slow corridor.
-            let request = http.post(endpoint).form(&[("data", query)]);
-            let request = if i + 1 < self.0.len() { request.timeout(Duration::from_secs(12)) } else { request };
-            let Ok(response) = request.send().await else { continue };
-            let status = response.status();
-            if status != StatusCode::OK {
-                if matches!(status, StatusCode::TOO_MANY_REQUESTS | StatusCode::GATEWAY_TIMEOUT | StatusCode::SERVICE_UNAVAILABLE) {
-                    let after = response.headers().get(reqwest::header::RETRY_AFTER).and_then(|v| v.to_str().ok());
-                    RETRY_AT.lock().unwrap().insert(endpoint.clone(), retry_at(after, now_ms()));
-                } else if status == StatusCode::BAD_REQUEST {
-                    return Err(format!("OpenStreetMap rejected the request ({status})."));
+            // A dispatcher socket error means the query never ran. Another backend
+            // of the same service may be healthy. Never repeat a busy or slow query.
+            let mut retried = false;
+            loop {
+                let log = |result: &str| crate::diag::event("map", format!("Overpass provider {}: {result}", i + 1));
+                if RETRY_AT.lock().unwrap().get(endpoint).is_some_and(|&until| now_ms() < until) {
+                    log("cooldown");
+                    break;
                 }
-                continue;
-            }
-            let Ok(body) = response.text().await else { continue };
-            match parse(&body) {
-                Ok(data) => {
-                    // Stick to the first successful provider for subsequent stretches.
-                    self.0.drain(..i);
-                    return Ok((data, body));
+                let request = http.post(endpoint).form(&[("data", query)]);
+                let request = if i + 1 < self.0.len() { request.timeout(limit) } else { request };
+                let response = match request.send().await {
+                    Ok(response) => response,
+                    Err(e) => {
+                        log(if e.is_timeout() {
+                            "timeout"
+                        } else if e.is_connect() {
+                            "connection failed"
+                        } else {
+                            "transport error"
+                        });
+                        break;
+                    }
+                };
+                let status = response.status();
+                if status != StatusCode::OK {
+                    log(&format!("HTTP {}", status.as_u16()));
+                    if matches!(status, StatusCode::TOO_MANY_REQUESTS | StatusCode::GATEWAY_TIMEOUT | StatusCode::SERVICE_UNAVAILABLE) {
+                        let after = response.headers().get(reqwest::header::RETRY_AFTER).and_then(|v| v.to_str().ok());
+                        RETRY_AT.lock().unwrap().insert(endpoint.clone(), retry_at(after, now_ms()));
+                    } else if status == StatusCode::BAD_REQUEST {
+                        return Err(format!("OpenStreetMap rejected the request ({status})."));
+                    }
+                    break;
                 }
-                Err(reason) => error = reason,
+                let Ok(body) = response.text().await else {
+                    log("incomplete body");
+                    break;
+                };
+                if body.trim_start().starts_with('<') && body.contains("runtime error: open64: 2") && body.contains("Unix_Socket") {
+                    log("dispatcher unavailable");
+                    if retried {
+                        break;
+                    }
+                    retried = true;
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                }
+                match parse(&body) {
+                    Ok(data) => {
+                        // Stick to the first successful provider for subsequent stretches.
+                        log("success");
+                        self.0.rotate_left(i);
+                        return Ok((data, body));
+                    }
+                    Err(reason) => {
+                        log(if body.trim_start().starts_with('<') {
+                            "unexpected HTML"
+                        } else if body.contains("\"remark\"") {
+                            "runtime error"
+                        } else {
+                            "invalid response"
+                        });
+                        error = reason;
+                        break;
+                    }
+                }
             }
         }
         Err(error)
@@ -89,7 +136,7 @@ fn retry_at(value: Option<&str>, now: u64) -> u64 {
 /// Waymarked routes use the same policy as ride preparation.
 pub async fn overpass_first<T>(http: &Client, query: &str, wait: Duration, parse: impl Fn(&str) -> Result<T, String>) -> Result<T, String> {
     let mut providers = Providers::configured();
-    let request = providers.request(http, query, |body| {
+    let request = providers.request_with_limit(http, query, Duration::from_secs(12), |body| {
         // Waymarked route parsers do not check for Overpass runtime errors.
         #[derive(Deserialize)]
         struct Status {
@@ -162,6 +209,30 @@ mod tests {
     use crate::mapdata::parse_overpass;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn dispatcher_failure_can_recover_and_failover_keeps_previous_provider() {
+        let a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut providers = Providers::new(&format!("http://{},http://{}", a.local_addr().unwrap(), b.local_addr().unwrap()));
+        let client = Client::builder().no_proxy().build().unwrap();
+        let ok = r#"{"elements":[]}"#;
+        let unavailable = "<html>runtime error: open64: 2 No such file or directory Unix_Socket::7</html>";
+        let serve = async {
+            reply(&a, "200 OK", unavailable).await;
+            reply(&a, "200 OK", ok).await;
+            reply(&a, "200 OK", "<html>bad gateway</html>").await;
+            reply(&b, "200 OK", ok).await;
+            reply(&b, "503 Busy", "").await;
+            reply(&a, "200 OK", ok).await;
+        };
+        let load = async {
+            for _ in 0..3 {
+                assert_eq!(providers.request(&client, "query", parse_overpass).await.unwrap().1, ok);
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(load, serve) }).await.unwrap();
+    }
 
     #[test]
     fn override_is_exclusive_and_deduplicated() {

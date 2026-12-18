@@ -17,15 +17,15 @@ Map data never fails a ride. Offline, it falls back to what's cached, then to no
 
 Map data is cached per route in the store (see [Data and diagnostics](data-and-diagnostics.md)):
 
-- `buildings-<route id>`: footprints, refreshed after 180 days. Completed 20 km stretches survive a failed request. The next load after one hour retries outstanding stretches, rotating past a failing stretch. Tile outlines fill gaps. Matching uses the extent of the footprint because tile IDs differ from OSM IDs.
+- `buildings-<route id>`: footprints, refreshed after 180 days. Completed 20 km stretches survive a failed request. The next load after five minutes retries outstanding stretches, rotating past a failing stretch. Tile outlines fill gaps. Matching uses the extent of the footprint because tile IDs differ from OSM IDs.
 - `scenery-<route id>`: geometry and street detail, refreshed after 180 days. A cold load retains every decoded tile even when another request fails or the time budget expires. On the next ride the client requests only missing coordinates. A valid empty tile counts as covered. When replacing an older map, it stages the fresh geometry alongside the usable version until all requested tiles arrive. A missing tile can still leave a visible gap on a first visit.
 - Importing the same effective GPX again in the same profile copies compatible local map layers into the new route record. Comparison ignores a leading byte order mark and CRLF versus LF. It does not equate unrelated recordings with the same name or bounds. The two routes can be deleted independently.
 
-Building format 7 and scenery format 9 use road detail version 20 (`WAY_TAGS`). Keep older caches readable offline and change the corresponding version when adding new tags. Both queries keep completed stretches and retry outstanding stretches on the next load after an hour.
+Building format 7 and scenery format 9 use road detail version 20 (`WAY_TAGS`). Keep older caches readable offline and change the corresponding version when adding new tags. Both queries keep completed stretches and retry outstanding stretches on the next load after five minutes.
 
 Open the map status under the ride mini-map to see how many stretches returned a complete reply for each requested layer. One stretch may cover less than 20 km. A complete reply can be empty. A separate count shows how many cached building outlines and parts have a usable height or storey count, before visibility and route clearance checks. Neither measure estimates the completeness of OpenStreetMap itself.
 
-**Map incomplete** gives the actual tile count. Reopen the ride to retry missing tiles. **Map details incomplete** indicates that some Overpass stretches are still missing. These retry after an hour. **Using older map data** indicates a failed refresh with previous data still available. Disabled layers are excluded. [ADR-025](../adr/ADR-025-map-recovery.md) records the fallback policy.
+**Map incomplete** gives the actual tile count. Reopen the ride to retry missing tiles. **Map details incomplete** indicates that some Overpass stretches are still missing. These retry after five minutes. **Using older map data** indicates a failed refresh with previous data still available. Disabled layers are excluded. [ADR-025](../adr/ADR-025-map-recovery.md) records the fallback policy.
 
 In Road Ride, mapped ground pavements clip water while marked fords remain visible. A negative-layer river or stream without a bridge flag is excluded from new Shortbread scenery where it represents underground water.
 
