@@ -26,3 +26,4 @@
 | [ADR-022](ADR-022-village-yards.md) Separate mapped enclosures from residential planting | Accepted |
 | [ADR-023](ADR-023-rural-detail.md) Distinguish inferred rural detail from surveyed features | Accepted |
 | [ADR-024](ADR-024-roadside-detail.md) Use surveyed utility connectivity and local roadside detail | Accepted |
+| [ADR-025](ADR-025-map-recovery.md) Preserve usable map coverage during interrupted loads | Accepted |

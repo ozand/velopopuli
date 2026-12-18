@@ -924,6 +924,16 @@ textarea {
 .trajectory-checks > div:first-of-type {
   align-items: center;
 }
+.map-coverage.map-warning {
+  border-color: var(--warn);
+  max-height: 30vh;
+  overflow-y: auto;
+}
+.map-warning summary {
+  color: var(--warn);
+  font-weight: 700;
+}
+.map-warning p,
 .trajectory-checks p {
   margin: 6px 0 0;
   color: #d7ddce;
