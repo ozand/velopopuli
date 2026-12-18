@@ -413,13 +413,29 @@ pub(super) fn draw(mesh: &mut TriMesh, kind: Boundary, points: &[(f64, f64)], ys
 
 /// Decorative frontages never become survey records or gate posts.
 pub(super) fn draw_front(mesh: &mut TriMesh, points: &[(f64, f64); 3], ys: &[f64; 3], seed: f64) {
+    let height = 1.05 + 0.52 * seed;
     let detail = BoundaryDetail {
         form: Some(if seed < 0.32 { FenceForm::Rail } else { FenceForm::Panel }),
         material: Some(if seed > 0.82 { Material::Metal } else { Material::Wood }),
-        height: Some((1.05 + 0.52 * seed) as f32),
+        height: Some(height as f32),
         ..Default::default()
     };
     draw_detail(mesh, Boundary::Fence, points, ys, (seed * 1_000_000.) as i32, false, detail);
+    // Closed, capped terminal posts give the short section a finished edge.
+    // Stay centred over the reserved run and leave the entrance open.
+    let trim = if detail.material == Some(Material::Metal) { [0.23, 0.28, 0.32] } else { [0.37, 0.24, 0.15] };
+    for i in [0, 2] {
+        let (x, z) = points[i];
+        let top = ys[i] + height + 0.07;
+        super::venue::post(mesh, [x, ys[i] - 0.2, z], height + 0.27, 0.21, trim);
+        super::venue::post(mesh, [x, top, z], 0.07, 0.28, [0.57, 0.53, 0.44]);
+    }
+    if detail.form == Some(FenceForm::Panel) {
+        let rail = |i: usize| [points[i].0, ys[i] + height * 0.93, points[i].1];
+        for i in 0..2 {
+            super::venue::beam(mesh, rail(i), rail(i + 1), 0.13, 0.085, trim);
+        }
+    }
 }
 
 fn draw_detail(mesh: &mut TriMesh, kind: Boundary, points: &[(f64, f64)], ys: &[f64], seed: i32, warm: bool, detail: BoundaryDetail) {

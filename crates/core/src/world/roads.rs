@@ -14,10 +14,14 @@ use super::{CELLS, ROAD_LIFT};
 /// then a depth-only pass hides water behind them.
 const LIFT: f64 = 0.05;
 /// The first texture panel preserves the fallback centre line and blank sample.
-const WAY_PANELS: f64 = 8.0;
+// waysTexture() shares the 8 paint panels and the five route surface
+// textures between WebGL and the native renderer. Surface discriminants
+// address the unmarked panels in precisely the same order as the GPX.
+const PAINT_PANELS: f64 = 8.0;
+const WAY_PANELS: f64 = PAINT_PANELS + super::Surface::ALL.len() as f64;
 const MARKED_SPAN: f64 = 0.375 / WAY_PANELS;
 const BLANK: f64 = 0.9 / WAY_PANELS;
-/// The remaining panels contain equally spaced separators for two through eight lanes.
+/// Leave a margin for filtering across the sides of each texture panel.
 const LANE_PANEL_INSET: f64 = 8.0 / 128.0;
 /// Metres of road per repeat of the texture, which is one dash of centre line and the gap after it.
 const DASH_PERIOD: f64 = 12.0;
@@ -92,8 +96,11 @@ fn cut(polygon: &[Point], inside: impl Fn(&Point) -> f64, out: &mut Vec<Point>) 
 /// separators follow the road through bends and independent terrain chunks.
 fn lane_panel(lanes: Option<u8>) -> Option<(f64, f64)> {
     let count = lanes.filter(|&n| (2..=8).contains(&n))?;
-    let start = f64::from(count - 1);
-    Some(((start + LANE_PANEL_INSET) / WAY_PANELS, (start + 1.0 - LANE_PANEL_INSET) / WAY_PANELS))
+    Some(panel_span(f64::from(count - 1)))
+}
+
+fn panel_span(start: f64) -> (f64, f64) {
+    ((start + LANE_PANEL_INSET) / WAY_PANELS, (start + 1.0 - LANE_PANEL_INSET) / WAY_PANELS)
 }
 
 /// A surface street in this chunk. The outer casing sets the sidewalk cut,
@@ -312,29 +319,37 @@ impl Ground<'_> {
     /// Adds the part of `strip` that lies in this chunk to `mesh`.
     fn lay(&self, mesh: &mut TriMesh, strip: &RoadStrip, streets: &[Street<'_>]) {
         let grade = self.grade(strip);
+        let material = strip.appearance.road_surface.filter(|_| self.road_ride && !strip.steel);
+        let unsealed = matches!(material, Some(super::Surface::Gravel | super::Surface::Dirt));
         let panel = lane_panel(strip.lanes);
-        let marked = (strip.kind.marked() || panel.is_some()) && !strip.casing && !strip.cap;
+        let marked = (strip.kind.marked() || panel.is_some()) && !strip.casing && !strip.cap && !unsealed;
         let surface = if strip.steel {
             STEEL
-        } else if strip.casing && !(self.on_apron)(strip.a) && !(self.on_apron)(strip.b) {
+        } else if strip.casing && !unsealed && !(self.on_apron)(strip.a) && !(self.on_apron)(strip.b) {
             PAINT
-        } else if self.road_ride && strip.kind == super::RoadKind::Service {
-            strip.appearance.service_surface.map_or_else(|| strip.kind.colour(), super::Surface::pavement_colour)
         } else {
-            strip.kind.colour()
+            material.map_or_else(|| strip.kind.colour(), super::Surface::pavement_colour)
         }
         .map(|v| v.powf(2.2) as f32);
-        // A marked road's colour comes from the texture; everything else samples a blank part of it.
+        // Keep painted lanes on paved streets. A compacted or earth road
+        // does not acquire stripes just because its class implies two lanes.
         let (colour, left, right) = if marked {
             let (left, right) = panel.unwrap_or((0.0, MARKED_SPAN));
-            ([1.0; 3], left, right)
+            let gain = match material {
+                Some(super::Surface::Concrete | super::Surface::Cobbles) => std::array::from_fn(|i| surface[i] / (super::RoadKind::Main.colour()[i].powf(2.2) as f32)),
+                _ => [1.; 3],
+            };
+            (gain, left, right)
+        } else if let Some(s) = material.filter(|_| !strip.casing) {
+            let (left, right) = panel_span(PAINT_PANELS + f64::from(s as u8));
+            ([1.; 3], left, right)
         } else {
             (surface, BLANK, BLANK)
         };
         let colour = if strip.steel || strip.casing { colour } else { street_colour(colour, strip.appearance) };
         let c = &strip.corners;
         let between = |a: (f64, f64), b: (f64, f64), t: f64| (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
-        let no_dividers = panel.is_none() && (strip.oneway || strip.lanes == Some(1));
+        let no_dividers = marked && panel.is_none() && (strip.oneway || strip.lanes == Some(1));
         let along = |t: f64| if no_dividers { NO_DASH } else { (strip.along.0 + (strip.along.1 - strip.along.0) * t) / DASH_PERIOD };
         let piece = |start: f64, end: f64| -> [Point; 4] {
             [
@@ -346,10 +361,13 @@ impl Ground<'_> {
             .map(|(p, s, t)| [p.0, p.1, s, t])
         };
         let round = || -> Vec<Point> {
+            // A corner patch has no longitudinal axis. Sample a neutral
+            // interior texel instead of stretching tracks across another arm.
+            let u = left + (right - left) * 0.4;
             (0..CAP_SIDES)
                 .map(|k| {
                     let angle = k as f64 / CAP_SIDES as f64 * std::f64::consts::TAU;
-                    [strip.a.0 + angle.cos() * strip.half, strip.a.1 + angle.sin() * strip.half, BLANK, BLANK]
+                    [strip.a.0 + angle.cos() * strip.half, strip.a.1 + angle.sin() * strip.half, u, 0.4]
                 })
                 .collect()
         };
@@ -399,7 +417,7 @@ impl Ground<'_> {
         if strip.cap {
             let round = round();
             return match joins.then(|| (self.route)(strip.a)).flatten() {
-                Some(kerb) => self.lay_beside(mesh, &round, strip.a, (0.0, 0.0), strip.half, &kerb, surface, grade.as_ref()),
+                Some(kerb) => self.lay_beside(mesh, &round, strip.a, (0.0, 0.0), strip.half, &kerb, colour, grade.as_ref()),
                 None => self.drape(mesh, &round, colour, false, grade.as_ref()),
             };
         }
@@ -621,18 +639,72 @@ mod tests {
         assert!(!plain.positions.is_empty());
         assert_eq!(plain.positions, gravel.positions);
         assert_ne!(plain.colors, gravel.colors);
-        let tint = Surface::Gravel.pavement_colour().map(|c| c.powf(2.2) as f32);
+        let panel = PAINT_PANELS as u8 + Surface::Gravel as u8;
         // The vertical roadbed edge keeps its own material. All upward-facing
         // pavement, including the round patch at the bend, must be gravel.
         let mut corner = false;
-        for ((pos, normal), colour) in gravel.positions.chunks_exact(3).zip(gravel.normals.chunks_exact(3)).zip(gravel.colors.chunks_exact(3)) {
+        for ((pos, normal), uv) in gravel.positions.chunks_exact(3).zip(gravel.normals.chunks_exact(3)).zip(gravel.uvs.chunks_exact(2)) {
             if normal[1] > 0.5 {
                 corner |= pos[0] < 29.9 && pos[2] > 80.1;
-                assert_eq!(colour, tint, "pavement at {pos:?}");
+                assert_eq!((uv[0] * WAY_PANELS as f32) as u8, panel, "pavement at {pos:?}");
             }
         }
         assert!(corner);
         assert!(draw("gravel", false).positions.is_empty());
+    }
+
+    #[test]
+    fn compacted_road_matches_the_ride_and_never_tints_a_parallel_street() {
+        use crate::gpx::{build_route, RawPoint};
+        use crate::world::{parse_ways, Road, RoadKind, Scenery, Surface, World, ROAD_ON_MAP};
+        use serde_json::json;
+        use std::sync::Arc;
+        let points = [45., 45.006].map(|lat| RawPoint { lat, lon: 7., ele: Some(100.) });
+        let route = Arc::new(build_route("material transition", &points).unwrap());
+        let geo = |x, z| {
+            let (lat, lon) = route.to_lat_lon(x, z);
+            [lat, lon]
+        };
+        let way = |a, b, surface| {
+            let geometry = [geo(0., a), geo(0., b)].map(|[lat, lon]| json!({"lat":lat,"lon":lon}));
+            json!({"geometry":geometry,"tags":{"highway":"unclassified","surface":surface}})
+        };
+        let draw = |material| {
+            let ways = parse_ways(&json!({"elements":[way(-200.,0.,"asphalt"),way(0.,300.,material)]}).to_string()).unwrap();
+            let roads = [0., 9.].map(|x| Road { kind: RoadKind::Minor, oneway: false, bicycle: None, line: vec![geo(x, -200.), geo(x, 0.), geo(x, 300.)] }).to_vec();
+            World::with_map_course(route.clone(), None, 0., Some(&Scenery { ways, roads, ..Default::default() }), &[], true)
+        };
+        let compacted = draw("compacted");
+        let look = compacted.road().looks;
+        let at = |z: f64| route.z.iter().position(|v| (*v - z).abs() < 3.).unwrap();
+        assert_eq!(compacted.scene.surfaces[at(100.)], Surface::Gravel);
+        assert_eq!(compacted.scene.surfaces[at(-100.)], Surface::Asphalt);
+        assert_eq!(look[at(100.)], ROAD_ON_MAP);
+        let mesh = compacted.chunk(0, 0).roads;
+        let plain = draw("asphalt").chunk(0, 0).roads;
+        assert_eq!(mesh.positions, plain.positions);
+        assert_eq!(mesh.normals, plain.normals);
+        let span = panel_span(PAINT_PANELS + f64::from(Surface::Gravel as u8));
+        let mut min_v = f32::INFINITY;
+        let mut max_v = f32::NEG_INFINITY;
+        for ((pos, normal), uv) in mesh.positions.chunks_exact(3).zip(mesh.normals.chunks_exact(3)).zip(mesh.uvs.chunks_exact(2)) {
+            if normal[1] < 0.5 || pos[2] < 30. {
+                continue;
+            }
+            if pos[0] < 5. {
+                assert!((span.0 - 1e-6..=span.1 + 1e-6).contains(&f64::from(uv[0])));
+                min_v = min_v.min(uv[1]);
+                max_v = max_v.max(uv[1]);
+            } else {
+                assert_eq!(uv[0], BLANK as f32);
+            }
+        }
+        assert!(max_v - min_v > 10.);
+        let next = compacted.chunk(0, 1).roads;
+        let seam = |mesh: &TriMesh| {
+            mesh.positions.chunks_exact(3).zip(mesh.uvs.chunks_exact(2)).filter(|(p, uv)| p[0] < 5. && (p[2] - 240.).abs() < 0.001 && uv[0] > 0.5).map(|(_, uv)| uv[1]).next().unwrap()
+        };
+        assert!((seam(&mesh) - seam(&next)).abs() < 0.0001);
     }
 
     #[test]
@@ -671,9 +743,9 @@ mod tests {
     fn paint_bands_distinguish_mapped_lanes_and_legacy_roads() {
         assert_eq!(lane_panel(None), None);
         assert_eq!(lane_panel(Some(1)), None);
-        assert_eq!(lane_panel(Some(2)), Some((136.0 / 1024.0, 248.0 / 1024.0)));
-        assert_eq!(lane_panel(Some(3)), Some((264.0 / 1024.0, 376.0 / 1024.0)));
-        assert_eq!(lane_panel(Some(8)), Some((904.0 / 1024.0, 1016.0 / 1024.0)));
+        assert_eq!(lane_panel(Some(2)), Some((136.0 / 1664.0, 248.0 / 1664.0)));
+        assert_eq!(lane_panel(Some(3)), Some((264.0 / 1664.0, 376.0 / 1664.0)));
+        assert_eq!(lane_panel(Some(8)), Some((904.0 / 1664.0, 1016.0 / 1664.0)));
         assert_eq!(lane_panel(Some(9)), None);
     }
 

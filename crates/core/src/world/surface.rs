@@ -376,7 +376,7 @@ pub struct MappedWay {
 
 /// Version of what `MappedWay` holds, and of the boundaries asked for with them; caches from
 /// older versions are fetched again.
-pub const WAY_TAGS: u32 = 19;
+pub const WAY_TAGS: u32 = 20;
 
 /// Usual carriageway width in metres for an OpenStreetMap `highway` class.
 pub fn highway_width(highway: &str) -> Option<f64> {
@@ -460,6 +460,10 @@ pub fn way_query(route: &Route, from: usize, to: usize, radius_m: f64, spacing_m
             "way.bikeWays[\"highway\"=\"cycleway\"];",
             "node[\"highway\"=\"crossing\"][\"crossing:island\"=\"yes\"](around:{nearby:.0},{line});",
             "way.bikeWays[\"segregated\"=\"yes\"];",
+            "way.bikeWays[\"surface\"][\"highway\"~\"^(unclassified|residential|track|living_street)$\"];",
+            "node[\"power\"~\"^(pole|tower)$\"](around:{nearby:.0},{line});",
+            "node[\"man_made\"=\"utility_pole\"](around:{nearby:.0},{line});",
+            "way[\"power\"~\"^(minor_line|line|cable)$\"](around:{nearby:.0},{line});",
             "way.bikeWays[\"service\"=\"driveway\"];",
             "way.bikeWays[\"highway\"=\"steps\"];",
             "way.bikeWays[\"lit\"~\"^(yes|no|24/7)$\"];",
@@ -753,6 +757,7 @@ fn infrastructure(e: &Element) -> Option<Infrastructure> {
 
 #[derive(Default)]
 pub struct WayDetails {
+    pub utilities: Vec<super::Utility>,
     /// Original outlines superseded by gate fragments during a partial refresh.
     pub replaced_boundaries: Vec<Vec<[f64; 2]>>,
     pub paving: Vec<super::Paving>,
@@ -784,6 +789,7 @@ pub fn parse_way_details(json: &str) -> Result<WayDetails, String> {
         .filter_map(|e| e.lat.zip(e.lon).map(|(lat, lon)| [lat, lon]))
         .collect();
     for element in reply.elements {
+        details.utilities.extend(super::Utility::parse(&element));
         details.paving.extend(super::paving::parse(&element));
         if let Some(mut way) = mapped_way(&element, element.id.and_then(|id| routes.get(&id).copied()).unwrap_or_default()) {
             if way.street.is_some_and(|s| s.marked_crossing) && way.line.iter().any(|p| unmarked.contains(p)) {
@@ -926,6 +932,7 @@ mod tests {
         assert!(query.contains(r#"rel(bw.bikeWays)["type"="route"]["route"="bicycle"];out body;"#));
         assert!(query.contains(r#"rel(bw.bikeWays)["type"="restriction"];out body;"#));
         assert!(query.contains("node(w.yardEdges)"));
+        assert!(query.contains("minor_line|line|cable") && query.contains("utility_pole"));
         assert!(query.contains(r#"way.bikeWays["service"="driveway"];"#));
         assert!(query.ends_with("out body geom;"));
         for tag in ["turn:lanes", "crossing:island", "tree_row", "street_lamp", "traffic_sign", "public_transport", "segregated", "area:highway", "kerb", "tactile_paving", "steps", "lit", "parking"] {

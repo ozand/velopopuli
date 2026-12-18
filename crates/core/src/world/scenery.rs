@@ -162,6 +162,8 @@ impl Crossing {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Scenery {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub utilities: Vec<super::Utility>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub objects: Vec<super::StreetObject>,
     /// The vector tiles (x, y at `MAP_ZOOM`) this was read from; outside them nothing is known.
     pub tiles: Vec<[u32; 2]>,
@@ -384,6 +386,7 @@ pub struct SceneryCounts {
 /// Scenery placed in a route's local frame.
 #[derive(Default)]
 pub struct Scene {
+    pub(super) utilities: super::utilities::Grid,
     pub(super) stairs: super::stairs::Stairs,
     pub(super) paving: super::paving::PavingMap,
     pub(super) objects: super::objects::Objects,
@@ -795,8 +798,8 @@ impl NearbyRoadDetails {
             let lanes = way.street.and_then(|street| street.adjacent_lanes);
             let Some(kind) = super::mvt::road_kind(&way.highway, false, false) else { continue };
             let mut appearance = way.street.map(|s| s.appearance).unwrap_or_default();
-            if kind == RoadKind::Service {
-                appearance.service_surface = way.surface;
+            if matches!(kind, RoadKind::Minor | RoadKind::Main | RoadKind::Major | RoadKind::Service | RoadKind::Track) {
+                appearance.road_surface = way.surface;
             }
             let dimensioned = (!kind.is_path() || kind == RoadKind::Footway || appearance.split_width().is_some()) && (way.width.is_some() || lanes.is_some());
             if kind.is_rail() || (!dimensioned && appearance == StreetAppearance::default()) {
@@ -1504,15 +1507,15 @@ impl Scene {
         for (tip, kind) in loose {
             if !kind.is_rail() && capped.insert((node(tip), kind)) {
                 let mut appearance = StreetAppearance::default();
-                if kind == RoadKind::Service {
-                    // Carry the adjacent driveway material over the junction tip.
+                if road_ride && !kind.is_path() {
+                    // Carry an unambiguous surface over the junction tip.
                     let mut strips = scene
                         .roads_in((tip.0 / CHUNK).floor() as i32, (tip.1 / CHUNK).floor() as i32)
                         .filter(|s| s.kind == kind && !s.cap && (s.a == tip || s.b == tip))
-                        .filter_map(|s| s.appearance.service_surface);
+                        .filter_map(|s| s.appearance.road_surface);
                     if let Some(first) = strips.next() {
                         if strips.all(|s| s == first) {
-                            appearance.service_surface = Some(first);
+                            appearance.road_surface = Some(first);
                         }
                     }
                 }

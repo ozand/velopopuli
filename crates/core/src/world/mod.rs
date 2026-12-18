@@ -28,6 +28,7 @@ mod stairs;
 mod structures;
 mod surface;
 mod trees;
+mod utilities;
 mod vegetation;
 mod venue;
 mod water_clip;
@@ -56,6 +57,7 @@ pub use surface::{
     WAY_TAGS,
 };
 pub use trees::{sprite_frame, tree_model, Climate as TreeClimate, BIRCH, BROADLEAF, BUSH, COLUMN, KINDS as TREE_KINDS, PINE, SPRITES_FROM, SPRITE_SPREAD, SPRUCE, TREE_FLOATS};
+pub use utilities::Utility;
 pub use venue::Venue;
 
 use std::sync::Arc;
@@ -304,6 +306,9 @@ impl World {
         }
         let mut world = world.with_buildings(footprints);
         world.buildings.fit_neighbourhood(&world.route, &world.scene, &scenery.labels);
+        if road_ride {
+            world.scene.utilities = utilities::Grid::prepare(&mut world, &scenery.utilities);
+        }
         world
     }
 
@@ -928,6 +933,7 @@ impl World {
 
         let climate = trees::Climate { lat: self.route.lat0.abs(), tree_line: self.tree_line };
         let mut planted: Vec<(u8, [f32; TREE_FLOATS])> = Vec::new();
+        scene.utilities.draw((cx, cz), |(x, z)| on_mesh(&h, pad, (x - x0) / cell + m as f64, (z - z0) / cell + m as f64), &mut mesh.buildings);
         scene.objects.render((cx, cz), |p| object_ground(p, true), &mut mesh.buildings, &mut planted);
         let plant = |tx, tz| object_ground((tx, tz), false);
         // `seed` makes each tree's random numbers; `wood` says whether it stands among others.
@@ -1154,6 +1160,13 @@ impl World {
                 plant(x, z)
             };
             vegetation::gardens::shelter(scene, &self.buildings, (cx, cz), climate, verge_ground, &mut planted);
+            // Grass uses precise edge clearance rather than the nine-metre tree setback.
+            vegetation::grass::draw(self, (cx, cz), &mut mesh.buildings, |p| {
+                if front_fences.iter().any(|f| f.near(p, 0.55)) || yard_objects.iter().any(|&((x, z), radius)| (p.0 - x).hypot(p.1 - z) < radius + 0.55) {
+                    return None;
+                }
+                object_ground(p, true)
+            });
         }
         planted.sort_by_key(|t| t.0);
         mesh.trees = planted.iter().flat_map(|t| t.1).collect();

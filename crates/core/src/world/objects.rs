@@ -148,6 +148,10 @@ struct Placed {
 }
 
 impl Objects {
+    pub(super) fn reserve(&mut self, p: Point) {
+        self.occupied.entry(cell(p, 4.)).or_default().push(p);
+    }
+
     pub(super) fn trees_in(&self, chunk: Cell) -> impl Iterator<Item = Point> + '_ {
         self.chunks.get(&chunk).into_iter().flatten().filter(|o| o.kind == Kind::Tree).map(|o| o.at)
     }
@@ -272,7 +276,7 @@ impl Objects {
             return;
         }
         list.push(Placed { at: pos, axis, kind: o.kind, fixture: o.fixture, height: o.height, crown: o.crown, species: o.species });
-        self.occupied.entry(cell(pos, 4.)).or_default().push(pos);
+        self.reserve(pos);
     }
 
     pub(super) fn render(&self, chunk: Cell, ground: impl Fn(Point) -> Option<f64>, mesh: &mut TriMesh, planted: &mut Vec<(u8, [f32; TREE_FLOATS])>) {

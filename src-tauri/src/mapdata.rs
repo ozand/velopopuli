@@ -372,6 +372,7 @@ fn scenery_with_cached_details(old: Scenery) -> Scenery {
         objects: old.objects,
         ways: old.ways,
         boundaries: old.boundaries,
+        utilities: old.utilities,
         infrastructure: old.infrastructure,
         mapped_fords: old.mapped_fords,
         way_tags: old.way_tags,
@@ -397,6 +398,7 @@ impl CachedScenery {
             merged.roads.extend(part.roads);
             merged.boundaries.extend(part.boundaries);
             merged.replaced_boundaries.extend(part.replaced_boundaries);
+            merged.utilities.extend(part.utilities);
             merged.infrastructure.extend(part.infrastructure);
             merged.paving.extend(part.paving);
             merged.fords.extend(part.fords);
@@ -405,6 +407,7 @@ impl CachedScenery {
         if !batch.started_from_scratch || !complete {
             merged.roads.append(&mut s.ways);
             merged.boundaries.append(&mut s.boundaries);
+            merged.utilities.append(&mut s.utilities);
             merged.infrastructure.append(&mut s.infrastructure);
             merged.paving.append(&mut s.paving);
             merged.fords.append(&mut s.mapped_fords);
@@ -429,6 +432,9 @@ impl CachedScenery {
         merged.fords.retain(|f| fords.insert(f.map(f64::to_bits)));
         s.ways = merged.roads;
         s.boundaries = merged.boundaries;
+        let mut utilities = HashSet::new();
+        merged.utilities.retain(|f| utilities.insert(f.key()));
+        s.utilities = merged.utilities;
         s.infrastructure = merged.infrastructure;
         let mut paving = HashSet::new();
         merged.paving.retain(|p| paving.insert(p.key()));
@@ -559,6 +565,7 @@ pub async fn load(http: &reqwest::Client, store: &Store, route_id: &str, route: 
         && (scene.fetched_at != 0
             || !scene.scenery.ways.is_empty()
             || !scene.scenery.objects.is_empty()
+            || !scene.scenery.utilities.is_empty()
             || !scene.scenery.infrastructure.is_empty()
             || !scene.scenery.boundaries.is_empty()
             || !scene.scenery.mapped_fords.is_empty()))
