@@ -20,7 +20,7 @@ Map data is cached per route in the store (see [Data and diagnostics](data-and-d
 - `buildings-<route id>`: footprints, refreshed after 180 days. Completed 20 km stretches survive a failed request. The next load after one hour retries outstanding stretches, rotating past a failing stretch. Tile outlines fill gaps. Matching uses the extent of the footprint because tile IDs differ from OSM IDs.
 - `scenery-<route id>`: everything else, refreshed after 180 days.
 
-Building format 7 and scenery format 9 use road detail version 19 (`WAY_TAGS`). Keep older caches readable offline and change the corresponding version when adding new tags. Both queries keep completed stretches and retry outstanding stretches on the next load after an hour.
+Building format 7 and scenery format 9 use road detail version 20 (`WAY_TAGS`). Keep older caches readable offline and change the corresponding version when adding new tags. Both queries keep completed stretches and retry outstanding stretches on the next load after an hour.
 
 Open **OSM queries** under the ride mini-map to see how many stretches returned a complete reply for each requested layer. One stretch may cover less than 20 km. A complete reply can be empty. A separate count shows how many cached building outlines and parts have a usable height or storey count, before visibility and route clearance checks. Neither measure estimates the completeness of OpenStreetMap itself.
 
@@ -168,6 +168,16 @@ A second vegetation pass handles low-rise groups beyond the housing polygons. Wi
 [Small yard objects](../../crates/core/src/world/yard_objects.rs) use a separate budget of 12 per chunk. Cars need a service road, a nearby home, enough space and reasonably level wheel contacts. Mailboxes can also appear on minor streets. Additional planting gives these objects and fences clearance. [Entrance details](../../crates/core/src/world/buildings/frontage.rs) vary the canopy, window trim, shutters and utility door style on suitable low-rise frontages. The building envelope, GPX, surveyed entrances and routing data remain unchanged.
 
 All estimates are visual only and use the existing map response. See [ADR-023](../adr/ADR-023-rural-detail.md).
+
+### Rural road surfaces, planting and utilities
+
+The shared ways texture contains eight paint panels followed by five material panels in `Surface::ALL` order. Keep the Rust UVs and [canvas layout](../../web/src/world/terrain.ts) together. The native renderer receives the same canvas. Nearby unsealed carriageways use the mapped texture with a 12 m repeat and no automatic lane paint. Compacted ground shares the gravel treatment. This affects the visible surface only.
+
+[Verge grass](../../crates/core/src/world/vegetation/grass.rs) uses small fans rooted in the terrain outside the road. It checks mapped ways, crossings, water, openings, fixtures and the local slope. The budget is 600 tufts per 240 m chunk. The six [tree models](../../crates/core/src/world/trees.rs) use layered crowns and height-dependent shading. Distant trees still use sprites.
+
+[Utility detail](../../crates/core/src/world/utilities.rs) uses mapped poles, towers and overhead lines from the existing near-road request. A surveyed span needs consecutive node references and both supports. Buried cable geometry suppresses estimates nearby. Unsupported spans and those with insufficient clearance are discarded. When no utility data covers a rural approach, the renderer samples the mapped street chain for illustrative short runs. It checks clearance over the terrain and ridden surface. These poles do not become map evidence or change route matching. Older scenery can be used without the optional utility field until the next road-detail refresh.
+
+Estimated fence length and setback depend on home size and distance to the street. Both ends and the middle must follow the street and the section must belong to the same yard. End posts and coping are visual details. Missing boundaries stay open at uncertain sites. See [ADR-024](../adr/ADR-024-roadside-detail.md).
 
 ## Road and pavement heights
 

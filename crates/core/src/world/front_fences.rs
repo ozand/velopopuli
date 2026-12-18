@@ -57,8 +57,11 @@ pub(super) fn draw(world: &World, (cx, cz): (i32, i32), plants: &[(u8, [f32; TRE
         else {
             continue;
         };
-        let inset = (road.half + 5. + 4. * seed).max(10.);
-        if dist < inset + radius + 1. || dist > radius + 29. {
+        // Fit the run partway between the kerb and the nearest estimated
+        // facade. Equal house setbacks should read as one street alignment.
+        let setback = dist - radius;
+        let inset = (road.half + 0.55 * (setback - road.half)).max(10.);
+        if setback < inset + 1. || setback > 29. {
             continue;
         }
         let normal = ((x - foot.0) / dist, (z - foot.1) / dist);
@@ -67,15 +70,26 @@ pub(super) fn draw(world: &World, (cx, cz): (i32, i32), plants: &[(u8, [f32; TRE
         if dx.hypot(dz) < 0.01 || (dx * normal.0 + dz * normal.1).abs() > 0.15 * dx.hypot(dz) {
             continue;
         }
+        let span = (radius * 0.92).clamp(4.2, 6.9);
         let sign = if seed < 0.6 { 1. } else { -1. };
         // One side only. Try the other side if a hedge or path occupies it.
         for side in [sign, -sign] {
             let at = |i: usize| {
-                let along = side * (4. + i as f64 * (0.7 + 0.45 * seed));
+                let along = side * (4. + i as f64 * span / 6.);
                 (foot.0 + inset * normal.0 - along * normal.1, foot.1 + inset * normal.1 + along * normal.0)
             };
             let run = Section(at(0), at(6));
             if [run.0, run.1].iter().any(|&(u, v)| !inside(u, cx) || !inside(v, cz) || scene.near_mapped_boundary(u, v)) {
+                continue;
+            }
+            // The pavement must continue alongside the whole frontage.
+            // A corner, dead end or short access stub is not enough.
+            let mid = at(3);
+            if [run.0, mid, run.1].iter().any(|&(u, v)| {
+                let centreline = (u - inset * normal.0, v - inset * normal.1);
+                !streets.iter().any(|s| to_segment(centreline, s.a, s.b) < 1.2)
+            }) || world.buildings.yard_at(mid.0, mid.1).is_none_or(|(home, _)| home != house)
+            {
                 continue;
             }
             if plants.iter().any(|(_, t)| run.near((t[0] as f64, t[2] as f64), 1.35)) {
@@ -104,8 +118,17 @@ pub(super) fn draw(world: &World, (cx, cz): (i32, i32), plants: &[(u8, [f32; TRE
                 ys[i] = y;
                 i == 0 || (ys[i] - ys[i - 1]).abs() < 0.35
             });
-            if clear {
-                fields::draw_front(mesh, &[run.0, at(3), run.1], &[ys[0], ys[3], ys[6]], seed);
+            // The two visible bays interpolate the terrain between posts.
+            // Reject a hollow under a bay instead of leaving a floating panel.
+            if clear
+                && [0, 3].iter().all(|&j| {
+                    (1..3).all(|k| {
+                        let base = ys[j] + (ys[j + 3] - ys[j]) * k as f64 / 3.;
+                        (base - ys[j + k]).abs() <= 0.08
+                    })
+                })
+            {
+                fields::draw_front(mesh, &[run.0, mid, run.1], &[ys[0], ys[3], ys[6]], seed);
                 placed.push(run);
                 break;
             }
@@ -202,6 +225,49 @@ mod tests {
             placed += n;
         }
         assert!(placed > 0);
+    }
+
+    #[test]
+    fn frontage_follows_the_house_and_needs_street_support() {
+        let (r, mut s, homes) = row();
+        let generate = |s: &Scenery, homes: &[Footprint]| {
+            let world = World::with_map_course(r.clone(), None, 0., Some(s), homes, true);
+            draw(&world, (0, 0), &[], &mut TriMesh::default(), |_, _| Some(100.))
+        };
+        let runs = generate(&s, &homes);
+        // Equal setbacks and footprints give a common building line and span,
+        // even though the side of the entrance and finish can differ.
+        assert!(runs.len() >= 2);
+        let length = |v: &Section| (v.0 .0 - v.1 .0).hypot(v.0 .1 - v.1 .1);
+        for run in &runs {
+            assert!((run.0 .1 - runs[0].0 .1).abs() < 0.01);
+            assert!((length(run) - length(&runs[0])).abs() < 0.01);
+        }
+        // A shallow dip between two posts would expose the panel base.
+        let world = World::with_map_course(r.clone(), None, 0., Some(&s), &homes, true);
+        let dip = (runs[0].0 .0 * 5. + runs[0].1 .0) / 6.;
+        let on_slope = draw(&world, (0, 0), &[], &mut TriMesh::default(), |x, _| Some(if (x - dip).abs() < 0.1 { 99.8 } else { 100. }));
+        assert!(on_slope.iter().all(|run| !run.near((dip, runs[0].0 .1), 0.1)));
+        // A short road stub at the foot of the approach is not a frontage.
+        let (i, _) = homes.iter().enumerate().min_by_key(|(i, _)| ((20. + *i as f64 * 28. - runs[0].0 .0).abs() * 100.) as u32).unwrap();
+        let x = 20. + i as f64 * 28.;
+        s.roads[0].line = vec![geo(&r, x - 1., 50.), geo(&r, x + 1., 50.)];
+        assert!(generate(&s, &homes[i..=i]).is_empty());
+    }
+
+    #[test]
+    fn decorative_ends_have_solid_caps_and_bounded_variation() {
+        let draw = |seed| {
+            let mut mesh = TriMesh::default();
+            fields::draw_front(&mut mesh, &[(0., 0.), (3., 0.), (6., 0.)], &[100., 100.1, 100.2], seed);
+            assert!(mesh.vertices() <= 600);
+            assert!(mesh.positions.iter().all(|n| n.is_finite()));
+            for x in [0., 6.] {
+                assert!(mesh.positions.chunks_exact(3).any(|p| (p[0] - x).abs() < 0.20 && p[1] > 101. && p[2].abs() > 0.11));
+            }
+            mesh
+        };
+        assert_ne!(draw(0.2).colors, draw(0.9).colors);
     }
 
     #[test]

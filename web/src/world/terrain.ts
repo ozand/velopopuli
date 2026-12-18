@@ -1,5 +1,6 @@
 import * as THREE from 'three'
 import { api } from '../bridge'
+import { SURFACES, surfaceTexture } from './surfaces'
 import type { WorldLayout } from '../types'
 import { SPRITES_FROM, spriteMaterial, treeMaterial, type TreeKit } from './trees'
 
@@ -100,33 +101,41 @@ if (vMapUv.x < -512.0) {
 
 /**
  * Surface of the roads around the route. The first 128 px panel holds the
- * fallback centre line and a blank sample for vertex colours. Each following
- * panel holds the dividers for one mapped lane count, from two to eight.
+ * fallback centre line and a blank sample for vertex colours. Panels 1–7
+ * carry lane separators. The final five reuse the rider's unmarked road
+ * materials, in Rust Surface order. Native rendering uploads this same atlas.
  */
 export function waysTexture(): THREE.CanvasTexture {
   const canvas = document.createElement('canvas')
   const panel = 128
   const inset = 8
   const maxLanes = 8
-  canvas.width = panel * maxLanes
-  canvas.height = 64
+  const materials = ['plain', 'concrete', 'cobbles', 'gravel', 'dirt'] as const
+  canvas.width = panel * (maxLanes + materials.length)
+  canvas.height = 256
   const ctx = canvas.getContext('2d')!
   ctx.fillStyle = '#ffffff'
   ctx.fillRect(0, 0, panel, canvas.height)
-  // Tarmac fills the first panel past the fallback UV boundary and every mapped panel.
-  ctx.fillStyle = '#3d3f45'
-  ctx.fillRect(0, 0, 80, canvas.height)
-  ctx.fillRect(panel, 0, canvas.width - panel, canvas.height)
+  const paint = (surface: (typeof materials)[number], x: number, width: number) => {
+    const source = surfaceTexture(SURFACES.indexOf(surface)).image as HTMLCanvasElement
+    // Omit both shoulders and any edge paint: the street supplies its own.
+    const edge = (source.width * 29) / 256
+    ctx.drawImage(source, edge, 0, source.width - 2 * edge, source.height, x, 0, width, canvas.height)
+  }
+  paint('plain', 0, 80)
   ctx.fillStyle = '#e8e8e2'
-  ctx.fillRect(23, 0, 2, 22)
+  const dash = (22 / 64) * canvas.height
+  ctx.fillRect(23, 0, 2, dash)
   for (let lanes = 2; lanes <= maxLanes; lanes++) {
+    paint('plain', (lanes - 1) * panel, panel)
     const start = (lanes - 1) * panel + inset
     const width = panel - 2 * inset
     const line = Math.max(0.75, 4 / lanes)
     for (let lane = 1; lane < lanes; lane++) {
-      ctx.fillRect(start + (lane * width) / lanes - line / 2, 0, line, 22)
+      ctx.fillRect(start + (lane * width) / lanes - line / 2, 0, line, dash)
     }
   }
+  materials.forEach((name, i) => paint(name, (maxLanes + i) * panel, panel))
   const texture = new THREE.CanvasTexture(canvas)
   texture.colorSpace = THREE.SRGBColorSpace
   texture.wrapT = THREE.RepeatWrapping

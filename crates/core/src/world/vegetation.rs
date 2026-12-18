@@ -2,6 +2,7 @@
 //! Never extrapolate a row along an untagged stretch of bare pavement.
 
 pub(super) mod gardens;
+pub(super) mod grass;
 
 use super::{
     height::hash2,

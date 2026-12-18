@@ -22,7 +22,7 @@ struct Split {
 pub(crate) struct StreetAppearance {
     // Derived from the stored way at scene preparation, including older caches.
     #[serde(skip)]
-    pub(crate) service_surface: Option<Surface>,
+    pub(crate) road_surface: Option<Surface>,
     pub(crate) lit: Option<bool>,
     condition: i8,
     edges: [Option<Edge>; 2],
