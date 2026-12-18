@@ -41,6 +41,79 @@ impl Boundary {
 pub struct MappedBoundary {
     pub kind: Boundary,
     pub line: Vec<[f64; 2]>,
+    #[serde(default, skip_serializing_if = "BoundaryDetail::empty")]
+    pub detail: BoundaryDetail,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+enum FenceForm {
+    Rail,
+    Bars,
+    Panel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+enum Material {
+    Wood,
+    Metal,
+    Masonry,
+    Brick,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub(super) struct Gate {
+    pub at: [f64; 2],
+    pub half: f64,
+}
+
+/// Optional survey attributes. A gate end belongs to the trimmed line,
+/// never to an arbitrary chunk boundary or road-clearance cut.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BoundaryDetail {
+    form: Option<FenceForm>,
+    material: Option<Material>,
+    height: Option<f32>,
+    pub(super) gates: [Option<Gate>; 2],
+}
+
+impl BoundaryDetail {
+    fn empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn from_osm(e: &super::surface::Element) -> Self {
+        let tag = |key| e.tags.get(key).map(|s| s.trim());
+        let form = match tag("fence_type") {
+            Some("railing" | "rail" | "post_and_rail" | "wire" | "barbed_wire" | "electric") => Some(FenceForm::Rail),
+            Some("bars" | "picket" | "paling" | "chain_link" | "wire_mesh" | "metal_bars") => Some(FenceForm::Bars),
+            Some("wood" | "wooden" | "board" | "solid" | "panel" | "metal_sheet" | "corrugated_metal") => Some(FenceForm::Panel),
+            _ => None,
+        };
+        let material = match tag("material").or_else(|| tag("fence:material")).or_else(|| tag("fence_type")) {
+            Some("wood" | "wooden" | "timber" | "board" | "picket" | "paling") => Some(Material::Wood),
+            Some("metal" | "steel" | "iron" | "wrought_iron" | "metal_sheet" | "corrugated_metal" | "bars" | "metal_bars" | "chain_link" | "wire_mesh") => Some(Material::Metal),
+            Some("concrete" | "stone" | "masonry") => Some(Material::Masonry),
+            Some("brick") => Some(Material::Brick),
+            _ => None,
+        };
+        let height = tag("height").and_then(|v| {
+            let (n, factor) = if let Some(cm) = v.strip_suffix("cm") { (cm, 0.01) } else { (v.strip_suffix('m').unwrap_or(v), 1.) };
+            let metres = n.trim().replace(',', ".").parse::<f32>().ok()? * factor;
+            (0.3..=4.5).contains(&metres).then_some(metres)
+        });
+        Self { form, material, height, ..Default::default() }
+    }
+
+    pub(super) fn clipped(mut self, source: &[(f64, f64)], points: &[(f64, f64)]) -> Self {
+        if points.first() != source.first() {
+            self.gates[0] = None;
+        }
+        if points.last() != source.last() {
+            self.gates[1] = None;
+        }
+        self
+    }
 }
 
 /// The hedges, walls and fences in an Overpass reply to [`super::way_query`].
@@ -71,8 +144,9 @@ pub(super) fn mapped_boundaries(elements: &[super::surface::Element], replaced: 
         if line.len() < 2 {
             continue;
         }
+        let detail = BoundaryDetail::from_osm(e);
         if e.nodes.len() != line.len() || !e.nodes.iter().any(|id| gates.contains_key(id)) {
-            out.push(MappedBoundary { kind, line });
+            out.push(MappedBoundary { kind, line, detail });
             continue;
         }
         let mut start = 0;
@@ -87,8 +161,15 @@ pub(super) fn mapped_boundaries(elements: &[super::surface::Element], replaced: 
                 }
                 segment.reverse();
             }
+            let ends = [start, end].map(|i| gates.get(&e.nodes[i]).map(|&half| Gate { at: line[i], half }));
             if segment.len() >= 2 {
-                out.push(MappedBoundary { kind, line: segment });
+                out.push(MappedBoundary { kind, line: segment, detail: BoundaryDetail { gates: ends, ..detail } });
+            } else {
+                // A gate can consume a whole short return. Keep its planting
+                // exclusion as a single point with no drawable fence edge.
+                for gate in ends.into_iter().flatten() {
+                    out.push(MappedBoundary { kind, line: vec![gate.at], detail: BoundaryDetail { gates: [Some(gate), None], ..detail } });
+                }
             }
             start = end;
         }
@@ -118,6 +199,7 @@ pub(super) const PIECE: f64 = 6.0;
 
 /// One unbroken stretch of boundary, as points in the local frame.
 pub(super) struct Run {
+    pub detail: BoundaryDetail,
     pub kind: Boundary,
     pub points: Vec<(f64, f64)>,
 }
@@ -313,9 +395,23 @@ const HEDGE_BANK: Section = Section {
     colours: &[LEAVES[0], LEAVES[1], LEAVES[2], [0.30, 0.31, 0.18], [0.27, 0.35, 0.17]],
 };
 
+impl Run {
+    pub fn draw(&self, mesh: &mut TriMesh, points: &[(f64, f64)], ys: &[f64], seed: i32, warm: bool, residential: bool) {
+        let mut detail = self.detail.clipped(&self.points, points);
+        if self.kind == Boundary::Fence && detail.form.is_none() && (residential || detail.material.is_some()) {
+            detail.form = Some(FenceForm::Panel);
+        }
+        draw_detail(mesh, self.kind, points, ys, seed, warm, detail);
+    }
+}
+
 /// Adds a run of boundary to `mesh`, standing on the ground at `ys` (one height per point).
 /// `seed` varies its height and colour; `warm` makes a wall of warmer stone.
 pub(super) fn draw(mesh: &mut TriMesh, kind: Boundary, points: &[(f64, f64)], ys: &[f64], seed: i32, warm: bool) {
+    draw_detail(mesh, kind, points, ys, seed, warm, BoundaryDetail::default());
+}
+
+fn draw_detail(mesh: &mut TriMesh, kind: Boundary, points: &[(f64, f64)], ys: &[f64], seed: i32, warm: bool, detail: BoundaryDetail) {
     let n = points.len();
     if n < 2 {
         return;
@@ -335,6 +431,28 @@ pub(super) fn draw(mesh: &mut TriMesh, kind: Boundary, points: &[(f64, f64)], ys
         let len = (b.0 - a.0).hypot(b.1 - a.1).max(1e-9);
         ((b.0 - a.0) / len, (b.1 - a.1) / len)
     };
+    let finish = match detail.material {
+        Some(Material::Wood) => Some([0.49, 0.32, 0.19]),
+        Some(Material::Metal) => Some([0.33, 0.40, 0.42]),
+        Some(Material::Masonry) => Some([0.62, 0.60, 0.55]),
+        Some(Material::Brick) => Some([0.63, 0.34, 0.24]),
+        None => None,
+    };
+    let panel = detail.form == Some(FenceForm::Panel);
+    let fence_height = detail.height.map(f64::from).unwrap_or(if panel { 1.65 } else { 1.25 });
+    // Move the entire post into the remaining fence, preserving the surveyed opening.
+    for (gate, end, other) in [(detail.gates[0], 0, 1), (detail.gates[1], n - 1, n - 2)] {
+        if gate.is_some() {
+            let (x, z) = points[end];
+            let (dx, dz) = (points[other].0 - x, points[other].1 - z);
+            let d = dx.hypot(dz);
+            if d >= 0.4 {
+                let t = 0.18 / d;
+                let base = [x + t * dx, ys[end] + t * (ys[other] - ys[end]) - 0.15, z + t * dz];
+                super::venue::post(mesh, base, fence_height + 0.31, 0.24, finish.unwrap_or([0.39, 0.37, 0.32]));
+            }
+        }
+    }
     match kind {
         Boundary::Hedge | Boundary::Wall | Boundary::HedgeBank => {
             // Sunk into the ground a little, so a slope across it leaves no gap.
@@ -344,10 +462,14 @@ pub(super) fn draw(mesh: &mut TriMesh, kind: Boundary, points: &[(f64, f64)], ys
                 _ if warm => WARM_WALL,
                 _ => WALL,
             };
-            let height: Vec<f64> = (0..n).map(|k| tall.0 + tall.1 * r(k, 3)).collect();
+            let height: Vec<f64> = (0..n).map(|k| detail.height.map_or(tall.0 + tall.1 * r(k, 3), f64::from)).collect();
             let shade: Vec<f64> = (0..n).map(|k| 0.85 + 0.3 * r(k, 5)).collect();
             let place = |k: usize, q: (f64, f64, usize)| at(k, (q.0, if q.1 < 0.0 { q.1 } else { q.1 * height[k] }));
-            let colour = |k: usize, q: usize| linear(colours[profile[q].2].map(|v| (v * shade[k]).min(1.0)));
+            let colour = |k: usize, q: usize| {
+                let base = colours[profile[q].2];
+                let tint = if kind == Boundary::Wall { finish.unwrap_or(base) } else { base };
+                linear(tint.map(|v| (v * shade[k]).min(1.0)))
+            };
             for (k, &(ax, az)) in across.iter().enumerate().take(n - 1) {
                 for q in 0..profile.len() - 1 {
                     let (dl, du) = (profile[q + 1].0 - profile[q].0, profile[q + 1].1 - profile[q].1);
@@ -369,9 +491,11 @@ pub(super) fn draw(mesh: &mut TriMesh, kind: Boundary, points: &[(f64, f64)], ys
             }
         }
         Boundary::Fence => {
-            // Posts at every point and half way to the next, two rails between.
-            let wood = if r(0, 9) < 0.5 { [0.45, 0.36, 0.27] } else { [0.50, 0.48, 0.44] };
+            let wood = finish.unwrap_or(if r(0, 9) < 0.5 { [0.45, 0.36, 0.27] } else { [0.50, 0.48, 0.44] });
             for half in 0..2 * n - 1 {
+                if (half == 0 && detail.gates[0].is_some()) || (half == 2 * n - 2 && detail.gates[1].is_some()) {
+                    continue;
+                }
                 let k = half / 2;
                 let (p, y) = if half % 2 == 0 { (points[k], ys[k]) } else { (((points[k].0 + points[k + 1].0) / 2.0, (points[k].1 + points[k + 1].1) / 2.0), (ys[k] + ys[k + 1]) / 2.0) };
                 let c = linear(wood.map(|v| v * (0.85 + 0.3 * r(half, 5))));
@@ -379,14 +503,27 @@ pub(super) fn draw(mesh: &mut TriMesh, kind: Boundary, points: &[(f64, f64)], ys
                 let corner = |s: f64, t: f64, up: f64| [p.0 + d.0 * s + x.0 * t, y + up, p.1 + d.1 * s + x.1 * t];
                 const W: f64 = 0.07;
                 for (s0, t0, s1, t1, facing) in [(-W, -W, W, -W, [-x.0, 0.0, -x.1]), (W, W, -W, W, [x.0, 0.0, x.1]), (-W, W, -W, -W, [-d.0, 0.0, -d.1]), (W, -W, W, W, [d.0, 0.0, d.1])] {
-                    mesh.quad([corner(s0, t0, -0.3), corner(s1, t1, -0.3), corner(s1, t1, 1.25), corner(s0, t0, 1.25)], facing, [c; 4]);
+                    mesh.quad([corner(s0, t0, -0.3), corner(s1, t1, -0.3), corner(s1, t1, fence_height), corner(s0, t0, fence_height)], facing, [c; 4]);
                 }
             }
             for (k, &x) in across.iter().enumerate().take(n - 1) {
                 let c = linear(wood.map(|v| v * (0.85 + 0.3 * r(k, 7))));
-                for up in [0.5, 1.0] {
-                    let rail = |j: usize, dy: f64| [points[j].0, ys[j] + up + dy, points[j].1];
-                    let (a0, a1, b0, b1) = (rail(k, 0.0), rail(k, 0.1), rail(k + 1, 0.0), rail(k + 1, 0.1));
+                if detail.form == Some(FenceForm::Bars) {
+                    let (a, b) = (points[k], points[k + 1]);
+                    let count = ((b.0 - a.0).hypot(b.1 - a.1) / 0.38).ceil().min(18.) as usize;
+                    for i in 1..count {
+                        if 2 * i == count {
+                            continue;
+                        }
+                        let t = i as f64 / count as f64;
+                        let base = [a.0 + (b.0 - a.0) * t, ys[k] + (ys[k + 1] - ys[k]) * t, a.1 + (b.1 - a.1) * t];
+                        super::venue::post(mesh, base, fence_height * 0.95, 0.065, wood);
+                    }
+                }
+                let bands: &[(f64, f64)] = if panel { &[(-0.08, 0.93)] } else { &[(0.40, 0.48), (0.80, 0.88)] };
+                for &(bottom, top) in bands {
+                    let rail = |j: usize, h: f64| [points[j].0, ys[j] + h * fence_height, points[j].1];
+                    let (a0, a1, b0, b1) = (rail(k, bottom), rail(k, top), rail(k + 1, bottom), rail(k + 1, top));
                     mesh.quad([a0, b0, b1, a1], [x.0, 0.0, x.1], [c; 4]);
                     mesh.quad([a0, a1, b1, b0], [-x.0, 0.0, -x.1], [c; 4]);
                 }
@@ -398,6 +535,64 @@ pub(super) fn draw(mesh: &mut TriMesh, kind: Boundary, points: &[(f64, f64)], ys
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mapped_fences_retain_surveyed_finish_and_residential_defaults() {
+        let reply = r#"{"elements":[
+            {"id":1,"tags":{"barrier":"fence","fence_type":"bars","material":"steel","height":"185 cm"},"geometry":[{"lat":0,"lon":0},{"lat":0,"lon":0.001}]},
+            {"id":2,"tags":{"barrier":"fence","fence_type":"wood","height":"1,8 m"},"geometry":[{"lat":0,"lon":0},{"lat":0,"lon":0.001}]},
+            {"id":3,"tags":{"barrier":"fence","height":"200"},"geometry":[{"lat":0,"lon":0},{"lat":0,"lon":0.001}]}
+        ]}"#;
+        let boundaries = parse_boundaries(reply).unwrap();
+        let bars = boundaries[0].detail;
+        let boards = boundaries[1].detail;
+        assert_eq!(bars.form, Some(FenceForm::Bars));
+        assert_eq!(bars.material, Some(Material::Metal));
+        assert_eq!(boards.material, Some(Material::Wood));
+        assert!(boundaries[2].detail.empty());
+        assert_eq!(serde_json::from_slice::<Vec<MappedBoundary>>(&serde_json::to_vec(&boundaries).unwrap()).unwrap(), boundaries);
+        let old: MappedBoundary = serde_json::from_str(r#"{"kind":"fence","line":[[0,0],[0,0.001]]}"#).unwrap();
+        let draw = |detail, residential| {
+            let run = Run { kind: Boundary::Fence, points: vec![(0., 0.), (5., 0.)], detail };
+            let mut mesh = TriMesh::default();
+            run.draw(&mut mesh, &run.points, &[0., 0.], 3, false, residential);
+            mesh
+        };
+        let maximum = |m: &TriMesh| m.positions.chunks_exact(3).map(|p| p[1]).fold(0., f32::max);
+        assert!((maximum(&draw(bars, false)) - 1.85).abs() < 0.001);
+        assert!((maximum(&draw(boards, true)) - 1.8).abs() < 0.001);
+        assert!(draw(bars, true).vertices() > draw(boards, true).vertices());
+        assert_eq!(draw(bars, false).positions, draw(bars, true).positions);
+        assert_ne!(draw(boards, true).colors, draw(BoundaryDetail { material: Some(Material::Metal), ..boards }, true).colors);
+        assert!(maximum(&draw(old.detail, true)) > maximum(&draw(old.detail, false)));
+    }
+
+    #[test]
+    fn gate_posts_stay_out_of_the_passage_and_off_chunk_cuts() {
+        let points = [(0., 0.), (5., 0.), (10., 0.)];
+        let gates = BoundaryDetail { gates: [Some(Gate { at: [0., 0.], half: 2. }); 2], form: Some(FenceForm::Panel), ..Default::default() };
+        let fragment = gates.clipped(&points, &points[..2]);
+        assert_eq!(fragment.gates.map(|g| g.is_some()), [true, false]);
+        assert_eq!(fragment.clipped(&points[..2], &points[1..2]).gates, [None, None]);
+        let run = Run { kind: Boundary::Fence, points: points.to_vec(), detail: gates };
+        let mut mesh = TriMesh::default();
+        run.draw(&mut mesh, &points, &[0., 0., 0.], 0, false, false);
+        assert!(mesh.positions.chunks_exact(3).all(|p| (0. ..=10.).contains(&p[0])));
+        for x in [0., 10.] {
+            assert!(mesh.positions.chunks_exact(3).any(|p| (p[0] - x).abs() < 0.4 && p[1] > 1.7));
+        }
+    }
+
+    #[test]
+    fn a_gate_wider_than_its_fence_still_excludes_planting() {
+        let reply = r#"{"elements":[{"id":2,"tags":{"barrier":"gate"},"lat":0,"lon":0},
+            {"tags":{"barrier":"fence"},"nodes":[2,3],"geometry":[{"lat":0,"lon":0},{"lat":0,"lon":0.000001}]}]}"#;
+        let route = crate::gpx::build_route("gate", &[-0.001, 0.001].map(|lon| crate::gpx::RawPoint { lat: 0., lon, ele: None })).unwrap();
+        let scene = crate::world::Scene::new(&route, &crate::world::Scenery { boundaries: parse_boundaries(reply).unwrap(), ..Default::default() });
+        let (x, z) = route.to_local(0., 0.);
+        assert!(scene.near_gate(x, z, 2.));
+        assert!(scene.boundaries.is_empty());
+    }
 
     #[test]
     fn only_a_gate_on_the_mapped_boundary_leaves_an_opening() {
@@ -414,6 +609,14 @@ mod tests {
         assert_eq!(boundaries[0].line.len(), 2);
         assert_eq!(boundaries[1].line.len(), 2);
         assert_eq!(boundaries[2].line.len(), 3);
+        assert_eq!(boundaries[0].detail.gates.map(|g| g.is_some()), [false, true]);
+        assert_eq!(boundaries[1].detail.gates.map(|g| g.is_some()), [true, false]);
+        assert_eq!(boundaries[2].detail.gates, [None, None]);
+        let route = crate::gpx::build_route("gate", &[-0.001, 0.001].map(|lon| crate::gpx::RawPoint { lat: 0., lon, ele: None })).unwrap();
+        let scene = crate::world::Scene::new(&route, &crate::world::Scenery { boundaries: boundaries.clone(), ..Default::default() });
+        let (x, z) = route.to_local(0., 0.);
+        assert!(scene.near_gate(x - 3.99, z, 2.) && scene.near_gate(x + 3.99, z, 2.));
+        assert!(!scene.near_gate(x + 4.01, z, 2.));
         let x = |p: [f64; 2]| p[1] * crate::gpx::M_PER_DEG;
         assert!((x(boundaries[0].line[1]) + 2.).abs() < 0.001);
         assert!((x(boundaries[1].line[0]) - 2.).abs() < 0.001);

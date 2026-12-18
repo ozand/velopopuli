@@ -2655,7 +2655,7 @@ mod scenery {
         assert!(found.iter().all(|p| p.0.abs() > 12.0), "a boundary on the road: {:?}", found.iter().find(|p| p.0.abs() <= 12.0));
 
         // A mapped stone wall 60 m east of the lane: drawn where it is, and no made-up hedges right next to it.
-        let wall = MappedBoundary { kind: Boundary::Wall, line: geo(&route, &[(60.0, 1000.0), (60.0, 1300.0)]) };
+        let wall = MappedBoundary { kind: Boundary::Wall, detail: Default::default(), line: geo(&route, &[(60.0, 1000.0), (60.0, 1300.0)]) };
         let scenery = Scenery { boundaries: vec![wall], way_tags: WAY_TAGS, ..Scenery::default() };
         let mapped = World::with_map(route.clone(), Some(level_ground(&route, 100.0)), 0.0, Some(&scenery), &[]);
         let found = boundary_points(&mapped, 1000.0, 1300.0);

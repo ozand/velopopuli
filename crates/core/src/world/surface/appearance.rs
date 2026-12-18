@@ -20,6 +20,9 @@ struct Split {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct StreetAppearance {
+    // Derived from the stored way at scene preparation, including older caches.
+    #[serde(skip)]
+    pub(crate) service_surface: Option<Surface>,
     pub(crate) lit: Option<bool>,
     condition: i8,
     edges: [Option<Edge>; 2],
@@ -39,6 +42,18 @@ pub(super) fn ride_surface<'a>(tag: &impl Fn(&str) -> Option<&'a str>, highway: 
         tag("cycleway:surface").and_then(Surface::from_osm).or(common)
     } else {
         common
+    }
+}
+
+impl Surface {
+    pub(crate) fn pavement_colour(self) -> [f64; 3] {
+        match self {
+            Self::Asphalt => [0.30, 0.31, 0.33],
+            Self::Concrete => [0.51, 0.51, 0.49],
+            Self::Cobbles => [0.62, 0.58, 0.53],
+            Self::Gravel => [0.55, 0.49, 0.40],
+            Self::Dirt => [0.44, 0.36, 0.27],
+        }
     }
 }
 
@@ -116,15 +131,8 @@ impl StreetAppearance {
     // in the original way orientation, without ever steering the rider into it.
     pub(crate) fn bands(self, width: f64, left_traffic: bool, mut emit: impl FnMut(f64, f64, [f64; 3])) {
         if let Some(split) = self.split {
-            let colour = |s| match s {
-                Surface::Asphalt => [0.30, 0.31, 0.33],
-                Surface::Concrete => [0.51, 0.51, 0.49],
-                Surface::Cobbles => [0.62, 0.58, 0.53],
-                Surface::Gravel => [0.55, 0.49, 0.40],
-                Surface::Dirt => [0.44, 0.36, 0.27],
-            };
-            let cycle = colour(split.cycle);
-            let walk = if split.timber_walk { [0.52, 0.39, 0.26] } else { colour(split.walk) };
+            let cycle = split.cycle.pavement_colour();
+            let walk = if split.timber_walk { [0.52, 0.39, 0.26] } else { split.walk.pavement_colour() };
             let fraction = split.cycle_width / (split.cycle_width + split.walk_width);
             let (a, b, x) = if self.reversed { (walk, cycle, 1. - fraction) } else { (cycle, walk, fraction) };
             let margin = (0.035 / width).min(0.04);

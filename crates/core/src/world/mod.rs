@@ -36,7 +36,7 @@ pub use appearance::Appearance;
 pub use barriers::{barrier_model, BANNER_COLOURS, FENCE as BARRIER_FENCE, LOOKS as BARRIER_LOOKS, SECTION_M as BARRIER_SECTION_M};
 pub use buildings::{overpass_query, parse_overpass, BuildingMesh, BuildingUse, Buildings, Footprint};
 pub use dem::{align_dem, align_dem_with, reconcile_road_profile, Dem, TILE};
-pub use fields::{parse_boundaries, Boundary, MappedBoundary};
+pub use fields::{parse_boundaries, Boundary, BoundaryDetail, MappedBoundary};
 pub use fords::{FORD_DEPTH, FORD_MAX_SPEED, FORD_REACH, FORD_ROLLING};
 pub use height::{HeightField, Probe, BRIDGE, OPEN, TUNNEL};
 pub use landmarks::{landmarks, Landmark};
@@ -378,6 +378,27 @@ impl World {
     pub fn with_buildings(mut self, footprints: &[Footprint]) -> Self {
         self.buildings = Buildings::new(&self.route, &self.field, &self.scene.widths, footprints);
         self
+    }
+
+    /// Blend a lawn into the underlying terrain. The proximity radius never
+    /// outlines a parcel or extends a driveway beyond its surveyed footprint.
+    fn yard_cover(&self, x: f64, z: f64, access: bool) -> Option<([f64; 3], f64)> {
+        let scene = &self.scene;
+        if !self.road_ride
+            || !(access || scene.residential.at(x, z) || scene.allotments.at(x, z))
+            || scene.water.at(x, z)
+            || scene.industrial.at(x, z)
+            || scene.park.at(x, z)
+            || scene.paving.contains((x, z))
+        {
+            return None;
+        }
+        let ((cx, cz), radius) = self.buildings.yard_at(x, z)?;
+        let edge = (x - cx).hypot(z - cz) - radius;
+        let seed = hash2(cx.round() as i32, cz.round() as i32);
+        let lawn = [0.27 + 0.22 * seed, 0.51 + 0.17 * seed, 0.23 + 0.08 * seed];
+        let blend = 1.0 - smoothstep(5., 20., edge);
+        Some((lawn, blend * 0.9))
     }
 
     /// Ground colour for a vertex: meadow, rock on steep faces, scree and snow up high.
@@ -729,11 +750,8 @@ impl World {
                     Some((BED, 0.8))
                 } else if scene.forest.get(li0 + (m + i) as i32, lj0 + (m + j) as i32) {
                     Some((FOREST_FLOOR, 0.7))
-                } else if frontage[p] && self.buildings.near_home(x, z, 12.0) {
-                    // A tended verge is a colour hint, never a new parcel or barrier.
-                    Some(([0.46, 0.63, 0.32], 0.75))
                 } else {
-                    None
+                    self.yard_cover(x, z, frontage[p])
                 };
                 mesh.positions.extend_from_slice(&[x as f32, h[p] as f32, z as f32]);
                 mesh.normals.extend_from_slice(&[(nx / len) as f32, ny as f32, (nz / len) as f32]);
@@ -884,7 +902,12 @@ impl World {
                 return None;
             }
             // Mapped positions were checked against precise road edges during indexing.
-            if !surveyed && (scene.objects.near((tx, tz), 3.5) || ways.clone().any(|s| !s.steel && scenery::to_segment((tx, tz), s.a, s.b) < s.half + 1.6)) {
+            if !surveyed
+                && (scene.water.at(tx, tz)
+                    || scene.near_gate(tx, tz, 2.)
+                    || scene.objects.near((tx, tz), 3.5)
+                    || ways.clone().any(|s| !s.steel && scenery::to_segment((tx, tz), s.a, s.b) < s.half + 1.6))
+            {
                 return None;
             }
             // Over a tunnel the mesh is the floor of its trench; the trees belong on the land above.
@@ -966,7 +989,10 @@ impl World {
         for (n, run) in scene.boundaries.get(&(cx, cz)).into_iter().flatten().enumerate() {
             for points in fields::runs(&run.points, |p, q| clear(p, q, false)) {
                 let ys: Vec<f64> = points.iter().map(ground_at).collect();
-                fields::draw(&mut mesh.buildings, run.kind, &points, &ys, cx.wrapping_mul(7919) ^ cz.wrapping_mul(104_729) ^ n as i32, countryside.warm());
+                let (x, z) = points[points.len() / 2];
+                let residential = self.road_ride && (scene.residential.at(x, z) || scene.allotments.at(x, z) || self.buildings.near_home(x, z, 25.));
+                let seed = cx.wrapping_mul(7919) ^ cz.wrapping_mul(104_729) ^ n as i32;
+                run.draw(&mut mesh.buildings, &points, &ys, seed, countryside.warm(), residential);
             }
         }
         if farmed {
@@ -1116,6 +1142,7 @@ impl World {
         }
         if self.road_ride {
             vegetation::fill(scene, (cx, cz), plant, &mut planted);
+            vegetation::gardens::fill(scene, &self.buildings, (cx, cz), climate, plant, &mut planted);
         }
         planted.sort_by_key(|t| t.0);
         mesh.trees = planted.iter().flat_map(|t| t.1).collect();
@@ -1267,6 +1294,36 @@ impl World {
 mod ground_profile_tests {
     use super::*;
     use crate::gpx::{build_route, RawPoint};
+
+    #[test]
+    fn yard_lawns_follow_homes_across_the_chunk_seam_and_keep_other_land_clear() {
+        let start = RawPoint { lat: 45., lon: 7., ele: Some(100.) };
+        let route = Arc::new(build_route("yards", &[start, RawPoint { lat: 45.006, ..start }]).unwrap());
+        let geo = |x, z| {
+            let (lat, lon) = route.to_lat_lon(x, z);
+            [lat, lon]
+        };
+        let home =
+            |x| Footprint { use_kind: BuildingUse::Home, height: 6.5, ring: vec![geo(x - 5., 50.), geo(x + 5., 50.), geo(x + 5., 60.), geo(x - 5., 60.), geo(x - 5., 50.)], ..Default::default() };
+        let draw = |kind| {
+            let rings = vec![vec![geo(180., 20.), geo(350., 20.), geo(350., 110.), geo(180., 110.)]];
+            let scene = Scenery { areas: vec![Area { kind, rings }], ..Default::default() };
+            World::with_map_course(route.clone(), None, 0., Some(&scene), &[home(CHUNK), home(CHUNK + 70.)], true)
+        };
+        let world = draw(AreaKind::Residential);
+        let lawn = world.yard_cover(CHUNK, 70., false).unwrap();
+        assert_ne!(lawn.0, world.yard_cover(CHUNK + 70., 70., false).unwrap().0);
+        assert!(world.yard_cover(CHUNK, 100., false).is_none());
+        assert!(draw(AreaKind::Allotments).yard_cover(CHUNK, 70., false).is_some());
+        for excluded in [AreaKind::Industrial, AreaKind::Water, AreaKind::Park] {
+            assert!(draw(excluded).yard_cover(CHUNK, 70., true).is_none());
+        }
+        let left = world.chunk(0, 0);
+        let right = world.chunk(1, 0);
+        let at = |i, j| (j * (CELLS + 1) + i) * 3;
+        let (a, b) = (at(CELLS, 7), at(0, 7));
+        assert_eq!(left.colors[a..a + 3], right.colors[b..b + 3]);
+    }
 
     #[test]
     fn nearby_pavement_and_roadbed_use_the_same_profile() {

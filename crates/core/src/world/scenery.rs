@@ -436,6 +436,8 @@ pub struct Scene {
     pub(super) boundaries: HashMap<(i32, i32), Vec<super::fields::Run>>,
     /// Squares `BOUNDARY_CELL` wide that a mapped boundary passes through: no made-up fields near them.
     boundary_cells: HashSet<(i32, i32)>,
+    /// Surveyed entrance centres and half widths, including gates on chunk seams.
+    gates: HashMap<(i32, i32), Vec<(f64, f64, f64)>>,
     pub counts: SceneryCounts,
 }
 
@@ -792,7 +794,10 @@ impl NearbyRoadDetails {
         for way in ways {
             let lanes = way.street.and_then(|street| street.adjacent_lanes);
             let Some(kind) = super::mvt::road_kind(&way.highway, false, false) else { continue };
-            let appearance = way.street.map(|s| s.appearance).unwrap_or_default();
+            let mut appearance = way.street.map(|s| s.appearance).unwrap_or_default();
+            if kind == RoadKind::Service {
+                appearance.service_surface = way.surface;
+            }
             let dimensioned = (!kind.is_path() || kind == RoadKind::Footway || appearance.split_width().is_some()) && (way.width.is_some() || lanes.is_some());
             if kind.is_rail() || (!dimensioned && appearance == StreetAppearance::default()) {
                 continue;
@@ -1498,7 +1503,20 @@ impl Scene {
         let mut capped: HashSet<((i64, i64), RoadKind)> = HashSet::new();
         for (tip, kind) in loose {
             if !kind.is_rail() && capped.insert((node(tip), kind)) {
-                scene.add_cap(&beside, tip, kind, kind.width() / 2.0, kind.marked());
+                let mut appearance = StreetAppearance::default();
+                if kind == RoadKind::Service {
+                    // Carry the adjacent driveway material over the junction tip.
+                    let mut strips = scene
+                        .roads_in((tip.0 / CHUNK).floor() as i32, (tip.1 / CHUNK).floor() as i32)
+                        .filter(|s| s.kind == kind && !s.cap && (s.a == tip || s.b == tip))
+                        .filter_map(|s| s.appearance.service_surface);
+                    if let Some(first) = strips.next() {
+                        if strips.all(|s| s == first) {
+                            appearance.service_surface = Some(first);
+                        }
+                    }
+                }
+                scene.add_cap(&beside, tip, kind, kind.width() / 2.0, kind.marked(), appearance);
             }
         }
         // Parallel carriageways, tram tracks and sidewalks can all be inside a
@@ -1565,6 +1583,14 @@ impl Scene {
         scene.counts.overbridges = scene.overbridges.len();
 
         for b in &scenery.boundaries {
+            for gate in b.detail.gates.iter().flatten() {
+                let (x, z) = route.to_local(gate.at[0], gate.at[1]);
+                let key = ((x / BOUNDARY_CELL).floor() as i32, (z / BOUNDARY_CELL).floor() as i32);
+                let entrances = scene.gates.entry(key).or_default();
+                if !entrances.contains(&(x, z, gate.half)) {
+                    entrances.push((x, z, gate.half));
+                }
+            }
             let line = resample(&local(&b.line), super::fields::PIECE);
             for w in line.windows(2) {
                 let middle = ((w[0].0 + w[1].0) / 2.0, (w[0].1 + w[1].1) / 2.0);
@@ -1572,10 +1598,11 @@ impl Scene {
             }
             let chunk_of = |p: (f64, f64), q: (f64, f64)| (((p.0 + q.0) / 2.0 / super::CHUNK).floor() as i32, ((p.1 + q.1) / 2.0 / super::CHUNK).floor() as i32);
             let mut keys: Vec<(i32, i32)> = line.windows(2).map(|w| chunk_of(w[0], w[1])).collect();
+            keys.sort_unstable();
             keys.dedup();
             for key in keys {
                 for points in super::fields::runs(&line, |p, q| chunk_of(p, q) == key) {
-                    scene.boundaries.entry(key).or_default().push(super::fields::Run { kind: b.kind, points });
+                    scene.boundaries.entry(key).or_default().push(super::fields::Run { kind: b.kind, detail: b.detail.clipped(&line, &points), points });
                 }
             }
         }
@@ -1909,13 +1936,13 @@ impl Scene {
             // A bend too sharp to mitre is rounded off with a patch.
             let (u, v) = headings(i);
             if !kind.is_rail() && u.0 * v.0 + u.1 * v.1 < 0.3 {
-                self.add_cap(beside, a, kind, ha, edged);
+                self.add_cap(beside, a, kind, ha, edged, appearance);
             }
         }
     }
 
     /// A round patch of a road's surface (and of its edge line, if it has one).
-    fn add_cap(&mut self, beside: &Beside, at: (f64, f64), kind: RoadKind, half: f64, edged: bool) {
+    fn add_cap(&mut self, beside: &Beside, at: (f64, f64), kind: RoadKind, half: f64, edged: bool, appearance: StreetAppearance) {
         let cap = |half: f64, casing: bool| RoadStrip {
             a: at,
             b: at,
@@ -1929,7 +1956,7 @@ impl Scene {
             casing,
             cap: true,
             lanes: None,
-            appearance: StreetAppearance::default(),
+            appearance,
             profile_segment: None,
         };
         if edged {
@@ -2049,6 +2076,15 @@ impl Scene {
             self.overbridges.push(Overbridge { line, width: bridge.width(), deck: top + HEADROOM, rail: bridge.kind.is_rail() });
         }
         spare
+    }
+
+    /// Keep generated vegetation out of an entrance plus its verge.
+    pub(super) fn near_gate(&self, x: f64, z: f64, margin: f64) -> bool {
+        if self.gates.is_empty() {
+            return false;
+        }
+        let (i, j) = ((x / BOUNDARY_CELL).floor() as i32, (z / BOUNDARY_CELL).floor() as i32);
+        (-1..=1).any(|di| (-1..=1).any(|dj| self.gates.get(&(i + di, j + dj)).is_some_and(|gates| gates.iter().any(|&(u, v, half)| (x - u).hypot(z - v) < half + margin))))
     }
 
     /// Whether a mapped hedge, wall or fence passes within about `BOUNDARY_CELL` of `(x, z)`.
