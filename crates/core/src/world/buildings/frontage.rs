@@ -1,10 +1,10 @@
 //! Small, render-only features on one street-facing exterior wall.
-//! Keep all dimensions in wall metres, independent of the window atlas.
+//! Size trim in wall metres and align it to the existing window bays.
 use super::{Building, BuildingMesh, BuildingUse};
 
 type Point = (f64, f64);
 
-pub(super) fn draw(mesh: &mut BuildingMesh, b: &Building, [a, c]: [Point; 2], [low, high, top]: [f64; 3], bays: f64, roof: [f32; 3]) {
+pub(super) fn draw(mesh: &mut BuildingMesh, b: &Building, [a, c]: [Point; 2], [low, high, top]: [f64; 3], [bays, pitch, window_base]: [f64; 3], roof: [f32; 3]) {
     let utility = b.use_kind == BuildingUse::Utility;
     if !(utility || b.use_kind == BuildingUse::Home)
         || b.part
@@ -29,6 +29,8 @@ pub(super) fn draw(mesh: &mut BuildingMesh, b: &Building, [a, c]: [Point; 2], [l
     let stone = [0.19, 0.18, 0.16];
     let trim = [0.73, 0.67, 0.54];
     let timber = if b.seed & 1 == 0 { [0.15, 0.065, 0.027] } else { [0.065, 0.10, 0.095] };
+    // Use the existing per-building seed. Never alter the surveyed finishes.
+    let style = b.seed.unsigned_abs() % 3;
     let bottom = low - 0.08;
     panel(0., length, bottom, high + 0.31, 0.025, stone);
     panel(0., length, top - 0.18, top - 0.02, 0.025, roof);
@@ -40,13 +42,52 @@ pub(super) fn draw(mesh: &mut BuildingMesh, b: &Building, [a, c]: [Point; 2], [l
         let head = high + 2.32;
         panel(x - half - 0.10, x + half + 0.10, bottom, head + 0.1, 0.045, trim);
         panel(x - half, x + half, bottom, head, 0.065, timber);
-        panel(x - 0.045, x + 0.045, bottom, head, 0.085, stone);
+        if style == 1 {
+            // Sectional garage door with horizontal seams and a strip of glazing.
+            for k in 1..5 {
+                let y = high + 0.44 * k as f64;
+                panel(x - half, x + half, y, y + 0.04, 0.085, stone);
+            }
+            panel(x - half * 0.78, x + half * 0.78, head - 0.47, head - 0.26, 0.085, [0.18, 0.24, 0.30]);
+        } else {
+            panel(x - 0.045, x + 0.045, bottom, head, 0.085, stone);
+            if style == 2 {
+                // Battens across the paired leaves of a store.
+                for y in [high + 0.45, head - 0.45] {
+                    panel(x - half, x + half, y, y + 0.11, 0.095, trim);
+                }
+            }
+        }
         return;
     }
 
-    // Window panes occupy the middle of a bay. Use the clear wall between
-    // adjacent panes, or the end of a single bay only when there is room.
     let bay = length / bays;
+    // The shared window atlas occupies the middle 26/64 of each bay.
+    // Keep trim outside the panes and clear of the doorway between bays.
+    if style != 0 && bays <= 6. && bay >= 3.2 {
+        let rows = ((top - window_base) / pitch).round().min(3.) as usize;
+        for row in 0..rows {
+            let y = top - row as f64 * pitch;
+            let sill = y - 0.8 * pitch;
+            if sill < high + 0.32 {
+                continue;
+            }
+            for i in 0..bays as usize {
+                let centre = (i as f64 + 0.5) * bay;
+                let half = bay * 0.21;
+                if style == 1 {
+                    let wing = (bay * 0.29 - 0.70).min(0.42);
+                    panel(centre - half - wing, centre - half, sill, y - 0.23 * pitch, 0.035, timber);
+                    panel(centre + half, centre + half + wing, sill, y - 0.23 * pitch, 0.035, timber);
+                } else {
+                    let edge = half + 0.10;
+                    panel(centre - edge, centre + edge, sill - 0.1, sill, 0.045, trim);
+                    panel(centre - edge, centre + edge, y - 0.23 * pitch, y - 0.23 * pitch + 0.14, 0.035, trim);
+                }
+            }
+        }
+    }
+    // Place the door between bays, or at the end of a wide single bay.
     let x = if bays == 1. {
         if bay < 5. {
             return;
@@ -61,11 +102,25 @@ pub(super) fn draw(mesh: &mut BuildingMesh, b: &Building, [a, c]: [Point; 2], [l
     panel(x - 0.54, x + 0.54, bottom, head, 0.065, timber);
     panel(x - 0.36, x + 0.36, head - 0.78, head - 0.2, 0.085, [0.085, 0.15, 0.21]);
 
-    let half = 0.94_f64.min(x - 0.02);
+    let half = (if style == 0 { 0.94_f64 } else { 1.17 }).min(x - 0.02).min(length - x - 0.02);
     let left = x - half;
     let right = x + half;
-    panel(left, right, head + 0.07, head + 0.19, 0.64, roof.map(|v| v * 0.74));
-    let canopy = [at(left, head + 0.34, 0.), at(right, head + 0.34, 0.), at(right, head + 0.19, 0.64), at(left, head + 0.19, 0.64)];
+    let depth = if style == 0 { 0.64 } else { 0.91 };
+    if style == 2 && top - head >= 0.86 {
+        // Small street-facing pediment. Its ridge never touches the main eaves.
+        let eave = head + 0.16;
+        let ridge = eave + 0.45;
+        mesh.triangle([at(left, eave, depth), at(right, eave, depth), at(x, ridge, depth)], normal, [trim; 3], [[0.; 2]; 3]);
+        for side in [left, right] {
+            let slope = [at(side, eave, 0.), at(x, ridge, 0.), at(x, ridge, depth), at(side, eave, depth)];
+            mesh.quad(slope, [0., 1., 0.], [roof; 4]);
+        }
+        let soffit = [at(left, eave, 0.), at(right, eave, 0.), at(right, eave, depth), at(left, eave, depth)];
+        mesh.quad(soffit, [0., -1., 0.], [timber; 4]);
+        return;
+    }
+    panel(left, right, head + 0.07, head + 0.19, depth, roof.map(|v| v * 0.74));
+    let canopy = [at(left, head + 0.34, 0.), at(right, head + 0.34, 0.), at(right, head + 0.19, depth), at(left, head + 0.19, depth)];
     mesh.quad(canopy, [0., 1., 0.], [roof; 4]);
     // Close the soffit and both returns, visible from a rider below the eaves.
     let soffit = canopy.map(|[x, y, z]| [x, y - 0.12, z]);
@@ -114,10 +169,41 @@ mod tests {
     }
 
     #[test]
+    fn seeded_variants_fit_the_original_wall_and_change_windows_and_doors() {
+        let make = |seed, use_kind, span| {
+            let b = Building { use_kind, seed, height: 7., levels: Some(2), measured: true, ..Default::default() };
+            let mut m = BuildingMesh::default();
+            draw(&mut m, &b, [(0., 0.), (span, 0.)], [100., 100., 107.], [3., 3., 101.], [0.2; 3]);
+            m
+        };
+        let home = BuildingUse::Home;
+        let plain = make(0, home, 12.);
+        let shutters = make(1, home, 12.);
+        let gabled = make(2, home, 12.);
+        assert_ne!(plain.positions, shutters.positions);
+        assert_ne!(shutters.positions, gabled.positions);
+        assert_eq!(gabled.positions, make(2, home, 12.).positions);
+        assert!(shutters.positions.chunks_exact(3).any(|p| p[1] > 105. && p[2] < -0.02));
+        assert!(gabled.positions.chunks_exact(3).any(|p| p[1] > 102.69 && p[2] < -0.9));
+        for mesh in [&plain, &shutters, &gabled] {
+            assert!(mesh.positions.chunks_exact(3).all(|p| (0.0..=12.0).contains(&p[0]) && p[1] <= 107. && (-0.92..=0.).contains(&p[2])));
+            assert!(mesh.vertices() <= 3 * (20 + 3 * 2 * 4));
+            assert!(mesh.uvs.iter().all(|v| *v == 0.));
+        }
+        let utility = BuildingUse::Utility;
+        assert_ne!(make(0, utility, 5.).positions, make(1, utility, 5.).positions);
+        assert_ne!(make(1, utility, 5.).positions, make(2, utility, 5.).positions);
+        for seed in 0..3 {
+            assert_eq!(make(seed, BuildingUse::Apartments, 20.).vertices(), 0);
+            assert!(make(seed, utility, 5.).vertices() <= 54);
+        }
+    }
+
+    #[test]
     fn utility_doors_are_grounded_and_unsafe_entrances_are_skipped() {
         let make = |b: &Building, heights| {
             let mut m = BuildingMesh::default();
-            draw(&mut m, b, [(0., 0.), (5., 0.)], heights, 1., [0.2; 3]);
+            draw(&mut m, b, [(0., 0.), (5., 0.)], heights, [1., 3., heights[2]], [0.2; 3]);
             m
         };
         let mut b = Building { use_kind: BuildingUse::Utility, height: 3., ..Default::default() };

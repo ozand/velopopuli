@@ -184,12 +184,19 @@ impl Buildings {
             return;
         }
         let mut district = District::default();
+        // The outskirts can extend beyond mapped housing polygons. Only use
+        // this wider area for planting, never for estimating a building's use.
+        let mut outskirts = HashSet::new();
         for place in labels.iter().filter(|l| matches!(l.kind.as_str(), "village" | "hamlet")) {
             let at = route.to_local(place.at[0], place.at[1]);
             let (x, z) = cell(at);
-            for i in x - 6..=x + 6 {
-                for j in z - 6..=z + 6 {
-                    if ((i as f64 + 0.5) * CELL - at.0).hypot((j as f64 + 0.5) * CELL - at.1) <= 600. {
+            for i in x - 14..=x + 14 {
+                for j in z - 14..=z + 14 {
+                    let d = ((i as f64 + 0.5) * CELL - at.0).hypot((j as f64 + 0.5) * CELL - at.1);
+                    if d <= 1400. {
+                        outskirts.insert((i, j));
+                    }
+                    if d <= 600. {
                         district.rural.insert((i, j));
                     }
                 }
@@ -198,6 +205,7 @@ impl Buildings {
         for b in self.by_chunk.values().flatten() {
             district.observe(b);
         }
+        let mut groups = HashMap::<_, u8>::new();
         for b in self.by_chunk.values_mut().flatten() {
             let (x, z) = b.centre;
             let zone = if scene.industrial.at(x, z) {
@@ -211,9 +219,39 @@ impl Buildings {
             };
             district.apply(b, zone);
             self.yards.index(b);
+            if b.part || b.min_height > 0. || b.height > 11. || !matches!(b.use_kind, BuildingUse::Home | BuildingUse::Unknown) {
+                continue;
+            }
+            let (i, j) = cell(b.centre);
+            for u in i - 2..=i + 2 {
+                for v in j - 2..=j + 2 {
+                    let key = (u, v);
+                    if !outskirts.contains(&key) {
+                        continue;
+                    }
+                    let d = ((u as f64 + 0.5) * CELL - x).hypot((v as f64 + 0.5) * CELL - z);
+                    if d <= 175. {
+                        let count = groups.entry(key).or_default();
+                        *count = count.saturating_add(1);
+                        if *count == 3 && district.typical(key).unwrap_or(1) <= 3 {
+                            self.verges.insert(key);
+                        }
+                    }
+                }
+            }
         }
         // Reuse the same local settlement evidence for vegetation.
         self.villages = district.rural;
+    }
+
+    pub(in crate::world) fn rural_verge(&self, p: (f64, f64)) -> bool {
+        self.verges.contains(&cell(p))
+    }
+
+    pub(in crate::world) fn has_verges(&self, x: f64, z: f64, size: f64) -> bool {
+        let (i, j) = cell((x, z));
+        let (u, v) = cell((x + size, z + size));
+        (i..=u).any(|a| (j..=v).any(|b| self.verges.contains(&(a, b))))
     }
 
     pub(in crate::world) fn village_at(&self, p: (f64, f64)) -> bool {

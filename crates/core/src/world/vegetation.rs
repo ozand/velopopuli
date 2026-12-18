@@ -299,4 +299,66 @@ mod tests {
         s.labels.push(crate::world::Label { kind: "village".into(), name: String::new(), at: geo(&r, 120., 120.) });
         assert!((25..=210).contains(&count(&s)));
     }
+
+    #[test]
+    fn rural_approaches_require_a_settlement_a_group_and_a_road() {
+        let r = route();
+        let mut scene = street_scene(&r, &[]);
+        let mut houses = cottages(&r);
+        for b in &mut houses {
+            b.use_kind = crate::world::BuildingUse::Unknown;
+            b.height = 7.;
+        }
+        let count = |s: &Scenery, b: &[Footprint]| {
+            let world = World::with_map_course(r.clone(), None, 0., Some(s), b, true);
+            let mut out = Vec::new();
+            gardens::shelter(
+                &world.scene,
+                &world.buildings,
+                (0, 0),
+                crate::world::TreeClimate { lat: 48., tree_line: 1700. },
+                |x, z| ((z - 50.).abs() > 6. && !(80. ..100.).contains(&x)).then_some(0.),
+                &mut out,
+            );
+            assert!(out.iter().all(|(_, p)| !(80. ..100.).contains(&p[0]) && (p[2] - 50.).abs() > 6. && (p[2] - 50.).abs() <= 25.));
+            out
+        };
+        assert!(count(&scene, &houses).is_empty());
+        scene.labels.push(crate::world::Label { kind: "hamlet".into(), name: String::new(), at: geo(&r, 110., -920.) });
+        assert!(count(&scene, &houses[..1]).is_empty());
+        let first = count(&scene, &houses);
+        assert!(first.iter().any(|(k, _)| *k == BUSH) && first.iter().any(|(k, _)| *k != BUSH));
+        houses.reverse();
+        assert_eq!(first, count(&scene, &houses));
+        scene.roads.clear();
+        assert!(count(&scene, &houses).is_empty());
+    }
+
+    #[test]
+    fn mixed_village_planting_has_a_budget_and_respects_paving_and_gate_clearance() {
+        let r = route();
+        let mut s = street_scene(&r, &[120.]);
+        s.labels.push(crate::world::Label { kind: "village".into(), name: String::new(), at: geo(&r, 100., 100.) });
+        let gate = geo(&r, 80., 62.);
+        let a = geo(&r, 30., 62.);
+        let b = geo(&r, 200., 62.);
+        let reply = serde_json::json!({"elements":[
+            {"id":5,"lat":gate[0],"lon":gate[1],"tags":{"barrier":"gate","width":"5"}},
+            {"id":10,"tags":{"barrier":"fence"},"nodes":[4,5,6],"geometry":[
+             {"lat":a[0],"lon":a[1]},{"lat":gate[0],"lon":gate[1]},{"lat":b[0],"lon":b[1]}]}]});
+        s.boundaries = crate::world::parse_boundaries(&reply.to_string()).unwrap();
+        s.areas.push(Area { kind: AreaKind::Allotments, rings: vec![rect(&r, (-20., 0.), (250., 240.))] });
+        s.areas.push(Area { kind: AreaKind::Water, rings: vec![rect(&r, (0., 65.), (30., 170.))] });
+        let world = World::with_map_course(r.clone(), None, 0., Some(&s), &cottages(&r), true);
+        let chunk = world.chunk(0, 0);
+        assert_eq!(chunk.trees, world.chunk(0, 0).trees);
+        for p in chunk.trees.chunks_exact(TREE_FLOATS) {
+            let (x, z) = (p[0] as f64, p[2] as f64);
+            assert!(!world.scene.near_gate(x, z, 2.) && !world.scene.water.at(x, z) && !world.buildings.covers(x, z));
+            assert!((z - 50.).abs() >= 4.5);
+        }
+        let mut out = vec![];
+        gardens::shelter(&world.scene, &world.buildings, (0, 0), crate::world::TreeClimate { lat: 48., tree_line: 1700. }, |_, _| Some(0.), &mut out);
+        assert!((50..=200).contains(&out.len()));
+    }
 }

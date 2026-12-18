@@ -411,6 +411,17 @@ pub(super) fn draw(mesh: &mut TriMesh, kind: Boundary, points: &[(f64, f64)], ys
     draw_detail(mesh, kind, points, ys, seed, warm, BoundaryDetail::default());
 }
 
+/// Decorative frontages never become survey records or gate posts.
+pub(super) fn draw_front(mesh: &mut TriMesh, points: &[(f64, f64); 3], ys: &[f64; 3], seed: f64) {
+    let detail = BoundaryDetail {
+        form: Some(if seed < 0.32 { FenceForm::Rail } else { FenceForm::Panel }),
+        material: Some(if seed > 0.82 { Material::Metal } else { Material::Wood }),
+        height: Some((1.05 + 0.52 * seed) as f32),
+        ..Default::default()
+    };
+    draw_detail(mesh, Boundary::Fence, points, ys, (seed * 1_000_000.) as i32, false, detail);
+}
+
 fn draw_detail(mesh: &mut TriMesh, kind: Boundary, points: &[(f64, f64)], ys: &[f64], seed: i32, warm: bool, detail: BoundaryDetail) {
     let n = points.len();
     if n < 2 {

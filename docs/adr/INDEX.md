@@ -24,3 +24,4 @@
 | [ADR-020](ADR-020-osm-network.md) Keep surveyed road identity and reuse complete map responses | Accepted |
 | [ADR-021](ADR-021-building-scale.md) Separate surveyed building use from derived neighbourhood scale | Accepted |
 | [ADR-022](ADR-022-village-yards.md) Separate mapped enclosures from residential planting | Accepted |
+| [ADR-023](ADR-023-rural-detail.md) Distinguish inferred rural detail from surveyed features | Accepted |

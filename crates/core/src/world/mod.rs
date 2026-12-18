@@ -9,6 +9,7 @@ mod buildings;
 mod dem;
 mod fields;
 mod fords;
+mod front_fences;
 mod height;
 mod landmarks;
 mod mesh;
@@ -31,6 +32,7 @@ mod vegetation;
 mod venue;
 mod water_clip;
 mod water_levels;
+mod yard_objects;
 
 pub use appearance::Appearance;
 pub use barriers::{barrier_model, BANNER_COLOURS, FENCE as BARRIER_FENCE, LOOKS as BARRIER_LOOKS, SECTION_M as BARRIER_SECTION_M};
@@ -1143,6 +1145,15 @@ impl World {
         if self.road_ride {
             vegetation::fill(scene, (cx, cz), plant, &mut planted);
             vegetation::gardens::fill(scene, &self.buildings, (cx, cz), climate, plant, &mut planted);
+            let front_fences = front_fences::draw(self, (cx, cz), &planted, &mut mesh.buildings, plant);
+            let yard_objects = yard_objects::draw(self, (cx, cz), &planted, &mut mesh.buildings, plant, &front_fences);
+            let verge_ground = |x: f64, z: f64| {
+                if front_fences.iter().any(|f| f.near((x, z), 1.5)) || yard_objects.iter().any(|&((u, v), radius)| (x - u).hypot(z - v) < radius + 1.5) {
+                    return None;
+                }
+                plant(x, z)
+            };
+            vegetation::gardens::shelter(scene, &self.buildings, (cx, cz), climate, verge_ground, &mut planted);
         }
         planted.sort_by_key(|t| t.0);
         mesh.trees = planted.iter().flat_map(|t| t.1).collect();

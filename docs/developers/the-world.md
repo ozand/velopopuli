@@ -153,11 +153,21 @@ The application recomputes old estimates at load time, including offline. Older 
 
 ### Residential gardens and entrances
 
-[Gardens](../../crates/core/src/world/vegetation/gardens.rs) use a local index of low-rise homes. Road Ride samples a global 10 m grid with deterministic offsets. Mapped allotments and residential land near a village or hamlet can support extra greenery even where there are no individual tree records. Forests and parks retain their own planting rules. Buildings, paved surfaces, mapped ways, water, surveyed objects and gate openings take precedence. Each chunk adds at most 210 garden plants, including short groups of shrubs along suitable frontages. The groups leave a gap in front of the home and stop near mapped boundaries and accesses. They are illustrative planting, not a reconstruction of property lines.
+[Gardens](../../crates/core/src/world/vegetation/gardens.rs) use a local index of low-rise homes. Road Ride samples a global 10 m grid with deterministic offsets. Mapped allotments and residential land near a village or hamlet can support extra greenery even where there are no individual tree records. Forests and parks retain their own planting rules. Buildings, paved surfaces, mapped ways, water, surveyed objects and gate openings take precedence. The initial pass adds at most 210 garden plants per chunk, including short groups of shrubs along suitable frontages. The groups leave a gap in front of the home and stop near mapped boundaries and accesses. They are illustrative planting, not a reconstruction of property lines.
 
 The terrain uses a fading lawn colour around eligible houses with residential, allotment or access evidence. Driveway material follows the mapped service road. The renderer uses the same road geometry at bends. An entrance, trim and a small canopy can appear on one suitable outward wall of a home. A low utility building can have paired doors. The visible side is estimated from the route. Courtyards, raised parts, tall or steep facades are excluded.
 
 The existing Overpass corridor includes driveways and keeps optional fence type, material, height and gate positions. A mapped fence near a home can use a panel finish if no type is supplied. Open bars approximate wire mesh. Posts at surveyed openings are distinct from the ends created by clipping a fence at a chunk edge. Older records remain usable until the route refreshes its detail. See [ADR-022](../adr/ADR-022-village-yards.md).
+
+### Rural approaches and small yard details
+
+A second vegetation pass handles low-rise groups beyond the housing polygons. Within 1.4 km of a mapped village or hamlet, a 100 m cell needs at least three eligible low buildings within 175 m of its centre. A local median above three floors rules it out. This wider context affects planting only. A 5 m candidate grid blends trees and shrubs near streets or gardens, with irregular gaps and at most 200 extra plants per chunk. An isolated building in a field does not qualify.
+
+[Short fence sections](../../crates/core/src/world/front_fences.rs) can appear beside a home in a village or allotment, along a mapped minor road with an open approach. A surveyed boundary suppresses estimates nearby. The chunk containing the house owns the choice of side. At most one short section appears per eligible home, with at most 24 sections per chunk. These are decorative, never closed property outlines.
+
+[Small yard objects](../../crates/core/src/world/yard_objects.rs) use a separate budget of 12 per chunk. Cars need a service road, a nearby home, enough space and reasonably level wheel contacts. Mailboxes can also appear on minor streets. Additional planting gives these objects and fences clearance. [Entrance details](../../crates/core/src/world/buildings/frontage.rs) vary the canopy, window trim, shutters and utility door style on suitable low-rise frontages. The building envelope, GPX, surveyed entrances and routing data remain unchanged.
+
+All estimates are visual only and use the existing map response. See [ADR-023](../adr/ADR-023-rural-detail.md).
 
 ## Road and pavement heights
 
