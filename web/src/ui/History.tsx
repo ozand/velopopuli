@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { errorText } from '../bridge'
 import { fmtDist, fmtEle, fmtTime, levelFor } from '../core/fmt'
 import { api, useBadges, useSettings } from '../state'
@@ -14,8 +14,10 @@ export function History({ profile, onProfileChange }: { profile: Profile; onProf
   const { settings } = useSettings()
   const [rides, setRides] = useState<RideSummary[]>()
   const [fitnessRevision, setFitnessRevision] = useState(0)
+  const [pendingRide, setPendingRide] = useState<RideSummary | null>(null)
   const [deleting, setDeleting] = useState(false)
   const [error, setError] = useState('')
+  const deleteDialog = useRef<HTMLDialogElement>(null)
   const level = levelFor(profile.xp)
   const badges = useBadges()
   const u = settings.units
@@ -35,15 +37,29 @@ export function History({ profile, onProfileChange }: { profile: Profile; onProf
     }
   }, [])
 
-  const remove = async (ride: RideSummary): Promise<void> => {
-    if (deleting || !confirm(`Delete “${ride.routeName}” (${rideDate(ride)}) from Progress? Saved files and external uploads are kept.`)) return
+  useEffect(() => {
+    const dialog = deleteDialog.current
+    if (!dialog) return
+    if (pendingRide && !dialog.open) dialog.showModal()
+    if (!pendingRide && dialog.open) dialog.close()
+  }, [pendingRide])
+
+  const cancelDeletion = (): void => {
+    if (deleting) return
+    setPendingRide(null)
+    setError('')
+  }
+
+  const remove = async (): Promise<void> => {
+    if (!pendingRide || deleting) return
     setDeleting(true)
     setError('')
     try {
-      const updated = await api.ride.remove(ride.id)
+      const updated = await api.ride.remove(pendingRide.id)
       setRides(updated.rides)
       onProfileChange(updated.profile)
       setFitnessRevision((current) => current + 1)
+      setPendingRide(null)
     } catch (err) {
       setError(`Could not delete the ride: ${errorText(err)}`)
     } finally {
@@ -93,7 +109,7 @@ export function History({ profile, onProfileChange }: { profile: Profile; onProf
       </div>
 
       <h2>Rides</h2>
-      {error && (
+      {error && !pendingRide && (
         <div className="error" role="alert">
           {error}
         </div>
@@ -120,13 +136,45 @@ export function History({ profile, onProfileChange }: { profile: Profile; onProf
               <button className="ghost" onClick={() => void api.revealFile(r.filePath)}>
                 File
               </button>
-              <button className="danger" disabled={deleting} onClick={() => void remove(r)}>
+              <button className="danger" onClick={() => setPendingRide(r)}>
                 Delete
               </button>
             </div>
           </div>
         ))}
       </div>
+      <dialog
+        ref={deleteDialog}
+        className="modal ride-delete-dialog"
+        aria-labelledby="ride-delete-title"
+        aria-describedby="ride-delete-description"
+        onCancel={(event) => {
+          event.preventDefault()
+          cancelDeletion()
+        }}
+      >
+        {pendingRide && (
+          <>
+            <h2 id="ride-delete-title">Delete ride?</h2>
+            <p id="ride-delete-description">
+              Remove <strong>{pendingRide.routeName}</strong> ({rideDate(pendingRide)}) from Progress? Saved FIT files and external uploads are kept.
+            </p>
+            {error && (
+              <div className="error" role="alert">
+                {error}
+              </div>
+            )}
+            <div className="row wrap">
+              <button disabled={deleting} onClick={cancelDeletion}>
+                Cancel
+              </button>
+              <button className="danger" disabled={deleting} onClick={() => void remove()}>
+                {deleting ? 'Deleting…' : 'Delete ride'}
+              </button>
+            </div>
+          </>
+        )}
+      </dialog>
     </div>
   )
 }

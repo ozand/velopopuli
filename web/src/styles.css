@@ -448,6 +448,15 @@ textarea:focus {
 .gpx-review li + li {
   margin-top: 6px;
 }
+.ride-delete-dialog {
+  color: var(--text);
+}
+.ride-delete-dialog::backdrop {
+  background: rgba(12, 15, 10, 0.6);
+}
+.ride-delete-dialog h2 {
+  margin-top: 0;
+}
 .modal.resume-ride h2 {
   margin-top: 0;
 }
