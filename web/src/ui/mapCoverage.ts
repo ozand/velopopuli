@@ -16,7 +16,7 @@ export function mapStatus({ tiles, tilesPlanned, planned, buildings, ways, stale
   const guidance = [
     stale && 'Refresh failed. Using saved data.',
     missingTiles && 'Reopen this route to retry missing tiles.',
-    missingDetails && 'Retry missing details after an hour.',
+    missingDetails && 'Retry missing details after five minutes.',
     stale && !missingTiles && !missingDetails && 'Check your connection and retry later.'
   ]
     .filter(Boolean)

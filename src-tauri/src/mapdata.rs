@@ -47,7 +47,7 @@ const MAX_BUILDINGS: usize = 80_000;
 /// The map changes slowly; refresh a route's buildings twice a year. Outline-only
 /// data is retried sooner, in the hope of getting the detailed version next time.
 const MAX_AGE_MS: u64 = 180 * 86_400_000;
-const DETAIL_RETRY_MS: u64 = 60 * 60 * 1000;
+const DETAIL_RETRY_MS: u64 = 5 * 60 * 1000;
 const FORMAT: u32 = 7;
 const SCENERY_FORMAT: u32 = 9;
 
@@ -310,10 +310,10 @@ impl<T> StretchBatch<T> {
 }
 
 async fn fetch_stretches<T>(
+    layer: &str,
     http: &reqwest::Client,
     store: &Store,
-    n: usize,
-    step: usize,
+    (n, step): (usize, usize),
     pending: &[usize],
     query: impl Fn(usize, usize) -> String,
     parse: fn(&str) -> Result<T, String>,
@@ -356,7 +356,8 @@ async fn fetch_stretches<T>(
             }
         }
     };
-    let _ = tokio::time::timeout(OVERPASS_BUDGET, requests).await;
+    let expired = tokio::time::timeout(OVERPASS_BUDGET, requests).await.is_err();
+    crate::diag::event("map", format!("Overpass {layer}: {} pending, deadline reached: {expired}", batch.pending.len()));
     // A consistently failing stretch must not starve the rest of the route.
     if !batch.pending.is_empty() {
         batch.pending.rotate_left(1);
@@ -479,7 +480,7 @@ pub async fn load(http: &reqwest::Client, store: &Store, route_id: &str, route: 
     let (overpass, tiles, surfaces) = tokio::join!(
         async {
             if need_buildings {
-                Some(fetch_stretches(http, store, route.n, step, building_pending, |a, b| overpass_query(route, a, b, RADIUS_M, SPACING_M), parse_overpass).await)
+                Some(fetch_stretches("buildings", http, store, (route.n, step), building_pending, |a, b| overpass_query(route, a, b, RADIUS_M, SPACING_M), parse_overpass).await)
             } else {
                 None
             }
@@ -487,7 +488,7 @@ pub async fn load(http: &reqwest::Client, store: &Store, route_id: &str, route: 
         tiles::fetch(http, &requested),
         async {
             if need_surfaces {
-                Some(fetch_stretches(http, store, route.n, step, way_pending, |a, b| way_query(route, a, b, SURFACE_RADIUS_M, SURFACE_SPACING_M), parse_way_details).await)
+                Some(fetch_stretches("ways", http, store, (route.n, step), way_pending, |a, b| way_query(route, a, b, SURFACE_RADIUS_M, SURFACE_SPACING_M), parse_way_details).await)
             } else {
                 None
             }

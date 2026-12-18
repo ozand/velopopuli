@@ -16,7 +16,7 @@ test('a tile failure is visible even if every detail request succeeded', () => {
 test('incomplete detail requests and failed refreshes have separate guidance', () => {
   const partial = mapStatus({ ...complete, ways: 2 })
   assert.equal(partial.warning, true)
-  assert.match(partial.guidance, /hour/)
+  assert.match(partial.guidance, /five minutes/)
   assert.doesNotMatch(partial.guidance, /tiles/)
   const cached = mapStatus({ ...complete, stale: true })
   assert.equal(cached.warning, true)
@@ -24,7 +24,7 @@ test('incomplete detail requests and failed refreshes have separate guidance', (
   const both = mapStatus({ ...complete, tiles: 50, buildings: 0, stale: true })
   assert.match(both.guidance, /Refresh failed/)
   assert.match(both.guidance, /tiles/)
-  assert.match(both.guidance, /hour/)
+  assert.match(both.guidance, /five minutes/)
 })
 
 test('empty map replies, outlines with no height and disabled layers do not trigger warnings', () => {
