@@ -318,6 +318,8 @@ impl Ground<'_> {
             STEEL
         } else if strip.casing && !(self.on_apron)(strip.a) && !(self.on_apron)(strip.b) {
             PAINT
+        } else if self.road_ride && strip.kind == super::RoadKind::Service {
+            strip.appearance.service_surface.map_or_else(|| strip.kind.colour(), super::Surface::pavement_colour)
         } else {
             strip.kind.colour()
         }
@@ -594,6 +596,44 @@ impl Ground<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mapped_driveway_material_applies_only_to_the_existing_strip() {
+        use crate::gpx::{build_route, RawPoint};
+        use crate::world::{parse_ways, Road, RoadKind, Scenery, Surface, World};
+        use serde_json::json;
+        use std::sync::Arc;
+        let start = RawPoint { lat: 45., lon: 7., ele: Some(100.) };
+        let route = Arc::new(build_route("driveway", &[start, RawPoint { lat: 45.006, ..start }]).unwrap());
+        let line = [(30., 20.), (30., 80.), (85., 80.)].map(|(x, z)| {
+            let (lat, lon) = route.to_lat_lon(x, z);
+            [lat, lon]
+        });
+        let geometry = line.map(|[lat, lon]| json!({"lat":lat,"lon":lon}));
+        let draw = |material, mapped| {
+            let ways = parse_ways(&json!({"elements":[{"geometry":geometry,"tags":{"highway":"service","service":"driveway","surface":material}}]}).to_string()).unwrap();
+            let road = Road { kind: RoadKind::Service, line: line.to_vec(), oneway: false, bicycle: None };
+            let scene = Scenery { ways, roads: if mapped { vec![road] } else { vec![] }, ..Default::default() };
+            World::with_map_course(route.clone(), None, 0., Some(&scene), &[], true).chunk(0, 0).roads
+        };
+        let plain = draw("unknown", true);
+        let gravel = draw("gravel", true);
+        assert!(!plain.positions.is_empty());
+        assert_eq!(plain.positions, gravel.positions);
+        assert_ne!(plain.colors, gravel.colors);
+        let tint = Surface::Gravel.pavement_colour().map(|c| c.powf(2.2) as f32);
+        // The vertical roadbed edge keeps its own material. All upward-facing
+        // pavement, including the round patch at the bend, must be gravel.
+        let mut corner = false;
+        for ((pos, normal), colour) in gravel.positions.chunks_exact(3).zip(gravel.normals.chunks_exact(3)).zip(gravel.colors.chunks_exact(3)) {
+            if normal[1] > 0.5 {
+                corner |= pos[0] < 29.9 && pos[2] > 80.1;
+                assert_eq!(colour, tint, "pavement at {pos:?}");
+            }
+        }
+        assert!(corner);
+        assert!(draw("gravel", false).positions.is_empty());
+    }
 
     #[test]
     fn surveyed_lighting_only_changes_the_colour_of_the_existing_street() {

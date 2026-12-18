@@ -1,6 +1,8 @@
 //! Conservative infill in mapped parks and gaps in street planting.
 //! Never extrapolate a row along an untagged stretch of bare pavement.
 
+pub(super) mod gardens;
+
 use super::{
     height::hash2,
     scenery::{to_segment, RoadStrip},
@@ -215,5 +217,86 @@ mod tests {
             assert_eq!(kind, BROADLEAF);
             assert!(t[0] >= 40. && (t[2] - 50.).abs() >= 5.5 && (t[2] - 50.).abs() < 12.);
         }
+    }
+
+    fn cottages(r: &Route) -> Vec<Footprint> {
+        (0..13)
+            .map(|i| {
+                let x = 20. + i as f64 * 27.;
+                Footprint { id: i, use_kind: crate::world::BuildingUse::Home, height: 6.5, ring: rect(r, (x - 5., 70.), (x + 5., 82.)), ..Default::default() }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn home_gardens_repeat_across_chunks_without_occupying_water_or_access() {
+        let r = route();
+        let homes = cottages(&r);
+        let mut s = street_scene(&r, &[80.]);
+        s.roads.push(Road { kind: RoadKind::Service, oneway: false, bicycle: None, line: vec![geo(&r, 110., 30.), geo(&r, 110., 130.)] });
+        s.areas.push(Area { kind: AreaKind::Water, rings: vec![rect(&r, (150., 55.), (200., 120.))] });
+        let world = World::with_map_course(r.clone(), None, 0., Some(&s), &homes, true);
+        let mut reverse = homes.clone();
+        reverse.reverse();
+        let other = World::with_map_course(r.clone(), None, 0., Some(&s), &reverse, true);
+        let mut points = std::collections::HashSet::new();
+        for cx in [0, 1] {
+            let trees = world.chunk(cx, 0).trees;
+            assert_eq!(trees, other.chunk(cx, 0).trees);
+            for t in trees.chunks_exact(TREE_FLOATS) {
+                let (x, z) = (t[0] as f64, t[2] as f64);
+                assert!(x >= cx as f64 * CHUNK && x < (cx + 1) as f64 * CHUNK);
+                assert!(points.insert((t[0].to_bits(), t[2].to_bits())));
+                assert!(!world.buildings.covers(x, z) && !world.scene.water.at(x, z), "position {x} {z} building={} water={}", world.buildings.covers(x, z), world.scene.water.at(x, z));
+                assert!(to_segment((x, z), (110., 30.), (110., 130.)) >= 3.);
+            }
+        }
+        assert!(points.len() > 20);
+        assert!(world.buildings.yard_at(238., 80.).is_some());
+        assert!(world.buildings.yard_at(242., 80.).is_some());
+    }
+
+    #[test]
+    fn hedge_groups_need_an_open_frontage_and_leave_room_at_a_drive() {
+        let r = route();
+        let homes = cottages(&r);
+        let mut s = street_scene(&r, &[]);
+        s.roads.push(Road { kind: RoadKind::Service, oneway: false, bicycle: None, line: vec![geo(&r, 80., 40.), geo(&r, 80., 110.)] });
+        let runs = |s: &Scenery, homes: &[Footprint]| {
+            let world = World::with_map_course(r.clone(), None, 0., Some(s), homes, true);
+            let mut out = Vec::new();
+            gardens::fill(&world.scene, &world.buildings, (0, 0), crate::world::TreeClimate { lat: 45., tree_line: 1700. }, |_, _| Some(0.), &mut out);
+            assert!(out.len() <= 210);
+            out.windows(2)
+                .filter_map(|pair| {
+                    let p = (pair[0].1[0] as f64, pair[0].1[2] as f64);
+                    let q = (pair[1].1[0] as f64, pair[1].1[2] as f64);
+                    (pair[0].0 == BUSH && pair[1].0 == BUSH && distance(p, q) < 1.5).then_some(p)
+                })
+                .collect::<Vec<_>>()
+        };
+        let open = runs(&s, &homes);
+        assert!(!open.is_empty());
+        assert!(open.iter().all(|&(x, z)| (x - 80.).abs() > 4.5 && z > 55.));
+        assert!(runs(&s, &[]).is_empty());
+        s.boundaries.push(crate::world::MappedBoundary { kind: crate::world::Boundary::Fence, line: vec![geo(&r, 0., 65.), geo(&r, 250., 65.)], detail: Default::default() });
+        assert!(runs(&s, &homes).is_empty());
+    }
+
+    #[test]
+    fn residential_land_alone_does_not_invent_an_urban_garden() {
+        let r = route();
+        let mut s = Scenery::default();
+        s.areas.push(Area { kind: AreaKind::Residential, rings: vec![rect(&r, (-20., 0.), (250., 240.))] });
+        let flats = Footprint { use_kind: crate::world::BuildingUse::Apartments, height: 16., levels: Some(5), ring: rect(&r, (90., 80.), (130., 110.)), ..Default::default() };
+        let count = |s: &Scenery| {
+            let world = World::with_map_course(r.clone(), None, 0., Some(s), std::slice::from_ref(&flats), true);
+            let mut out = Vec::new();
+            gardens::fill(&world.scene, &world.buildings, (0, 0), crate::world::TreeClimate { lat: 45., tree_line: 1700. }, |_, _| Some(0.), &mut out);
+            out.len()
+        };
+        assert_eq!(count(&s), 0);
+        s.labels.push(crate::world::Label { kind: "village".into(), name: String::new(), at: geo(&r, 120., 120.) });
+        assert!((25..=210).contains(&count(&s)));
     }
 }

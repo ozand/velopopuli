@@ -20,7 +20,7 @@ Map data is cached per route in the store (see [Data and diagnostics](data-and-d
 - `buildings-<route id>`: footprints, refreshed after 180 days. Completed 20 km stretches survive a failed request. The next load after one hour retries outstanding stretches, rotating past a failing stretch. Tile outlines fill gaps. Matching uses the extent of the footprint because tile IDs differ from OSM IDs.
 - `scenery-<route id>`: everything else, refreshed after 180 days.
 
-Building format 7 and scenery format 9 use road detail version 18 (`WAY_TAGS`). Keep older caches readable offline and change the corresponding version when adding new tags. Both queries keep completed stretches and retry outstanding stretches on the next load after an hour.
+Building format 7 and scenery format 9 use road detail version 19 (`WAY_TAGS`). Keep older caches readable offline and change the corresponding version when adding new tags. Both queries keep completed stretches and retry outstanding stretches on the next load after an hour.
 
 Open **OSM queries** under the ride mini-map to see how many stretches returned a complete reply for each requested layer. One stretch may cover less than 20 km. A complete reply can be empty. A separate count shows how many cached building outlines and parts have a usable height or storey count, before visibility and route clearance checks. Neither measure estimates the completeness of OpenStreetMap itself.
 
@@ -150,6 +150,14 @@ Lit and unlit parts come back separately (`ride_structures`).
 Low-rise homes can use pitched roofs over simple concave footprints. Mapped roof attributes and courtyard openings take precedence. Material and colour defaults are illustrative. A mapped service road beside a home can tint the verge. Gate and entrance nodes split their own mapped boundary before it is drawn. No parcel perimeter is inferred.
 
 The application recomputes old estimates at load time, including offline. Older detailed records with uncertain measurement provenance keep their dimensions until surveyed dimensions replace them. The next connected refresh retrieves missing building use and boundary nodes. Existing rides need no GPX reimport. See [ADR-021](../adr/ADR-021-building-scale.md).
+
+### Residential gardens and entrances
+
+[Gardens](../../crates/core/src/world/vegetation/gardens.rs) use a local index of low-rise homes. Road Ride samples a global 10 m grid with deterministic offsets. Mapped allotments and residential land near a village or hamlet can support extra greenery even where there are no individual tree records. Forests and parks retain their own planting rules. Buildings, paved surfaces, mapped ways, water, surveyed objects and gate openings take precedence. Each chunk adds at most 210 garden plants, including short groups of shrubs along suitable frontages. The groups leave a gap in front of the home and stop near mapped boundaries and accesses. They are illustrative planting, not a reconstruction of property lines.
+
+The terrain uses a fading lawn colour around eligible houses with residential, allotment or access evidence. Driveway material follows the mapped service road. The renderer uses the same road geometry at bends. An entrance, trim and a small canopy can appear on one suitable outward wall of a home. A low utility building can have paired doors. The visible side is estimated from the route. Courtyards, raised parts, tall or steep facades are excluded.
+
+The existing Overpass corridor includes driveways and keeps optional fence type, material, height and gate positions. A mapped fence near a home can use a panel finish if no type is supplied. Open bars approximate wire mesh. Posts at surveyed openings are distinct from the ends created by clipping a fence at a chunk edge. Older records remain usable until the route refreshes its detail. See [ADR-022](../adr/ADR-022-village-yards.md).
 
 ## Road and pavement heights
 

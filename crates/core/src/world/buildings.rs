@@ -11,7 +11,9 @@ use super::{Appearance, CHUNK};
 use crate::gpx::Route;
 
 mod courtyards;
+mod frontage;
 mod scale;
+mod yards;
 use courtyards::{courtyard_roof, horizontal_face, member_rings};
 pub use scale::BuildingUse;
 
@@ -173,6 +175,8 @@ pub fn overpass_query(route: &Route, from: usize, to: usize, radius_m: f64, spac
 
 #[derive(Default)]
 struct Building {
+    /// Road-facing wall for one illustrative entrance, never a mapped access point.
+    front: Option<usize>,
     use_kind: BuildingUse,
     appearance: Appearance,
     holes: Vec<Vec<(f64, f64)>>,
@@ -260,6 +264,8 @@ const ROAD_CLEARANCE: f64 = 5.5;
 
 #[derive(Default)]
 pub struct Buildings {
+    yards: yards::Yards,
+    villages: std::collections::HashSet<(i32, i32)>,
     by_chunk: HashMap<(i32, i32), Vec<Building>>,
     count: usize,
 }
@@ -308,10 +314,8 @@ impl Buildings {
     /// `widths` is the route's road width per sample (empty: the standard width throughout).
     pub fn new(route: &Route, field: &HeightField, widths: &[f64], footprints: &[Footprint]) -> Self {
         // Clear of the road and the barriers beside it, however wide the road is there.
-        let clear = |x: f64, z: f64| match field.nearest_sample(x, z) {
-            Some((d, i)) => d >= ROAD_CLEARANCE.max(widths.get(i).map_or(0.0, |w| w / 2.0 + 1.8)),
-            None => true,
-        };
+        let outside = |(d, i): (f64, usize)| d >= ROAD_CLEARANCE.max(widths.get(i).map_or(0.0, |w| w / 2.0 + 1.8));
+        let clear = |x: f64, z: f64| field.nearest_sample(x, z).is_none_or(outside);
         let mut out = Buildings::default();
         // Place valid parts first. Only suppress a parent once ground-level
         // parts account for its footprint, even if they came from different requests.
@@ -366,9 +370,19 @@ impl Buildings {
             let centre = (ring.iter().map(|p| p.0).sum::<f64>() / n as f64, ring.iter().map(|p| p.1).sum::<f64>() / n as f64);
             let ground: Vec<(f64, f64)> = ring.iter().map(|p| field.surface(p.0, p.1)).collect();
             // Corners, wall midpoints and the middle must all be clear of the road.
+            let mut front = None;
+            let mut best = f64::INFINITY;
             let mid_clear = (0..n).all(|i| {
                 let (a, b) = (ring[i], ring[(i + 1) % n]);
-                clear((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0)
+                let mid = ((a.0 + b.0) / 2., (a.1 + b.1) / 2.);
+                let Some((d, j)) = field.nearest_sample(mid.0, mid.1) else { return true };
+                let length = (b.0 - a.0).hypot(b.1 - a.1);
+                // Reuse the clearance query. Reject end-on walls and tiny recesses.
+                if d < best && length >= 3.4 && cross(a, b, (route.x[j], route.z[j])) < -0.5 * length * d {
+                    best = d;
+                    front = Some(i);
+                }
+                outside((d, j))
             });
             let centre_blocked = inside(&ring, centre.0, centre.1) && !holes.iter().any(|h| inside(h, centre.0, centre.1)) && !clear(centre.0, centre.1);
             if f.min_height < 4.5 && (ground.iter().any(|g| g.1 < ROAD_CLEARANCE) || !ring.iter().all(|p| clear(p.0, p.1)) || !mid_clear || centre_blocked) {
@@ -390,6 +404,7 @@ impl Buildings {
                 })
                 .collect();
             let building = Building {
+                front,
                 use_kind: if f.legacy_dimension && f.use_kind == BuildingUse::Unknown { BuildingUse::Other } else { f.use_kind },
                 ground: ground.iter().map(|g| g.0).collect(),
                 wall_ground,
@@ -581,10 +596,13 @@ impl Buildings {
                     let plain = if blank { [finish.wall_offset(0.) + PLAIN[0], PLAIN[1]] } else { PLAIN };
                     mesh.triangle([at(a, base), at(c, base), at(c, window_base)], out, [wall_base, wall_base, wall_sill], [plain; 3]);
                     mesh.triangle([at(a, base), at(c, window_base), at(a, window_base)], out, [wall_base, wall_sill, wall_sill], [plain; 3]);
+                    let bays = (length / bay_width).round().max(1.0) as f32;
+                    if ring_idx == 0 && b.front == Some(i) {
+                        frontage::draw(&mut mesh, b, [a, c], [low, high, top], f64::from(bays), roof);
+                    }
                     if window_base < top {
                         // A whole number of window bays per wall. Floor rows stay horizontal and
                         // aligned at the corners, independently of the visible foundation height.
-                        let bays = (length / bay_width).round().max(1.0) as f32;
                         let down = ((top - window_base) / pitch) as f32;
                         let u = finish.wall_offset(bays);
                         mesh.triangle([at(a, window_base), at(c, window_base), at(c, top)], out, [wall_sill, wall_sill, wall_top], [[u, down], [u + bays, down], [u + bays, 0.0]]);
@@ -676,7 +694,7 @@ mod height_tests {
                 seed: 1,
                 ..Default::default()
             };
-            let buildings = Buildings { by_chunk: HashMap::from([((0, 0), vec![b])]), count: 1 };
+            let buildings = Buildings { by_chunk: HashMap::from([((0, 0), vec![b])]), count: 1, ..Default::default() };
             buildings.mesh_on(0, 0, |(x, _)| Some(100. + grade * x))
         };
         let row_count = |mesh: &BuildingMesh| mesh.uvs.chunks_exact(2).map(|uv| uv[1]).fold(0.0, f32::max);
@@ -780,7 +798,7 @@ mod height_tests {
             seed: 1,
             ..Default::default()
         };
-        let buildings = Buildings { by_chunk: HashMap::from([((0, 0), vec![b])]), count: 1 };
+        let buildings = Buildings { by_chunk: HashMap::from([((0, 0), vec![b])]), count: 1, ..Default::default() };
         assert_eq!(buildings.graded_ground((8.0, 8.0), 101.0), 103.0);
         assert_eq!(buildings.graded_ground((70.0, 8.0), 101.0), 101.0);
         let raised = buildings.mesh_on(0, 0, |_| Some(105.0));

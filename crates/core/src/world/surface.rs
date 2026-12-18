@@ -376,7 +376,7 @@ pub struct MappedWay {
 
 /// Version of what `MappedWay` holds, and of the boundaries asked for with them; caches from
 /// older versions are fetched again.
-pub const WAY_TAGS: u32 = 18;
+pub const WAY_TAGS: u32 = 19;
 
 /// Usual carriageway width in metres for an OpenStreetMap `highway` class.
 pub fn highway_width(highway: &str) -> Option<f64> {
@@ -460,6 +460,7 @@ pub fn way_query(route: &Route, from: usize, to: usize, radius_m: f64, spacing_m
             "way.bikeWays[\"highway\"=\"cycleway\"];",
             "node[\"highway\"=\"crossing\"][\"crossing:island\"=\"yes\"](around:{nearby:.0},{line});",
             "way.bikeWays[\"segregated\"=\"yes\"];",
+            "way.bikeWays[\"service\"=\"driveway\"];",
             "way.bikeWays[\"highway\"=\"steps\"];",
             "way.bikeWays[\"lit\"~\"^(yes|no|24/7)$\"];",
             "way.bikeWays[~\"^(shoulder|parking)(:(left|right|both))?$\"~\".+\"];",
@@ -925,6 +926,7 @@ mod tests {
         assert!(query.contains(r#"rel(bw.bikeWays)["type"="route"]["route"="bicycle"];out body;"#));
         assert!(query.contains(r#"rel(bw.bikeWays)["type"="restriction"];out body;"#));
         assert!(query.contains("node(w.yardEdges)"));
+        assert!(query.contains(r#"way.bikeWays["service"="driveway"];"#));
         assert!(query.ends_with("out body geom;"));
         for tag in ["turn:lanes", "crossing:island", "tree_row", "street_lamp", "traffic_sign", "public_transport", "segregated", "area:highway", "kerb", "tactile_paving", "steps", "lit", "parking"] {
             assert!(query.contains(tag), "{tag}");

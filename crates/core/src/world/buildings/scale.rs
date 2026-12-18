@@ -210,7 +210,14 @@ impl Buildings {
                 None
             };
             district.apply(b, zone);
+            self.yards.index(b);
         }
+        // Reuse the same local settlement evidence for vegetation.
+        self.villages = district.rural;
+    }
+
+    pub(in crate::world) fn village_at(&self, p: (f64, f64)) -> bool {
+        self.villages.contains(&cell(p))
     }
 }
 
