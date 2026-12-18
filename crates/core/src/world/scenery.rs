@@ -17,6 +17,10 @@ use crate::gpx::Route;
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum AreaKind {
+    Residential,
+    Industrial,
+    Farmyard,
+    Allotments,
     Forest,
     Park,
     Grass,
@@ -385,6 +389,9 @@ pub struct Scene {
     pub(super) objects: super::objects::Objects,
     pub(super) quays: super::quays::Quays,
     road_ride: bool,
+    pub(super) residential: Mask,
+    pub(super) industrial: Mask,
+    pub(super) allotments: Mask,
     pub(super) forest: Mask,
     pub(super) park: Mask,
     pub(super) grass: Mask,
@@ -1316,6 +1323,9 @@ impl Scene {
                     scene.forest.fill(&rings);
                     scene.counts.forests += 1;
                 }
+                AreaKind::Residential => scene.residential.fill(&rings),
+                AreaKind::Industrial | AreaKind::Farmyard => scene.industrial.fill(&rings),
+                AreaKind::Allotments => scene.allotments.fill(&rings),
                 AreaKind::Park => scene.park.fill(&rings),
                 AreaKind::Grass => scene.grass.fill(&rings),
                 AreaKind::Water => {

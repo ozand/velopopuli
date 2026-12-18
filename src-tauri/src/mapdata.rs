@@ -46,14 +46,14 @@ const MAX_BUILDINGS: usize = 80_000;
 /// data is retried sooner, in the hope of getting the detailed version next time.
 const MAX_AGE_MS: u64 = 180 * 86_400_000;
 const DETAIL_RETRY_MS: u64 = 60 * 60 * 1000;
-const FORMAT: u32 = 6;
-const SCENERY_FORMAT: u32 = 8;
+const FORMAT: u32 = 7;
+const SCENERY_FORMAT: u32 = 9;
 
 #[derive(Default, Serialize, Deserialize)]
 struct Cached {
     format: u32,
     fetched_at: u64,
-    /// All building queries succeeded for this refresh.
+    /// All building stretches have data. A later refresh can still be pending.
     detailed: bool,
     #[serde(default)]
     pending: Vec<usize>,
@@ -65,19 +65,28 @@ struct Cached {
 
 impl Cached {
     fn upgrade(mut self) -> Option<Self> {
-        if matches!(self.format, 2..=5) {
+        if (2..FORMAT).contains(&self.format) {
             if self.format < 4 && !self.detailed {
                 self.tile_count = self.footprints.len();
-                if self.format == 2 {
-                    for f in &mut self.footprints {
+            }
+            if self.format < 4 && self.detailed {
+                for f in &mut self.footprints {
+                    f.legacy_dimension = !f.measured && f.levels.is_none();
+                }
+            } else {
+                for f in &mut self.footprints {
+                    if self.format == 2 {
                         f.height = f.estimated_height();
+                    } else {
+                        f.upgrade_estimate();
                     }
                 }
             }
-            // Keep the old source flag to protect measurements offline. The
-            // previous schemas lack current tags, parts or facade material identity.
-            self.fetched_at = 0;
-            self.pending.clear();
+            // Format 6 already tracked coverage and material identity. Keep its
+            // progress even while requesting the newly retained building use.
+            if self.format < 6 {
+                self.fetched_at = 0;
+            }
             self.format = FORMAT;
         }
         (self.format == FORMAT && self.tile_count <= self.footprints.len()).then_some(self)
@@ -91,9 +100,10 @@ impl Cached {
         for mut f in batch.found.into_iter().flatten() {
             if let Some(old) = known.remove(&f.id) {
                 retain_dimensions(&mut f, &old);
-                if !old.measured && old.levels.is_none() && !f.measured && f.levels.is_none() && self.detailed {
+                if old.legacy_dimension && !f.measured && f.levels.is_none() {
                     // Legacy detailed entries may contain measurements with no provenance.
                     f.height = old.height;
+                    f.legacy_dimension = true;
                 }
             }
             mapped.push(f);
@@ -106,7 +116,8 @@ impl Cached {
         mapped.truncate(MAX_BUILDINGS);
         let count = mapped.len();
         merge_tiles(&mut mapped, if old_tiles.is_empty() { tiles.unwrap_or_default() } else { old_tiles }, !complete);
-        Self { format: FORMAT, fetched_at: now, detailed: complete, pending: batch.pending, tile_count: mapped.len() - count, footprints: mapped }
+        let detailed = complete || (self.detailed && self.fetched_at != 0);
+        Self { format: FORMAT, fetched_at: now, detailed, pending: batch.pending, tile_count: mapped.len() - count, footprints: mapped }
     }
 }
 
@@ -385,6 +396,7 @@ impl CachedScenery {
         for part in batch.found {
             merged.roads.extend(part.roads);
             merged.boundaries.extend(part.boundaries);
+            merged.replaced_boundaries.extend(part.replaced_boundaries);
             merged.infrastructure.extend(part.infrastructure);
             merged.paving.extend(part.paving);
             merged.fords.extend(part.fords);
@@ -406,6 +418,8 @@ impl CachedScenery {
             way.osm_id.map_or(unique_line, |id| ids.insert(id))
         });
         lines.clear();
+        // Otherwise stale uncut geometry from a neighbouring stretch would close the entrance.
+        lines.extend(merged.replaced_boundaries.iter().map(|line| line_key(line)));
         merged.boundaries.retain(|b| lines.insert(line_key(&b.line)));
         let mut objects = HashSet::new();
         merged.objects.retain(|o| objects.insert(o.key()));
@@ -428,10 +442,13 @@ impl CachedScenery {
 /// downloaded. Never fails — offline simply means none (or older ones).
 pub async fn load(http: &reqwest::Client, store: &Store, route_id: &str, route: &Route, want_buildings: bool, want_scenery: bool) -> MapData {
     let (buildings_name, scenery_name) = (format!("buildings-{route_id}"), format!("scenery-{route_id}"));
-    let cached = if want_buildings { store.get::<Cached>(&buildings_name).and_then(Cached::upgrade) } else { None };
+    let cached = if want_buildings { store.get::<Cached>(&buildings_name) } else { None };
+    let needs_use = cached.as_ref().is_some_and(|c| c.format == 6);
+    let cached = cached.and_then(Cached::upgrade);
     let cached_scenery: Option<CachedScenery> = if want_scenery { store.get(&scenery_name).filter(|c: &CachedScenery| matches!(c.format, 4..=SCENERY_FORMAT)) } else { None };
-    let need_buildings =
-        want_buildings && !(cached.is_some() && std::env::var_os("VP_SKIP_OVERPASS").is_some()) && !fresh(&cached, |c| c.fetched_at, |c| if c.detailed { MAX_AGE_MS } else { DETAIL_RETRY_MS });
+    let need_buildings = want_buildings
+        && !(cached.is_some() && std::env::var_os("VP_SKIP_OVERPASS").is_some())
+        && (needs_use || !fresh(&cached, |c| c.fetched_at, |c| if c.detailed && c.pending.is_empty() { MAX_AGE_MS } else { DETAIL_RETRY_MS }));
     let need_scenery = want_scenery && !fresh(&cached_scenery, |c| if c.format == SCENERY_FORMAT { c.fetched_at } else { 0 }, |_| MAX_AGE_MS);
     // Road tags come from Overpass, which is often down: asked again on later rides until it answers.
     let need_surfaces = want_scenery && std::env::var_os("VP_SKIP_OVERPASS").is_none() && cached_scenery.as_ref().is_none_or(|c| road_tags_stale(c, now_ms()));
@@ -623,6 +640,8 @@ mod tests {
         assert_eq!(old.fetched_at, 0);
         assert_eq!(old.footprints[0].height, 18.5);
         assert_eq!(old.footprints[0].levels, None);
+        let failed = old.refresh(StretchBatch::new(1, 1, &[]), None, 100);
+        let old = serde_json::from_slice::<Cached>(&serde_json::to_vec(&failed).unwrap()).unwrap().upgrade().unwrap();
         let mut batch = StretchBatch::new(1, 1, &[]);
         batch.accept(vec![house(2, 7., 7., None, false)]);
         assert_eq!(old.refresh(batch, None, 200).footprints[0].height, 18.5);
@@ -643,6 +662,42 @@ mod tests {
         assert_eq!(old.footprints[0].height, old.footprints[0].estimated_height());
         assert_eq!(entry(2, true).upgrade().unwrap().footprints[0].height, 18.5);
         assert_eq!(entry(FORMAT, false).upgrade().unwrap().footprints[0].height, 18.5);
+    }
+
+    #[test]
+    fn v6_regrades_offline_without_losing_coverage_or_reinstating_stale_guesses() {
+        let block = house(1, 7., 37., None, false);
+        let mut part = house(2, 7.001, 16., Some(5), true);
+        part.part = true;
+        part.min_height = 3.;
+        part.min_level = 1;
+        let home = house(3, 7.002, 7., Some(2), false);
+        let v6 = Cached { format: 6, fetched_at: 123, detailed: true, footprints: vec![block, part.clone(), home.clone()], ..Default::default() };
+        let old = v6.upgrade().unwrap();
+        assert_eq!(MapCoverage::new(1, Some(&old), None).buildings, Some(1));
+        assert!(old.footprints[0].height < 13.);
+        assert_eq!(old.footprints[1..], [part.clone(), home.clone()]);
+        let failed = old.refresh(StretchBatch::new(1, 1, &[]), None, 300);
+        assert_eq!(MapCoverage::new(1, Some(&failed), None).buildings, Some(1));
+        assert_eq!(failed.pending, [0]);
+        let old = serde_json::from_slice::<Cached>(&serde_json::to_vec(&failed).unwrap()).unwrap().upgrade().unwrap();
+        let mut batch = StretchBatch::new(1, 1, &old.pending);
+        batch.accept(vec![house(1, 7., 6.5, None, false)]);
+        let refreshed = old.refresh(batch, None, 400);
+        assert_eq!(refreshed.footprints[0].height, 6.5);
+        assert_eq!(refreshed.footprints[1..], [part, home]);
+        assert!(refreshed.pending.is_empty());
+    }
+
+    #[test]
+    fn legacy_partial_cache_keeps_missing_offsets_and_tile_sources() {
+        let v6 = Cached { format: 6, fetched_at: 123, pending: vec![20, 10], tile_count: 1, footprints: vec![house(1, 7., 12., None, true), house(2, 7.001, 31., None, false)], ..Default::default() };
+        let old = v6.upgrade().unwrap();
+        assert_eq!(old.pending, [20, 10]);
+        assert_eq!(old.tile_count, 1);
+        assert_eq!(old.footprints[0].height, 12.);
+        assert!(old.footprints[1].height < 13.);
+        assert_eq!(MapCoverage::new(3, Some(&old), None).buildings, Some(1));
     }
 
     #[test]
@@ -690,6 +745,19 @@ mod tests {
         buildings.fetched_at = 100;
         let coverage = MapCoverage::new(3, Some(&buildings), Some(&CachedScenery::default()));
         assert_eq!((coverage.buildings, coverage.ways, coverage.tagged, coverage.footprints), (Some(3), Some(0), 1, 2));
+    }
+
+    #[test]
+    fn partial_gate_refresh_replaces_the_old_continuous_fence() {
+        let line = r#"{"type":"way","nodes":[1,2,3],"tags":{"barrier":"fence"},"geometry":[{"lat":0,"lon":0},{"lat":0,"lon":0.001},{"lat":0,"lon":0.002}]}"#;
+        let gate = r#"{"type":"node","id":2,"lat":0,"lon":0.001,"tags":{"barrier":"gate"}}"#;
+        let mut cache = CachedScenery::default();
+        cache.scenery.boundaries = parse_way_details(&format!(r#"{{"elements":[{line}]}}"#)).unwrap().boundaries;
+        let mut batch = StretchBatch::new(2, 1, &[]);
+        batch.accept(parse_way_details(&format!(r#"{{"elements":[{line},{gate}]}}"#)).unwrap());
+        cache.accept_ways(batch, 100);
+        assert_eq!(cache.scenery.boundaries.len(), 2);
+        assert!(cache.scenery.boundaries.iter().all(|b| b.line.len() == 2));
     }
 
     #[test]

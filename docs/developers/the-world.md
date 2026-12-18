@@ -20,7 +20,7 @@ Map data is cached per route in the store (see [Data and diagnostics](data-and-d
 - `buildings-<route id>`: footprints, refreshed after 180 days. Completed 20 km stretches survive a failed request. The next load after one hour retries outstanding stretches, rotating past a failing stretch. Tile outlines fill gaps. Matching uses the extent of the footprint because tile IDs differ from OSM IDs.
 - `scenery-<route id>`: everything else, refreshed after 180 days.
 
-Building format 6 and scenery format 8 use road detail version 17 (`WAY_TAGS`). Keep older caches readable offline and change the corresponding version when adding new tags. Both queries keep completed stretches and retry outstanding stretches on the next load after an hour.
+Building format 7 and scenery format 9 use road detail version 18 (`WAY_TAGS`). Keep older caches readable offline and change the corresponding version when adding new tags. Both queries keep completed stretches and retry outstanding stretches on the next load after an hour.
 
 Open **OSM queries** under the ride mini-map to see how many stretches returned a complete reply for each requested layer. One stretch may cover less than 20 km. A complete reply can be empty. A separate count shows how many cached building outlines and parts have a usable height or storey count, before visibility and route clearance checks. Neither measure estimates the completeness of OpenStreetMap itself.
 
@@ -79,7 +79,7 @@ The road ridden is a separate ribbon (`World::road` → `RoadMesh`) along the ro
 
 ### Shared bridges and engineered banks
 
-Road Ride uses the same OSM way-detail request for bridge outlines, bridge ways, retaining walls, embankments, railings and tagged sidewalks. Way tag version 17 also requests paved walks near the route, including the opposite riverbank. The optional infrastructure list defaults to empty when loading earlier data.
+Road Ride uses the same OSM way-detail request for bridge outlines, bridge ways, retaining walls, embankments, railings and tagged sidewalks. Way tag version 18 also requests paved walks near the route, including the opposite riverbank. The optional infrastructure list defaults to empty when loading earlier data.
 
 - **Bridge membership** uses the span ends and midpoint inside a closed bridge outline, allowing for vector tile rounding. Explicit layer differences keep structures separate. A common slab supports the roads and paths at their mapped offsets. Tram rails follow its grade. At the ends, connected carriageways that converge around the tracks share pavement up to their junction. A continuing divided street keeps its median.
 - **Bank selection** uses the water polygon and its islands to identify the dry side. The renderer looks for aligned embankments, retaining walls and railings beside that edge. A tagged sidewalk or a paved path along a river or canal with a parallel main street on the dry side can also qualify over a continuous 20 m section. This requires terrain and water data.
@@ -94,7 +94,7 @@ A 100–200 m gap in mapped geometry can be a paved urban frontage. In Road Ride
 - Fit a bridge between the visible approach heights. Use this same grade for the rider, deck, markings and side structures. Keep the recorded training profile separate. Reserve clearance on lower streets and tram tracks crossing the span.
 - Where tram tracks occupy a narrow gap between aligned carriageways, extend the paving under the rails. Keep ballast on a separate reservation. At a road crossing the rail heads follow the pavement.
 - Compare a competing sidewalk or exit with the surface occupied by the recorded track. Prefer a connected through street on an ambiguous approach. Preserve confident runs on separate paths and departures onto mapped links.
-- For buildings, prefer measured heights and storeys. Use building type and a stable footprint-based estimate when needed. Building cache format 6 keeps material identity, finishes, roof geometry, vertical offsets and courtyard rings.
+- For buildings, prefer measured heights and storeys. Use building type and a stable footprint-based estimate when needed. Building cache format 7 keeps building use, material identity, finishes, roof geometry, vertical offsets and courtyard rings.
 
 ### Matching the route to the map
 
@@ -138,7 +138,18 @@ Lit and unlit parts come back separately (`ride_structures`).
 
 [`buildings.rs`](../../crates/core/src/world/buildings.rs) extrudes OpenStreetMap footprints within 350 m of the route into simple blocks standing on the terrain. Height comes from `height`, or `building:levels` × 3 m + 1 m, else a typical height for the building's kind (3 m for a shed, 6.5 m for a house, and so on). The window count uses mapped levels independently of the height. When the tags imply less than 2 m per storey, the height determines the envelope and the windows use the usual 3 m spacing. Underground buildings and canopies (`building=roof`) are left out. Ground-level volumes have a minimum route clearance of 5.5 m. Elevated parts use `min_height` or `building:min_level`. The generator joins closed multipolygon rings, leaves courtyards open, and suppresses a parent when ground parts cover at least 95% of its footprint.
 
-[Appearance](../../crates/core/src/world/appearance.rs) prefers explicit wall and roof colours, then material colours, then the existing palette. A colour list uses the first supported entry. Roofs support flat, gabled, hipped, pyramidal, skillion, round, dome, cone, gambrel and mansard forms. Roof height, slope, levels and orientation guide the geometry. Courtyards and unsupported shapes use a flat cap. The WebGL and native shaders apply metre-scale brick, stone, panel, glass, timber, metal or plaster patterns to tagged walls. Windows retain their original spacing and the patterns fade at a distance. No texture downloads are needed.
+[Appearance](../../crates/core/src/world/appearance.rs) prefers explicit wall and roof colours, then material colours, then the existing palette. A colour list uses the first supported entry. Roofs support flat, gabled, hipped, pyramidal, skillion, round, dome, cone, gambrel and mansard forms. Roof height, slope, levels and orientation guide the geometry. Courtyards and unsupported shapes use a flat cap. The WebGL and native shaders apply metre-scale brick, stone, panel, glass, timber, metal or plaster patterns to tagged walls. Home windows use wider bays. Small utility buildings have plain walls and halls without surveyed levels use one high row. Patterns fade at a distance. No texture downloads are needed.
+
+### Building scale and mapped frontage
+
+[Building scale](../../crates/core/src/world/buildings/scale.rs) keeps the use of each building separate from its height. An unclassified outline starts at 4 m for small or narrow footprints and 7 m otherwise. A large footprint alone never produces a tower. The renderer uses two passes during world preparation.
+
+1. Collect mapped heights, levels and home types in 100 m cells. Exclude parts, elevated volumes, halls and outbuildings. Mark cells close to village and hamlet labels. The existing land tiles can also supply residential, allotment, industrial and farmyard outlines.
+2. Consult the surrounding nine cells for each eligible unknown outline. At least three observations are needed for a local median. Only substantial footprints can inherit a taller scale, capped at six estimated levels. Explicit dimensions are never capped. An isolated tower cannot lift a whole street. A guessed use or height never becomes evidence for another building.
+
+Low-rise homes can use pitched roofs over simple concave footprints. Mapped roof attributes and courtyard openings take precedence. Material and colour defaults are illustrative. A mapped service road beside a home can tint the verge. Gate and entrance nodes split their own mapped boundary before it is drawn. No parcel perimeter is inferred.
+
+The application recomputes old estimates at load time, including offline. Older detailed records with uncertain measurement provenance keep their dimensions until surveyed dimensions replace them. The next connected refresh retrieves missing building use and boundary nodes. Existing rides need no GPX reimport. See [ADR-021](../adr/ADR-021-building-scale.md).
 
 ## Road and pavement heights
 

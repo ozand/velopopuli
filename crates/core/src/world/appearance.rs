@@ -199,6 +199,22 @@ impl Appearance {
         self.facade.filter(|_| bays < 512.).map_or(0., |kind| -1024. * f32::from(kind as u8))
     }
 
+    /// Rendering only. Keep guessed finishes out of the surveyed footprint cache.
+    pub(super) fn home_wall(mut self, variant: usize) -> Self {
+        if self.wall_material.is_none() {
+            let (colour, finish) = match variant {
+                0 => ([174, 123, 86], Facade::Timber),
+                1 => ([177, 105, 78], Facade::Brick),
+                2 => ([171, 187, 176], Facade::Timber),
+                3 => ([184, 197, 207], Facade::Plaster),
+                _ => ([235, 219, 180], Facade::Plaster),
+            };
+            self.wall_material = Some(colour);
+            self.facade = Some(finish);
+        }
+        self
+    }
+
     pub(super) fn wall_colour(&self, fallback: [f64; 3]) -> [f64; 3] {
         self.wall.or(self.wall_material).map_or(fallback, |c| c.map(|v| f64::from(v) / 255.))
     }
@@ -271,6 +287,11 @@ impl Roof {
         if b - a < 0.1 || d - c < 0.1 {
             return None;
         }
+        // A compact plan has no clear long ridge. Four slopes close the
+        // ends without choosing a gable direction from nearly equal edges.
+        let untagged = style.shape.is_none() && style.direction.is_none() && style.across.is_none() && style.angle.is_none() && style.rise.is_none() && style.roof_levels.is_none();
+        let compact = (b - a).min(d - c) >= 0.9 * (b - a).max(d - c);
+        let shape = if untagged && compact { Shape::Hipped } else { shape };
         let run = match shape {
             Shape::Skillion => b - a,
             Shape::Hipped | Shape::Mansard | Shape::Dome | Shape::Cone => (b - a).min(d - c) * 0.5,
@@ -517,6 +538,18 @@ mod tests {
         assert!(plan("dome", &u_shape).is_none());
         assert!(plan("cone", &u_shape).is_none());
         assert!(plan("round", &[(0., 0.), (1., 0.), (2., 0.)]).is_none());
+    }
+
+    #[test]
+    fn compact_home_defaults_to_hips_without_overriding_mapped_roof_geometry() {
+        let ring = [(0., 0.), (10., 0.), (10., 10.), (0., 10.)];
+        let plan = |shape: &str| Roof::plan(Appearance::from_tags(&HashMap::from([("roof:shape".into(), shape.into())])), &ring, true, 2.);
+        let inferred = plan("").unwrap();
+        assert_eq!(inferred.planes.len(), 4);
+        assert_eq!(inferred.rise, 2.);
+        assert_eq!(plan("gabled").unwrap().planes.len(), 2);
+        assert!(plan("flat").is_none());
+        assert!(plan("unsupported").is_none());
     }
 
     #[test]

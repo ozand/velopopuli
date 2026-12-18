@@ -34,7 +34,7 @@ mod water_levels;
 
 pub use appearance::Appearance;
 pub use barriers::{barrier_model, BANNER_COLOURS, FENCE as BARRIER_FENCE, LOOKS as BARRIER_LOOKS, SECTION_M as BARRIER_SECTION_M};
-pub use buildings::{overpass_query, parse_overpass, BuildingMesh, Buildings, Footprint};
+pub use buildings::{overpass_query, parse_overpass, BuildingMesh, BuildingUse, Buildings, Footprint};
 pub use dem::{align_dem, align_dem_with, reconcile_road_profile, Dem, TILE};
 pub use fields::{parse_boundaries, Boundary, MappedBoundary};
 pub use fords::{FORD_DEPTH, FORD_MAX_SPEED, FORD_REACH, FORD_ROLLING};
@@ -300,7 +300,9 @@ impl World {
             world.scene.quays = quays::Quays::new(&world, scenery);
             world.placement = placement::positions(&world);
         }
-        world.with_buildings(footprints)
+        let mut world = world.with_buildings(footprints);
+        world.buildings.fit_neighbourhood(&world.route, &world.scene, &scenery.labels);
+        world
     }
 
     pub fn with_road_ride(mut self, road_ride: bool) -> Self {
@@ -477,6 +479,8 @@ impl World {
         let mut lake = vec![1.0f64; pad * pad];
         // Under a road the ground loses its fine unevenness, or the road would ripple with it.
         let mut roughness = vec![1.0f64; pad * pad];
+        // Reuse road grading distances instead of scanning for driveways per vertex.
+        let mut frontage = vec![false; pad * pad];
         for strip in scene.roads_in(cx, cz) {
             let reach = strip.half + scenery::CALM_TO;
             let paved = watery && !strip.cap && !strip.casing && (pavement::profiled(strip) || matches!(strip.kind, RoadKind::Service | RoadKind::Minor | RoadKind::Main | RoadKind::Major));
@@ -497,6 +501,9 @@ impl World {
                     let d = scenery::to_segment(at, strip.a, strip.b);
                     let k = j * pad + i;
                     roughness[k] = roughness[k].min(smoothstep(strip.half + scenery::CALM_FROM, reach, d));
+                    if self.road_ride && strip.kind == RoadKind::Service && d < strip.half + 12.0 {
+                        frontage[k] = true;
+                    }
                     if paved {
                         // Stop at the segment ends so approaches do not dry out a bridge span.
                         let along = (at.0 - strip.a.0) * dx + (at.1 - strip.a.1) * dz;
@@ -722,6 +729,9 @@ impl World {
                     Some((BED, 0.8))
                 } else if scene.forest.get(li0 + (m + i) as i32, lj0 + (m + j) as i32) {
                     Some((FOREST_FLOOR, 0.7))
+                } else if frontage[p] && self.buildings.near_home(x, z, 12.0) {
+                    // A tended verge is a colour hint, never a new parcel or barrier.
+                    Some(([0.46, 0.63, 0.32], 0.75))
                 } else {
                     None
                 };

@@ -11,7 +11,7 @@ pub(super) use appearance::StreetAppearance;
 
 use serde::{Deserialize, Serialize};
 
-use super::fields::{mapped_boundary, MappedBoundary};
+use super::fields::{mapped_boundaries, MappedBoundary};
 use crate::gpx::Route;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -376,7 +376,7 @@ pub struct MappedWay {
 
 /// Version of what `MappedWay` holds, and of the boundaries asked for with them; caches from
 /// older versions are fetched again.
-pub const WAY_TAGS: u32 = 17;
+pub const WAY_TAGS: u32 = 18;
 
 /// Usual carriageway width in metres for an OpenStreetMap `highway` class.
 pub fn highway_width(highway: &str) -> Option<f64> {
@@ -450,6 +450,7 @@ pub fn way_query(route: &Route, from: usize, to: usize, radius_m: f64, spacing_m
             // Read only membership and role, never the geometry of a whole touring route.
             "rel(bw.bikeWays)[\"type\"=\"route\"][\"route\"=\"bicycle\"];out body;",
             "rel(bw.bikeWays)[\"type\"=\"restriction\"];out body;",
+            "way[\"barrier\"~\"^(hedge|hedge_bank|wall|fence)$\"](around:{boundary:.0},{line})->.yardEdges;",
             "(way[\"highway\"](around:{radius:.0},{line});",
             "way.bikeWays[~\"^(lanes|width|est_width|lane_markings|bicycle|oneway:bicycle|cycleway|turn:lanes|bus:lanes|psv:lanes)(:.*)?$\"~\".+\"];",
             "way.bikeWays[\"crossing:island\"=\"yes\"];",
@@ -480,7 +481,7 @@ pub fn way_query(route: &Route, from: usize, to: usize, radius_m: f64, spacing_m
             "way[\"footway\"=\"sidewalk\"](around:{nearby:.0},{line});",
             "nw[\"waterway\"~\"^(dam|weir|waterfall|lock_gate)$\"](around:{nearby:.0},{line});",
             "nw[\"ford\"][\"ford\"!=\"no\"](around:{radius:.0},{line});",
-            "way[\"barrier\"~\"^(hedge|hedge_bank|wall|fence)$\"](around:{boundary:.0},{line}););out body geom;"
+            ".yardEdges;node(w.yardEdges)[\"barrier\"~\"^(gate|lift_gate|swing_gate|sliding_gate|entrance|kissing_gate|stile)$\"];);out body geom;"
         ),
         radius = radius_m,
         nearby = NEARBY_ROAD_DETAIL_RADIUS_M,
@@ -511,7 +512,7 @@ pub(super) struct Element {
     #[serde(default)]
     members: Vec<RouteMember>,
     #[serde(default)]
-    nodes: Vec<u64>,
+    pub(super) nodes: Vec<u64>,
     #[serde(default)]
     pub tags: std::collections::HashMap<String, String>,
     #[serde(default)]
@@ -751,6 +752,8 @@ fn infrastructure(e: &Element) -> Option<Infrastructure> {
 
 #[derive(Default)]
 pub struct WayDetails {
+    /// Original outlines superseded by gate fragments during a partial refresh.
+    pub replaced_boundaries: Vec<Vec<[f64; 2]>>,
     pub paving: Vec<super::Paving>,
     pub objects: Vec<super::StreetObject>,
     pub infrastructure: Vec<Infrastructure>,
@@ -761,8 +764,9 @@ pub struct WayDetails {
 
 /// The connected road, field boundary and ford layers returned by [`way_query`].
 pub fn parse_way_details(json: &str) -> Result<WayDetails, String> {
-    let mut details = WayDetails::default();
     let reply = Reply::parse(json)?;
+    let mut details = WayDetails::default();
+    details.boundaries = mapped_boundaries(&reply.elements, &mut details.replaced_boundaries);
     let routes = bicycle_routes(&reply.elements);
     let mut turns = std::collections::HashMap::<_, Vec<_>>::new();
     for (from, restriction) in reply.elements.iter().filter_map(turn_restriction) {
@@ -794,7 +798,6 @@ pub fn parse_way_details(json: &str) -> Result<WayDetails, String> {
         }
         details.objects.extend(super::objects::parse(&element));
         details.infrastructure.extend(infrastructure(&element));
-        details.boundaries.extend(mapped_boundary(&element));
         details.fords.extend(mapped_ford(&element));
     }
     Ok(details)
@@ -921,6 +924,7 @@ mod tests {
         assert!(query.contains(r#"way.bikeWays["highway"~"^(footway|path)$"]["surface"~"#));
         assert!(query.contains(r#"rel(bw.bikeWays)["type"="route"]["route"="bicycle"];out body;"#));
         assert!(query.contains(r#"rel(bw.bikeWays)["type"="restriction"];out body;"#));
+        assert!(query.contains("node(w.yardEdges)"));
         assert!(query.ends_with("out body geom;"));
         for tag in ["turn:lanes", "crossing:island", "tree_row", "street_lamp", "traffic_sign", "public_transport", "segregated", "area:highway", "kerb", "tactile_paving", "steps", "lit", "parking"] {
             assert!(query.contains(tag), "{tag}");

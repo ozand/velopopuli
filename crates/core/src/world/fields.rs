@@ -45,16 +45,72 @@ pub struct MappedBoundary {
 
 /// The hedges, walls and fences in an Overpass reply to [`super::way_query`].
 pub fn parse_boundaries(json: &str) -> Result<Vec<MappedBoundary>, String> {
-    let reply: super::surface::Reply = serde_json::from_str(json).map_err(|e| format!("Unexpected reply from the OpenStreetMap server: {e}"))?;
-    Ok(reply.elements.iter().filter_map(mapped_boundary).collect())
+    Ok(mapped_boundaries(&super::surface::Reply::parse(json)?.elements, &mut Vec::new()))
 }
 
-pub(super) fn mapped_boundary(element: &super::surface::Element) -> Option<MappedBoundary> {
-    if element.geometry.len() < 2 {
-        return None;
+/// Split before resampling or chunking so a gate remains open across tile seams.
+/// Only a node belonging to this way can interrupt its boundary.
+pub(super) fn mapped_boundaries(elements: &[super::surface::Element], replaced: &mut Vec<Vec<[f64; 2]>>) -> Vec<MappedBoundary> {
+    let gates: std::collections::HashMap<_, _> = elements
+        .iter()
+        .filter_map(|e| {
+            e.lat.zip(e.lon)?;
+            let default = match e.tags.get("barrier")?.as_str() {
+                "gate" | "lift_gate" | "swing_gate" | "sliding_gate" => 3.5,
+                "entrance" | "kissing_gate" | "stile" => 1.5,
+                _ => return None,
+            };
+            let width = super::surface::tagged_width(e.tags.get("width").map(String::as_str), None).unwrap_or(default);
+            Some((e.id?, width.min(12.) / 2.))
+        })
+        .collect();
+    let mut out = Vec::new();
+    for e in elements {
+        let Some(kind) = e.tags.get("barrier").and_then(|b| Boundary::from_osm(b, e.tags.get("wall").map(String::as_str))) else { continue };
+        let line: Vec<_> = e.geometry.iter().map(|p| [p.lat, p.lon]).collect();
+        if line.len() < 2 {
+            continue;
+        }
+        if e.nodes.len() != line.len() || !e.nodes.iter().any(|id| gates.contains_key(id)) {
+            out.push(MappedBoundary { kind, line });
+            continue;
+        }
+        let mut start = 0;
+        for end in 1..line.len() {
+            if end + 1 < line.len() && !gates.contains_key(&e.nodes[end]) {
+                continue;
+            }
+            let mut segment = line[start..=end].to_vec();
+            for index in [start, end] {
+                if let Some(&radius) = gates.get(&e.nodes[index]) {
+                    trim_gate(&mut segment, radius);
+                }
+                segment.reverse();
+            }
+            if segment.len() >= 2 {
+                out.push(MappedBoundary { kind, line: segment });
+            }
+            start = end;
+        }
+        replaced.push(line);
     }
-    let kind = Boundary::from_osm(element.tags.get("barrier")?, element.tags.get("wall").map(String::as_str))?;
-    Some(MappedBoundary { kind, line: element.geometry.iter().map(|p| [p.lat, p.lon]).collect() })
+    out
+}
+
+/// Consume short edges too, e.g. where a gate is attached to a bend.
+fn trim_gate(line: &mut Vec<[f64; 2]>, mut metres: f64) {
+    for i in 1..line.len() {
+        let [lat, lon] = line[i - 1];
+        let [y, x] = line[i];
+        let len = crate::gpx::haversine(lat, lon, y, x);
+        if len > metres {
+            line.drain(..i - 1);
+            line[0] = [lat + (y - lat) * metres / len, lon + (x - lon) * metres / len];
+            return;
+        }
+        metres -= len;
+    }
+    line.clear();
 }
 
 /// Boundaries are drawn in pieces this long at most, each standing on the ground at its ends.
@@ -342,6 +398,54 @@ pub(super) fn draw(mesh: &mut TriMesh, kind: Boundary, points: &[(f64, f64)], ys
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_gate_on_the_mapped_boundary_leaves_an_opening() {
+        let reply = r#"{"elements":[
+            {"id":5,"lat":0,"lon":0,"tags":{"barrier":"gate","width":"4 m"}},
+            {"id":10,"tags":{"barrier":"fence"},"nodes":[4,5,6,7],"geometry":[
+             {"lat":0,"lon":-0.0001},{"lat":0,"lon":0},{"lat":0,"lon":0.000001},{"lat":0,"lon":0.0001}]},
+            {"id":11,"tags":{"barrier":"hedge"},"nodes":[1,2,3],"geometry":[
+             {"lat":0,"lon":-0.0001},{"lat":0,"lon":0},{"lat":0,"lon":0.0001}]}
+        ]}"#;
+        let boundaries = parse_boundaries(reply).unwrap();
+        assert_eq!(boundaries, super::super::parse_way_details(reply).unwrap().boundaries);
+        assert_eq!(boundaries.len(), 3);
+        assert_eq!(boundaries[0].line.len(), 2);
+        assert_eq!(boundaries[1].line.len(), 2);
+        assert_eq!(boundaries[2].line.len(), 3);
+        let x = |p: [f64; 2]| p[1] * crate::gpx::M_PER_DEG;
+        assert!((x(boundaries[0].line[1]) + 2.).abs() < 0.001);
+        assert!((x(boundaries[1].line[0]) - 2.).abs() < 0.001);
+        assert!(parse_boundaries(r#"{"elements":[{"id":2,"tags":{"barrier":"gate"},"lat":0,"lon":0}]}"#).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_mapped_access_beside_a_home_tints_only_ground_and_keeps_the_driveway_open() {
+        use crate::gpx::{build_route, RawPoint};
+        use crate::world::{buildings::BuildingUse, Footprint, Road, RoadKind, Scenery, World};
+        use std::sync::Arc;
+        let r = Arc::new(build_route("road", &[45., 45.006].map(|lat| RawPoint { lat, lon: 7., ele: Some(100.) })).unwrap());
+        let geo = |x, z| {
+            let (lat, lon) = r.to_lat_lon(x, z);
+            [lat, lon]
+        };
+        let draw = |use_kind, access| {
+            let home = Footprint { use_kind, height: 6.5, ring: vec![geo(94., 60.), geo(105., 60.), geo(105., 80.), geo(94., 80.), geo(94., 60.)], ..Default::default() };
+            let mut scenery = Scenery::default();
+            if access {
+                scenery.roads.push(Road { kind: RoadKind::Service, oneway: false, bicycle: None, line: vec![geo(80., 10.), geo(80., 120.)] });
+            }
+            World::with_map_course(r.clone(), None, 0., Some(&scenery), &[home], true).chunk(0, 0)
+        };
+        let home = draw(BuildingUse::Home, true);
+        let other = draw(BuildingUse::Other, true);
+        assert_eq!(home.positions, other.positions);
+        assert_eq!(home.roads.positions, other.roads.positions);
+        assert!(!home.roads.positions.is_empty());
+        assert_ne!(home.colors, other.colors);
+        assert_eq!(draw(BuildingUse::Home, false).colors, draw(BuildingUse::Other, false).colors);
+    }
 
     #[test]
     fn boundaries_follow_the_region() {
