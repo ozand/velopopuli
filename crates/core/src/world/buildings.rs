@@ -11,12 +11,19 @@ use super::{Appearance, CHUNK};
 use crate::gpx::Route;
 
 mod courtyards;
+mod scale;
 use courtyards::{courtyard_roof, horizontal_face, member_rings};
+pub use scale::BuildingUse;
 
 /// A building outline as mapped: a closed ring of `[lat, lon]` and a height in metres.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Footprint {
     pub id: u64,
+    #[serde(default, skip_serializing_if = "BuildingUse::unknown")]
+    pub use_kind: BuildingUse,
+    /// Detailed caches before format 4 did not distinguish measurements from estimates.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub legacy_dimension: bool,
     pub height: f32,
     /// True only when a valid OSM height supplied the metric dimension.
     #[serde(default)]
@@ -85,52 +92,9 @@ impl Footprint {
     pub(super) fn from_osm(id: u64, ring: Vec<[f64; 2]>, height: Option<f32>, levels: Option<f32>, kind: &str) -> Self {
         let height = height.filter(|&h| h > 0.0 && h <= 1000.0);
         let levels = levels.filter(|n| (1.0..=300.0).contains(n) && n.fract() == 0.0).map(|n| n as u16);
-        let mut item = Self { id, height: 0.0, measured: height.is_some(), levels, ring, ..Self::default() };
+        let mut item = Self { id, use_kind: BuildingUse::parse(kind), height: 0.0, measured: height.is_some(), levels, ring, ..Self::default() };
         item.height = height.or_else(|| levels.map(|n| f32::from(n) * STOREY as f32 + 1.0)).unwrap_or_else(|| item.fallback_height(kind));
         item
-    }
-
-    /// Estimate an untagged outline once on import. The location seed also
-    /// keeps a building stable when a tile is reissued in a different order.
-    pub fn estimated_height(&self) -> f32 {
-        let Some(&[lat, lon]) = self.ring.first() else { return 7.0 };
-        let east = 111_195.0 * lat.to_radians().cos();
-        let local = |p: [f64; 2]| ((p[1] - lon) * east, (p[0] - lat) * 111_195.0);
-        let mut area = 0.0;
-        let mut perimeter = 0.0;
-        let mut anchor = (lat, lon);
-        for pair in self.ring.windows(2) {
-            let (a, b) = (local(pair[0]), local(pair[1]));
-            area += a.0 * b.1 - b.0 * a.1;
-            perimeter += (b.0 - a.0).hypot(b.1 - a.1);
-            anchor = (anchor.0.min(pair[1][0]), anchor.1.min(pair[1][1]));
-        }
-        let area = area.abs() / 2.0;
-        // Narrow apartment blocks and broad, hall-like roofs can cover the
-        // same area. Use a rotation-independent width proxy to distinguish them.
-        let width = 2.0 * area / perimeter.max(1.0);
-        let (low, high) = match area {
-            a if a < 45.0 || width < 2.0 => (1, 1),
-            a if a < 180.0 => (1, 2),
-            _ if width >= 18.0 => (2, 3),
-            a if a < 400.0 => (2, 4),
-            a if a < 750.0 => (3, 7),
-            _ => (4, 12),
-        };
-        let roll = hash2((anchor.0 * 100_000.0).round() as i32, (anchor.1 * 100_000.0).round() as i32);
-        let floors = low + (roll * f64::from(high - low + 1)) as i32;
-        (f64::from(floors) * STOREY + 1.0) as f32
-    }
-
-    fn fallback_height(&self, kind: &str) -> f32 {
-        match kind {
-            "garage" | "garages" | "shed" | "hut" | "cabin" | "carport" | "kiosk" | "greenhouse" | "static_caravan" => 3.0,
-            "house" | "detached" | "semidetached_house" | "bungalow" | "farm" | "terrace" | "chalet" => 6.5,
-            "barn" | "farm_auxiliary" | "retail" | "supermarket" | "industrial" | "warehouse" | "school" => 8.0,
-            "apartments" | "hotel" | "office" | "commercial" | "hospital" | "university" | "public" | "civic" => self.estimated_height().max(13.0),
-            "church" | "cathedral" | "chapel" | "mosque" | "temple" => 14.0,
-            _ => self.estimated_height(),
-        }
     }
 }
 
@@ -209,6 +173,7 @@ pub fn overpass_query(route: &Route, from: usize, to: usize, radius_m: f64, spac
 
 #[derive(Default)]
 struct Building {
+    use_kind: BuildingUse,
     appearance: Appearance,
     holes: Vec<Vec<(f64, f64)>>,
     min_height: f64,
@@ -326,6 +291,9 @@ impl Building {
             Some(n) if self.measured => (occupied - SILL_CLEARANCE) / f64::from(n),
             _ => STOREY,
         };
+        // A tall untagged hall needs daylight at the eaves, not a row of
+        // apartment windows for every three metres of clear height.
+        let levels = if self.use_kind == BuildingUse::Hall && self.levels.is_none() { Some(1) } else { levels };
         (levels, pitch)
     }
 
@@ -422,6 +390,7 @@ impl Buildings {
                 })
                 .collect();
             let building = Building {
+                use_kind: if f.legacy_dimension && f.use_kind == BuildingUse::Unknown { BuildingUse::Other } else { f.use_kind },
                 ground: ground.iter().map(|g| g.0).collect(),
                 wall_ground,
                 ring,
@@ -501,12 +470,20 @@ impl Buildings {
 
     /// True if a building stands within about `reach` metres of the point.
     pub(super) fn near(&self, x: f64, z: f64, reach: f64) -> bool {
+        self.near_matching(x, z, reach, |_| true)
+    }
+
+    pub(super) fn near_home(&self, x: f64, z: f64, reach: f64) -> bool {
+        self.near_matching(x, z, reach, |b| b.use_kind == BuildingUse::Home)
+    }
+
+    fn near_matching(&self, x: f64, z: f64, reach: f64, accepts: impl Fn(&Building) -> bool) -> bool {
         let (cx, cz) = chunk_of(x, z);
         (cx - 1..=cx + 1)
             .flat_map(|ix| (cz - 1..=cz + 1).map(move |iz| (ix, iz)))
             .filter_map(|key| self.by_chunk.get(&key))
             .flatten()
-            .any(|b| (x - b.centre.0).hypot(z - b.centre.1) <= b.radius + reach)
+            .any(|b| accepts(b) && (x - b.centre.0).hypot(z - b.centre.1) <= b.radius + reach)
     }
 
     /// A level pad under the footprint, fading to the surrounding land beyond the walls.
@@ -554,14 +531,24 @@ impl Buildings {
             let envelope = (mean + b.height).max(highest + b.height.min(2.5));
             let floors = b.levels.unwrap_or(1).saturating_sub(b.min_level).max(1);
             let max_rise = if b.measured { (b.height - b.min_height - 2. * f64::from(floors)).min(envelope - highest - 2.) } else { 150. };
-            let pitched = if b.holes.is_empty() { super::appearance::Roof::plan(b.appearance, &b.ring, !b.measured && n == 4 && area < 450., max_rise) } else { None };
+            // The plane clipper follows recesses on modest house outlines.
+            // Avoid guessing a single ridge over a complex block or a raised part.
+            let home = b.use_kind == BuildingUse::Home || (b.use_kind == BuildingUse::Unknown && !b.measured && n == 4);
+            let infer_pitch = home && !b.part && (4..=16).contains(&n) && area < 450. && b.height <= 10. && floors <= 3;
+            let pitched = if b.holes.is_empty() { super::appearance::Roof::plan(b.appearance, &b.ring, infer_pitch, max_rise) } else { None };
             let rise = if b.measured { pitched.as_ref().map_or(0., |r| r.rise) } else { 0. };
             let top = envelope - rise;
             let (levels, pitch) = b.window_rows(b.height - rise);
             let linear = |c: [f64; 3], k: f64| c.map(|v| ((v * k).clamp(0.0, 1.0)).powf(2.2) as f32);
             // A slight per-building brightness shift keeps a terrace from reading as one slab.
             let shade = 0.92 + hash2(b.seed, 7) * 0.16;
-            let wall = b.appearance.wall_colour(WALLS[(hash2(b.seed, 1) * WALLS.len() as f64) as usize % WALLS.len()]);
+            let variant = hash2(b.seed, 1);
+            let (finish, bay_width) = match b.use_kind {
+                BuildingUse::Home => (b.appearance.home_wall((variant * 5.) as usize), 4.0 + hash2(b.seed, 3) * 0.8),
+                BuildingUse::Hall => (b.appearance, 5.5),
+                _ => (b.appearance, BAY),
+            };
+            let wall = finish.wall_colour(WALLS[(variant * WALLS.len() as f64) as usize % WALLS.len()]);
             let roof = if area > 600.0 { ROOFS[3] } else { ROOFS[(hash2(b.seed, 2) * 3.0) as usize % 3] };
             // Darker at the foot, lighter at the eaves: cheap depth without textures.
             let (wall_top, wall_base, roof) = (linear(wall, shade), linear(wall, shade * 0.8), linear(b.appearance.roof_colour(roof), shade));
@@ -575,7 +562,8 @@ impl Buildings {
                     let (a, c) = (ring[i], ring[(i + 1) % ring.len()]);
                     // Near roads the final lattice has been cut or filled since the
                     // footprint was loaded. Keep the sill above its rendered wall grade.
-                    let steps = ((c.0 - a.0).hypot(c.1 - a.1) / (WALL_GROUND_SPACING * 0.5)).ceil().max(1.0) as usize;
+                    let length = (c.0 - a.0).hypot(c.1 - a.1);
+                    let steps = (length / (WALL_GROUND_SPACING * 0.5)).ceil().max(1.0) as usize;
                     let (low, high) = (0..=steps).fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), j| {
                         let t = j as f64 / steps as f64;
                         let p = (a.0 + (c.0 - a.0) * t, a.1 + (c.1 - a.1) * t);
@@ -584,19 +572,21 @@ impl Buildings {
                         (low.min(lo), high.max(hi))
                     });
                     let base = if b.min_height > 0. { mean + b.min_height } else { low - 1.5 };
-                    let window_base = facade_bottom(top, high.max(base), pitch, levels);
+                    let blank = b.use_kind == BuildingUse::Utility || (matches!(b.use_kind, BuildingUse::Home | BuildingUse::Hall) && length < 2.4);
+                    let window_base = if blank { top } else { facade_bottom(top, high.max(base), pitch, levels) };
                     // The ring has positive area in (x, z), which puts "outside" on this side of each edge.
                     let out = [c.1 - a.1, 0.0, a.0 - c.0];
                     let sill_shade = ((window_base - base) / (top - base)).clamp(0.0, 1.0);
                     let wall_sill = linear(wall, shade * (0.8 + 0.2 * sill_shade));
-                    mesh.triangle([at(a, base), at(c, base), at(c, window_base)], out, [wall_base, wall_base, wall_sill], [PLAIN; 3]);
-                    mesh.triangle([at(a, base), at(c, window_base), at(a, window_base)], out, [wall_base, wall_sill, wall_sill], [PLAIN; 3]);
+                    let plain = if blank { [finish.wall_offset(0.) + PLAIN[0], PLAIN[1]] } else { PLAIN };
+                    mesh.triangle([at(a, base), at(c, base), at(c, window_base)], out, [wall_base, wall_base, wall_sill], [plain; 3]);
+                    mesh.triangle([at(a, base), at(c, window_base), at(a, window_base)], out, [wall_base, wall_sill, wall_sill], [plain; 3]);
                     if window_base < top {
                         // A whole number of window bays per wall. Floor rows stay horizontal and
                         // aligned at the corners, independently of the visible foundation height.
-                        let bays = ((c.0 - a.0).hypot(c.1 - a.1) / BAY).round().max(1.0) as f32;
+                        let bays = (length / bay_width).round().max(1.0) as f32;
                         let down = ((top - window_base) / pitch) as f32;
-                        let u = b.appearance.wall_offset(bays);
+                        let u = finish.wall_offset(bays);
                         mesh.triangle([at(a, window_base), at(c, window_base), at(c, top)], out, [wall_sill, wall_sill, wall_top], [[u, down], [u + bays, down], [u + bays, 0.0]]);
                         mesh.triangle([at(a, window_base), at(c, top), at(a, top)], out, [wall_sill, wall_top, wall_top], [[u, down], [u + bays, 0.0], [u, 0.0]]);
                     }
@@ -621,6 +611,29 @@ impl Buildings {
 #[cfg(test)]
 mod height_tests {
     use super::*;
+
+    #[test]
+    fn home_roofs_follow_recesses_but_leave_courtyards_and_measured_limits_intact() {
+        let ring = vec![(0., 0.), (12., 0.), (12., 5.), (7., 5.), (7., 10.), (0., 10.)];
+        let draw = |use_kind, measured, holes| {
+            let b =
+                Building { use_kind, measured, holes, ground: vec![0.; ring.len()], wall_ground: vec![(0., 0.); ring.len()], ring: ring.clone(), height: 7., levels: Some(2), ..Default::default() };
+            Buildings { by_chunk: HashMap::from([((0, 0), vec![b])]), ..Default::default() }.mesh(0, 0)
+        };
+        let peak = |m: &BuildingMesh| m.positions.chunks_exact(3).map(|p| p[1]).fold(f32::NEG_INFINITY, f32::max);
+        let mesh = draw(BuildingUse::Home, false, vec![]);
+        assert!((7.1..=10.2).contains(&peak(&mesh)));
+        for tri in mesh.positions.chunks_exact(9) {
+            let (x, z) = ((tri[0] + tri[3] + tri[6]) / 3., (tri[2] + tri[5] + tri[8]) / 3.);
+            assert!(x <= 7. || z <= 5.);
+        }
+        let measured = draw(BuildingUse::Home, true, vec![]);
+        assert_eq!(peak(&measured), 7.);
+        assert!(measured.normals.chunks_exact(3).any(|n| n[1] > 0. && n[1] < 0.99));
+        assert_eq!(peak(&draw(BuildingUse::Apartments, false, vec![])), 7.);
+        let courtyard = vec![(1., 1.), (1., 3.), (3., 3.), (3., 1.)];
+        assert_eq!(peak(&draw(BuildingUse::Home, false, vec![courtyard])), 7.);
+    }
 
     #[test]
     fn three_storeys_and_measured_height_take_precedence_over_the_industrial_default() {
@@ -685,7 +698,7 @@ mod height_tests {
     }
 
     #[test]
-    fn outline_estimates_vary_by_shape_and_are_stable_across_tile_order() {
+    fn unclassified_outlines_do_not_gain_floors_from_location_or_area() {
         let building = |width: f64, depth: f64, east: f64| {
             let ring = [(0., 0.), (width, 0.), (width, depth), (0., depth), (0., 0.)].map(|(x, z)| [z / 111_195., (x + east) / 111_195.]).to_vec();
             Footprint { id: 8, ring, ..Default::default() }
@@ -695,12 +708,61 @@ mod height_tests {
         block.id = 42;
         block.ring.reverse();
         assert_eq!(block.estimated_height(), expected);
-        assert!(expected > building(40., 40., 125.).estimated_height());
+        assert_eq!(expected, 7.);
+        assert_eq!(building(40., 40., 125.).estimated_height(), 7.);
         assert_eq!(building(5., 6., 0.).estimated_height(), 4.);
         let mut heights: Vec<_> = (0..20).map(|i| building(15., 100., f64::from(i) * 30.).estimated_height() as i32).collect();
         heights.sort_unstable();
         heights.dedup();
-        assert!(heights.len() >= 4);
+        assert_eq!(heights, [7]);
+    }
+
+    #[test]
+    fn home_and_utility_facades_keep_surveyed_finishes_and_apartment_rows() {
+        let draw = |use_kind, appearance, seed| {
+            let building = Building {
+                use_kind,
+                appearance,
+                seed,
+                ring: vec![(0., 0.), (16., 0.), (16., 8.), (0., 8.)],
+                ground: vec![0.; 4],
+                wall_ground: vec![(0., 0.); 4],
+                height: 16.,
+                levels: Some(5),
+                ..Default::default()
+            };
+            Buildings { by_chunk: HashMap::from([((0, 0), vec![building])]), ..Default::default() }.mesh(0, 0)
+        };
+        let face = |mesh: &BuildingMesh| {
+            let mut rows = 0_f32;
+            let mut bays = 0_f32;
+            for (p, t) in mesh.positions.chunks_exact(9).zip(mesh.uvs.chunks_exact(6)) {
+                if p[2] == 0. && p[5] == 0. && p[8] == 0. && t[1].max(t[3]).max(t[5]) > 0.5 {
+                    bays = bays.max(t[0].max(t[2]).max(t[4]) - t[0].min(t[2]).min(t[4]));
+                    rows = rows.max(t[1].max(t[3]).max(t[5]));
+                }
+            }
+            (bays, rows)
+        };
+        let plain = Appearance::default();
+        let home = draw(BuildingUse::Home, plain, 7);
+        let same = draw(BuildingUse::Home, plain, 7);
+        assert_eq!((home.uvs.as_slice(), home.colors.as_slice()), (same.uvs.as_slice(), same.colors.as_slice()));
+        let apartments = draw(BuildingUse::Apartments, plain, 7);
+        assert_eq!(face(&apartments), (5., 5.));
+        assert!(face(&home).0 < 5.);
+        assert_ne!(home.colors, apartments.colors);
+        assert_eq!(face(&draw(BuildingUse::Utility, plain, 7)), (0., 0.));
+        assert_eq!(face(&draw(BuildingUse::Hall, plain, 7)), (3., 5.));
+        let hall = Building { use_kind: BuildingUse::Hall, ..Default::default() };
+        assert_eq!(hall.window_rows(8.), (Some(1), STOREY));
+
+        let tagged = Appearance::from_tags(&HashMap::from([("building:colour".into(), "#f00".into()), ("building:material".into(), "stone".into())]));
+        for use_kind in [BuildingUse::Home, BuildingUse::Utility] {
+            let mesh = draw(use_kind, tagged, 7);
+            assert!(mesh.uvs.chunks_exact(2).any(|uv| (uv[0] + 2048.).abs() < 0.1));
+            assert!(mesh.colors.chunks_exact(3).any(|c| c[0] > 0.5 && c[1] == 0. && c[2] == 0.));
+        }
     }
 
     #[test]

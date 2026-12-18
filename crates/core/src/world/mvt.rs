@@ -413,6 +413,10 @@ pub fn parse_tile(bytes: &[u8], zoom: u32, tx: u32, ty: u32) -> Option<MapTile> 
                 }
                 ("land" | "water_polygons", POLYGON) => {
                     let kind = match (layer.name, layer.text(f, "kind")) {
+                        ("land", "residential") => AreaKind::Residential,
+                        ("land", "industrial") => AreaKind::Industrial,
+                        ("land", "farmyard") => AreaKind::Farmyard,
+                        ("land", "allotments") => AreaKind::Allotments,
                         ("land", "forest") => AreaKind::Forest,
                         ("land", "park" | "garden") => AreaKind::Park,
                         ("land", "grass") => AreaKind::Grass,
@@ -564,7 +568,7 @@ mod tests {
     #[test]
     fn shortbread_green_space_is_distinct_from_woods_and_playgrounds() {
         let mut tile = Vec::new();
-        for kind in ["park", "garden", "grass", "forest", "playground"] {
+        for kind in ["park", "garden", "grass", "forest", "playground", "residential", "industrial", "farmyard", "allotments"] {
             let mut layer = Vec::new();
             nested(&mut layer, 1, b"land");
             nested(&mut layer, 3, b"kind");
@@ -578,7 +582,10 @@ mod tests {
             nested(&mut tile, 3, &layer);
         }
         let parsed = parse_tile(&tile, MAP_ZOOM, 9904, 5112).unwrap();
-        assert_eq!(parsed.areas.iter().map(|a| a.kind).collect::<Vec<_>>(), [AreaKind::Park, AreaKind::Park, AreaKind::Grass, AreaKind::Forest]);
+        assert_eq!(
+            parsed.areas.iter().map(|a| a.kind).collect::<Vec<_>>(),
+            [AreaKind::Park, AreaKind::Park, AreaKind::Grass, AreaKind::Forest, AreaKind::Residential, AreaKind::Industrial, AreaKind::Farmyard, AreaKind::Allotments]
+        );
     }
 
     #[test]
