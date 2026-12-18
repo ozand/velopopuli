@@ -320,6 +320,7 @@ mod tests {
             joins: false,
             oneway: false,
             lanes: Some(2),
+            appearance: Default::default(),
             profile_segment: Some((0, 0)),
             casing: false,
             cap: false,

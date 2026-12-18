@@ -19,6 +19,8 @@ const SWITCH: f64 = 9.0;
 #[derive(Clone, Copy)]
 struct Segment {
     way: usize,
+    /// Original way identified by local alignment, independent of vector tile splits.
+    osm: Option<u64>,
     ends: [Point; 2],
     nodes: [Point; 2],
     oneway: bool,
@@ -53,11 +55,59 @@ fn cell(p: Point) -> (i32, i32) {
     ((p.0 / CELL).floor() as i32, (p.1 / CELL).floor() as i32)
 }
 
-fn transition(from: Option<Candidate>, to: Option<Candidate>, step: f64) -> f64 {
+/// Only index junctions, keeping the lookup independent of the total road count.
+/// Missing node lists retain the geometry fallback used for older map caches.
+#[derive(Default)]
+struct Topology<'a> {
+    ways: HashMap<u64, Junctions<'a>>,
+}
+
+struct Junctions<'a> {
+    points: HashMap<u64, Point>,
+    turns: &'a [super::surface::Turn],
+}
+
+impl<'a> Topology<'a> {
+    fn new(route: &Route, scenery: &'a Scenery) -> Self {
+        let mut counts = HashMap::new();
+        for way in &scenery.ways {
+            for id in &way.network.nodes {
+                *counts.entry(*id).or_insert(0usize) += 1;
+            }
+        }
+        let mut ways = HashMap::new();
+        for way in &scenery.ways {
+            let Some(id) = way.osm_id else { continue };
+            if way.network.nodes.is_empty() || way.network.nodes.len() != way.line.len() {
+                continue;
+            }
+            let points = way.network.nodes.iter().zip(&way.line).filter(|(node, _)| counts[node] > 1).map(|(&node, p)| (node, route.to_local(p[0], p[1]))).collect();
+            ways.insert(id, Junctions { points, turns: &way.network.turns });
+        }
+        Self { ways }
+    }
+
+    /// Some(false) is positive evidence against a transfer, even at a geometric crossing.
+    fn connects(&self, from: Option<u64>, to: Option<u64>, near: impl Fn(Point) -> bool) -> Option<bool> {
+        let (from, to) = (from?, to?);
+        if from == to {
+            return None;
+        }
+        let a = self.ways.get(&from)?;
+        let b = self.ways.get(&to)?;
+        Some(a.points.iter().any(|(&node, &p)| b.points.contains_key(&node) && near(p) && a.turns.iter().filter(|t| t.via == node).all(|t| t.only == (t.to == to))))
+    }
+}
+
+fn transition(from: Option<Candidate>, to: Option<Candidate>, step: f64, topology: &Topology<'_>) -> f64 {
     match (from, to) {
         (None, None) => 0.0,
         (Some(a), Some(b)) => {
             if distance(a.foot, b.foot) > step * 2.4 {
+                return f64::INFINITY;
+            }
+            let connected = topology.connects(a.segment.osm, b.segment.osm, |p| distance(a.foot, p) <= 2. * step && distance(b.foot, p) <= 2. * step);
+            if connected == Some(false) {
                 return f64::INFINITY;
             }
             if a.segment.way == b.segment.way {
@@ -81,7 +131,7 @@ fn transition(from: Option<Candidate>, to: Option<Candidate>, step: f64) -> f64 
                     }
                 })
             };
-            let junction = connects(a, b) || connects(b, a);
+            let junction = connected.unwrap_or_else(|| connects(a, b) || connects(b, a));
             if junction {
                 1.0
             } else {
@@ -117,7 +167,7 @@ type CyclingIndex<'a> = HashMap<(i32, i32), Vec<TaggedPiece<'a>>>;
 
 fn cycling_index<'a>(route: &Route, scenery: &'a Scenery) -> CyclingIndex<'a> {
     let mut index = CyclingIndex::new();
-    for way in scenery.ways.iter().filter(|w| w.highway == "busway" || w.cycling.is_some() || w.bicycle.is_some()) {
+    for way in scenery.ways.iter().filter(|w| w.highway == "busway" || w.cycling.is_some() || w.bicycle.is_some() || !w.network.is_empty()) {
         let Some(kind) = super::mvt::road_kind(&way.highway, false, false) else { continue };
         let local: Vec<_> = way.line.iter().map(|p| route.to_local(p[0], p[1])).collect();
         for pair in resample(&local, REACH).windows(2) {
@@ -129,13 +179,16 @@ fn cycling_index<'a>(route: &Route, scenery: &'a Scenery) -> CyclingIndex<'a> {
     index
 }
 
-fn ride_directions(index: &CyclingIndex<'_>, kind: RoadKind, [a, b]: [Point; 2], middle: Point, oneway: bool, tile_access: Option<BicycleAccess>) -> [RideDirection; 2] {
+fn ride_directions(index: &CyclingIndex<'_>, kind: RoadKind, [a, b]: [Point; 2], middle: Point, oneway: bool, tile_access: Option<BicycleAccess>) -> (Option<u64>, [RideDirection; 2]) {
     let (cx, cz) = cell(middle);
     let (dx, dz) = (b.0 - a.0, b.1 - a.1);
     let mut nearest = 0.9;
     let mut detail = super::CyclingDetail::default();
     let mut general = tile_access;
     let mut busway = false;
+    let mut indoor = false;
+    let mut restricted = false;
+    let mut osm = None;
     for x in cx - 1..=cx + 1 {
         for z in cz - 1..=cz + 1 {
             for piece in index.get(&(x, z)).into_iter().flatten().filter(|p| p.kind == kind) {
@@ -147,6 +200,9 @@ fn ride_directions(index: &CyclingIndex<'_>, kind: RoadKind, [a, b]: [Point; 2],
                     continue;
                 }
                 nearest = d;
+                osm = piece.way.osm_id;
+                indoor = piece.way.network.indoor;
+                restricted = piece.way.network.restricted;
                 busway = piece.way.highway == "busway";
                 general = piece.way.bicycle.or(tile_access);
                 detail = piece.way.cycling.unwrap_or_default();
@@ -158,16 +214,21 @@ fn ride_directions(index: &CyclingIndex<'_>, kind: RoadKind, [a, b]: [Point; 2],
             }
         }
     }
-    [0, 1].map(|i| {
+    let directions = [0, 1].map(|i| {
         let access = detail.access[i].or(general);
         let wrong_way = match detail.oneway {
             Some(0) => false,
             Some(direction) => (direction == 1) != (i == 0),
             None => oneway && i == 1 && detail.access[i] != Some(BicycleAccess::Allowed),
         };
-        let blocked = wrong_way || access == Some(BicycleAccess::Prohibited) || (busway && !matches!(access, Some(BicycleAccess::Allowed | BicycleAccess::Limited)));
+        let blocked = indoor
+            || (restricted && access != Some(BicycleAccess::Allowed))
+            || wrong_way
+            || access == Some(BicycleAccess::Prohibited)
+            || (busway && !matches!(access, Some(BicycleAccess::Allowed | BicycleAccess::Limited)));
         RideDirection { access, network: detail.route[i], blocked }
-    })
+    });
+    (osm, directions)
 }
 
 fn motor(segment: Segment, roads: &[&super::Road]) -> bool {
@@ -215,11 +276,11 @@ fn arm(start: Candidate, previous: Point, reverse: bool, roads: &[&super::Road],
 
 /// Reconnect a short GPS shortcut only at a mapped vertex on both arms.
 /// A transverse line crossing in plan alone is insufficient evidence.
-fn corner(incoming: &[Point], outgoing: &[Point]) -> Option<Vec<Point>> {
+fn corner(incoming: &[Point], outgoing: &[Point], connected: impl Fn(Point) -> bool) -> Option<Vec<Point>> {
     for (i, a) in incoming.windows(2).enumerate() {
         for (j, b) in outgoing.windows(2).enumerate() {
             for (p, other) in [(a[1], b), (b[1], a)] {
-                if distance(p, nearest_on_segment(p, other[0], other[1])) > 0.6 {
+                if distance(p, nearest_on_segment(p, other[0], other[1])) > 0.6 || !connected(p) {
                     continue;
                 }
                 let mut path = incoming[..=i].to_vec();
@@ -385,7 +446,7 @@ fn prefer_carriageway(p: Point, candidates: &mut [(Candidate, f64)], roads: &[&s
 /// Two unmatched transitions are weak evidence for leaving a continuous
 /// street or cycleway. Require a sustained run on an ordinary parallel walk.
 /// A connected turn or a dedicated cycling alternative keeps its own match.
-fn keep_connected_corridor(route: &Route, roads: &[&super::Road], details: &NearbyRoadDetails, rows: &[Vec<Choice>], matched: &mut [Option<Candidate>]) {
+fn keep_connected_corridor(route: &Route, roads: &[&super::Road], details: &NearbyRoadDetails, rows: &[Vec<Choice>], matched: &mut [Option<Candidate>], topology: &Topology<'_>) {
     for start in 1..matched.len() - 1 {
         if matched[start].is_some() {
             continue;
@@ -429,7 +490,7 @@ fn keep_connected_corridor(route: &Route, roads: &[&super::Road], details: &Near
             let Some(next) = rows[i]
                 .iter()
                 .filter_map(|choice| choice.candidate)
-                .filter(|c| through(c) && transition(Some(previous), Some(*c), route.step).is_finite())
+                .filter(|c| through(c) && transition(Some(previous), Some(*c), route.step, topology).is_finite())
                 .min_by(|a, b| distance(a.foot, at).total_cmp(&distance(b.foot, at)))
             else {
                 break;
@@ -448,10 +509,20 @@ fn keep_connected_corridor(route: &Route, roads: &[&super::Road], details: &Near
         let transient = (end - start) as f64 * route.step <= 45.0;
         // A curved approach or a short spur can disagree at the ends. Judge
         // the run as a whole; one oblique segment cannot veto a through road.
-        if path.len() == end - start && parallel * 2 > walk_samples && (transient || on_walk * 2 < walk_samples) && transition(Some(previous), matched[end], route.step).is_finite() {
+        if path.len() == end - start && parallel * 2 > walk_samples && (transient || on_walk * 2 < walk_samples) && transition(Some(previous), matched[end], route.step, topology).is_finite() {
             matched[start..end].copy_from_slice(&path);
         }
     }
+}
+
+/// Round a local kink without replacing the mapped bend by a chord.
+fn ease_cycle_bend(a: Point, p: Point, b: Point, step: f64) -> Point {
+    let v = ((a.0 + b.0) * 0.5 - p.0, (a.1 + b.1) * 0.5 - p.1);
+    if distance(a, b) < step || distance(a, p).max(distance(b, p)) > 1.6 * step {
+        return p;
+    }
+    let fraction = (0.65 / v.0.hypot(v.1).max(0.01)).min(0.5);
+    (p.0 + fraction * v.0, p.1 + fraction * v.1)
 }
 
 /// Keeps the GPX wherever there is no supported way. None means the input route can be reused.
@@ -464,6 +535,7 @@ pub fn match_road_with_preference(route: &Route, scenery: &Scenery, prefer_bicyc
     let point = |i| (route.x[i], route.z[i]);
     let mut index: HashMap<(i32, i32), Vec<Segment>> = HashMap::new();
     let cycling = cycling_index(route, scenery);
+    let topology = Topology::new(route, scenery);
     let details = NearbyRoadDetails::new(route, &scenery.ways, &scenery.roads);
     let surface_roads: Vec<_> = scenery.roads.iter().filter(|r| !r.kind.is_rail()).collect();
     let roads = surface_roads.iter().map(|r| (&r.line, r.kind, r.oneway, r.bicycle, None));
@@ -496,8 +568,8 @@ pub fn match_road_with_preference(route: &Route, scenery: &Scenery, prefer_bicyc
             for i in 0..pieces {
                 let ends = [at(i), at(i + 1)];
                 let middle = ((ends[0].0 + ends[1].0) / 2.0, (ends[0].1 + ends[1].1) / 2.0);
-                let cycling = ride_directions(&cycling, kind, ends, middle, oneway, access);
-                index.entry(cell(middle)).or_default().push(Segment { way, ends, nodes, oneway, cycling, chainage: chainage + distance(nodes[0], ends[0]), loop_length, structure, approach });
+                let (osm, cycling) = ride_directions(&cycling, kind, ends, middle, oneway, access);
+                index.entry(cell(middle)).or_default().push(Segment { way, osm, ends, nodes, oneway, cycling, chainage: chainage + distance(nodes[0], ends[0]), loop_length, structure, approach });
             }
             chainage += length;
         }
@@ -550,7 +622,7 @@ pub fn match_road_with_preference(route: &Route, scenery: &Scenery, prefer_bicyc
             .chain(candidates.into_iter().map(|(c, cost)| (Some(c), cost)))
             .map(|(candidate, emission)| {
                 let (previous, cost) = rows.last().map_or((0, 0.0), |choices| {
-                    choices.iter().enumerate().map(|(j, choice)| (j, choice.cost + transition(choice.candidate, candidate, route.step))).min_by(|a, b| a.1.total_cmp(&b.1)).unwrap()
+                    choices.iter().enumerate().map(|(j, choice)| (j, choice.cost + transition(choice.candidate, candidate, route.step, &topology))).min_by(|a, b| a.1.total_cmp(&b.1)).unwrap()
                 });
                 Choice { candidate, cost: emission + cost, previous }
             })
@@ -568,14 +640,14 @@ pub fn match_road_with_preference(route: &Route, scenery: &Scenery, prefer_bicyc
         return None;
     }
 
-    keep_connected_corridor(route, &surface_roads, &details, &rows, &mut matched);
+    keep_connected_corridor(route, &surface_roads, &details, &rows, &mut matched, &topology);
 
     // A fix at the mouth of a side street may be closer to that street.
     // Reject a brief detour only when the original track stays straight and
     // the same through way supports every intervening fix in travel order.
     for i in 1..matched.len() - 1 {
         let (Some(a), Some(side)) = (matched[i - 1], matched[i]) else { continue };
-        if a.segment.way == side.segment.way || !motor(a.segment, &surface_roads) || !motor(side.segment, &surface_roads) || !a.direction.unrestricted() {
+        if a.segment.way == side.segment.way || a.segment.structure || !motor(side.segment, &surface_roads) || !a.direction.unrestricted() {
             continue;
         }
         let end = (i + 1..matched.len().min(i + 1 + (10. / route.step) as usize)).find(|&j| !matched[j].is_some_and(|c| c.segment.way == side.segment.way));
@@ -620,12 +692,15 @@ pub fn match_road_with_preference(route: &Route, scenery: &Scenery, prefer_bicyc
         {
             continue;
         }
+        // Recovery must not smooth over the same disconnected or forbidden
+        // turn that the sequence matcher rejected.
+        let connected = |node| topology.connects(a.segment.osm, b.segment.osm, |p| distance(p, node) <= 1.) != Some(false);
         // Within one way only reconnect consecutive edges at their own shared
         // vertex. Searching for another intersection could shortcut a hairpin.
         if a.segment.way == b.segment.way {
             if let Some(&node) = a.segment.nodes.iter().find(|p| b.segment.nodes.contains(p)) {
                 let length = distance(a.foot, node) + distance(node, b.foot);
-                if (length - (b.chainage - a.chainage).abs()).abs() < 0.1 && length <= 60.0 && a.segment.nodes != b.segment.nodes {
+                if (length - (b.chainage - a.chainage).abs()).abs() < 0.1 && length <= 60.0 && a.segment.nodes != b.segment.nodes && connected(node) {
                     turns.insert(i, (j, vec![a.foot, node, b.foot]));
                 }
             }
@@ -633,9 +708,16 @@ pub fn match_road_with_preference(route: &Route, scenery: &Scenery, prefer_bicyc
         }
         let incoming = arm(a, prev.foot, false, &surface_roads, &index);
         let outgoing = arm(b, next.foot, true, &surface_roads, &index);
-        if let Some(path) = corner(&incoming, &outgoing) {
+        if let Some(path) = corner(&incoming, &outgoing, connected) {
             turns.insert(i, (j, path));
         }
+    }
+
+    // A reconstructed junction already carries the rider through the gap.
+    // Fading to raw fixes at its ends would create a second lateral turn.
+    let mut missing: Vec<_> = matched.iter().map(Option::is_none).collect();
+    for (&i, (j, _)) in &turns {
+        missing[i..*j].fill(false);
     }
 
     // Fade back into GPX geometry near an unmatched stretch instead of shifting laterally in one sample.
@@ -669,7 +751,7 @@ pub fn match_road_with_preference(route: &Route, scenery: &Scenery, prefer_bicyc
             // On a broad street a two-fix fade can pull the rider across
             // several lanes before the visual offset has room to grow. Match
             // its approach distance to the width of the incoming pavement.
-            let gap = (1..8).find(|&offset| i.checked_sub(offset).is_some_and(|j| matched[j].is_none()) || matched.get(i + offset).is_some_and(Option::is_none));
+            let gap = (1..8).find(|&offset| i.checked_sub(offset).is_some_and(|j| missing[j]) || missing.get(i + offset) == Some(&true));
             let blend = gap.map_or(1., |offset| {
                 let span = if motor(c.segment, &surface_roads) {
                     let kind = surface_roads[c.segment.way].kind;
@@ -686,7 +768,16 @@ pub fn match_road_with_preference(route: &Route, scenery: &Scenery, prefer_bicyc
                     t
                 }
             });
-            (base.0 + (c.foot.0 - base.0) * blend, base.1 + (c.foot.1 - base.1) * blend)
+            let path = |v: Candidate| {
+                !v.segment.structure && (surface_roads[v.segment.way].kind == RoadKind::Cycleway || (surface_roads[v.segment.way].kind.is_path() && v.direction.access == Some(BicycleAccess::Allowed)))
+            };
+            let mut foot = c.foot;
+            if path(c) && i > 0 && i + 1 < matched.len() {
+                if let (Some(a), Some(b)) = (matched[i - 1].filter(|&v| path(v)), matched[i + 1].filter(|&v| path(v))) {
+                    foot = ease_cycle_bend(a.foot, c.foot, b.foot, route.step);
+                }
+            }
+            (base.0 + (foot.0 - base.0) * blend, base.1 + (foot.1 - base.1) * blend)
         });
         // Taper at transitions and keep the visual shift off adjacent ways.
         let window = &matched[i.saturating_sub(2)..(i + 3).min(matched.len())];
@@ -785,6 +876,75 @@ mod tests {
         assert!(choose(3.1, false, &scene).abs() < 0.1);
         scene.ways.clear();
         assert!(choose(2.9, false, &scene).abs() < 0.1);
+    }
+
+    #[test]
+    fn indoor_and_private_shortcuts_require_an_outdoor_cycling_match() {
+        let route = coast(&[(0., 1.), (220., 1.)]);
+        let matches = |tags| {
+            let scene = Scenery { roads: vec![road(&[(0., 0.), (220., 0.)])], ways: bicycle_way(tags, 0., ""), ..Default::default() };
+            match_road(&route, &scene).is_some()
+        };
+        assert!(!matches(serde_json::json!({"highway":"secondary","access":"private"})));
+        assert!(!matches(serde_json::json!({"highway":"secondary","bicycle":"private"})));
+        assert!(!matches(serde_json::json!({"highway":"secondary","access":"no"})));
+        assert!(!matches(serde_json::json!({"highway":"secondary","indoor":"yes","bicycle":"yes"})));
+        assert!(matches(serde_json::json!({"highway":"secondary","access":"private","bicycle":"designated"})));
+        assert!(matches(serde_json::json!({"highway":"secondary","access":"no","bicycle:forward":"yes"})));
+        assert!(matches(serde_json::json!({"highway":"secondary","indoor":"no"})));
+        assert!(!matches(serde_json::json!({"highway":"secondary","access":"yes","bicycle":"no"})));
+    }
+
+    fn junction(via: u64, restriction: serde_json::Value, target: u64) -> Scenery {
+        let roads = vec![road(&[(-120., 0.), (0., 0.)]), road(&[(0., 0.), (0., 120.)])];
+        let geometry = |road: &Road| road.line.iter().map(|p| serde_json::json!({"lat":p[0], "lon":p[1]})).collect::<Vec<_>>();
+        let ways = crate::world::parse_ways(
+            &serde_json::json!({"elements":[
+                {"type":"way","id":10,"tags":{"highway":"primary"},"nodes":[1,2],"geometry":geometry(&roads[0])},
+                {"type":"way","id":11,"tags":{"highway":"primary"},"nodes":[via,3],"geometry":geometry(&roads[1])},
+                {"type":"relation","id":5,"tags":restriction,"members":[
+                    {"type":"way","role":"from","ref":10},{"type":"node","role":"via","ref":2},{"type":"way","role":"to","ref":target}
+                ]}
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        Scenery { roads, ways, ..Default::default() }
+    }
+
+    #[test]
+    fn only_a_shared_local_node_can_reconstruct_a_mapped_turn() {
+        let raw = coast(&[(-120., 0.), (-20., 0.), (-10., 10.), (0., 20.), (0., 120.)]);
+        let nearest = |scenery: &Scenery| {
+            let (r, _) = match_road(&raw, scenery).unwrap();
+            r.lat.iter().zip(&r.lon).map(|(lat, lon)| lat.hypot(*lon) * 111000.).fold(f64::INFINITY, f64::min)
+        };
+        let mut scene = junction(2, serde_json::json!({}), 11);
+        assert!(nearest(&scene) < 4.);
+        scene.ways[1].network.nodes[0] = 4;
+        assert!(nearest(&scene) > 8.);
+        scene.ways[1].network.nodes.clear();
+        assert!(nearest(&scene) < 4.);
+        let banned = junction(2, serde_json::json!({"type":"restriction","restriction":"no_right_turn"}), 11);
+        assert!(nearest(&banned) > 8.);
+    }
+
+    #[test]
+    fn turn_rules_are_directional_and_bicycle_specific() {
+        let raw = coast(&[(-120., 0.), (0., 0.), (0., 120.)]);
+        let allows = |tags, target| {
+            let scene = junction(2, tags, target);
+            let graph = Topology::new(&raw, &scene);
+            assert_eq!(graph.connects(Some(11), Some(10), |_| true), Some(true));
+            assert_eq!(graph.connects(Some(10), Some(11), |_| false), Some(false));
+            graph.connects(Some(10), Some(11), |_| true).unwrap()
+        };
+        assert!(!allows(serde_json::json!({"type":"restriction","restriction":"no_right_turn"}), 11));
+        assert!(allows(serde_json::json!({"type":"restriction","restriction":"no_right_turn","except":"bus; bicycle"}), 11));
+        assert!(allows(serde_json::json!({"type":"restriction","restriction":"only_right_turn"}), 11));
+        assert!(!allows(serde_json::json!({"type":"restriction","restriction":"only_straight_on"}), 12));
+        assert!(!allows(serde_json::json!({"type":"restriction","restriction:bicycle":"no_right_turn"}), 11));
+        assert!(allows(serde_json::json!({"type":"restriction","restriction":"no_right_turn","restriction:conditional":"no_right_turn @ (Mo)"}), 11));
     }
 
     #[test]
@@ -908,6 +1068,16 @@ mod tests {
         wide.ways = crate::world::parse_ways(&reply.to_string()).unwrap();
         let (on_walk, _) = match_road(&raw, &wide).unwrap();
         assert!((on_walk.sample_at(110.).lat * -111000. - 7.).abs() < 0.1);
+    }
+
+    #[test]
+    fn cycle_bends_stay_near_their_mapped_vertex_and_keep_hairpins() {
+        let p = (0., 0.);
+        let bend = ease_cycle_bend((-5., 0.), p, (0., 5.), 5.);
+        assert!(bend.0 < 0. && bend.1 > 0. && distance(bend, p) <= 0.651);
+        assert_eq!(bend, ease_cycle_bend((0., 5.), p, (-5., 0.), 5.));
+        assert_eq!(ease_cycle_bend((-5., 0.), p, (-4., 1.), 5.), p);
+        assert_eq!(ease_cycle_bend((-5., 0.), p, (0., 15.), 5.), p);
     }
 
     #[test]
@@ -1144,6 +1314,7 @@ mod tests {
     fn a_single_hairpin_way_cannot_jump_between_its_arms() {
         let same_way = Segment {
             way: 7,
+            osm: None,
             ends: [(0.0, 0.0), (10.0, 0.0)],
             nodes: [(0.0, 0.0), (10.0, 0.0)],
             oneway: false,
@@ -1155,9 +1326,9 @@ mod tests {
         };
         let from = Candidate { segment: same_way, direction: same_way.cycling[0], foot: (3.0, 0.0), chainage: 3.0, lateral: 0.0 };
         let adjacent_arm = Candidate { foot: (4.0, 3.0), chainage: 83.0, ..from };
-        assert!(transition(Some(from), Some(adjacent_arm), 5.0).is_infinite());
+        assert!(transition(Some(from), Some(adjacent_arm), 5.0, &Topology::default()).is_infinite());
         let next = Candidate { foot: (8.0, 0.0), chainage: 8.0, ..from };
-        assert!(transition(Some(from), Some(next), 5.0).is_finite());
+        assert!(transition(Some(from), Some(next), 5.0, &Topology::default()).is_finite());
     }
 
     #[test]

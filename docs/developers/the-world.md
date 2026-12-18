@@ -9,7 +9,7 @@ The 3D landscape is built in Rust ([`crates/core/src/world`](../../crates/core/s
 | **The route** | [Routes](routes.md) | `gpx.rs` |
 | **Elevation** | "Terrarium" tiles (Tilezen data on AWS Open Data, no key): heights packed into RGB PNGs. Zoom 12, dropping a level until the route and a 6.5 km margin fit in 64 tiles; all fetched in parallel, 15 s budget. Not cached. | `dem.rs` (`Dem::plan`, decoding, sampling), `src-tauri/src/terrain.rs` (fetching) |
 | **Buildings, roads, forests, water, bridges, tunnels** | OpenStreetMap vector tiles (Shortbread schema, zoom 14) from `vector.openstreetmap.org`: at most 500 tiles and 80,000 buildings, 40 s budget | `mvt.rs`, `src-tauri/src/mapdata.rs` |
-| **Detail the tiles lack** | The Overpass API: building heights and levels, the route's own road tags (surface, width, lanes, trail grades), field boundaries, fords, places and points of interest. Three public servers are asked in parallel: overpass-api.de, overpass.openstreetmap.fr and overpass.private.coffee. The first good answer within 12 s wins, 45 s overall. | `mapdata.rs`, `scenery.rs`, `buildings.rs` |
+| **Detail the tiles lack** | The Overpass API: building heights and levels, the route's own road tags (surface, width, lanes, trail grades), field boundaries, fords, places and points of interest. Providers are tried [sequentially](connectors-and-services.md#overpass-providers-and-shared-stretches) within a 45 s budget per layer. | `mapdata.rs`, `scenery.rs`, `buildings.rs` |
 
 Map data never fails a ride. Offline, it falls back to what's cached, then to nothing: procedural hills, no buildings, a tarmac road.
 
@@ -20,11 +20,20 @@ Map data is cached per route in the store (see [Data and diagnostics](data-and-d
 - `buildings-<route id>`: footprints, refreshed after 180 days. Completed 20 km stretches survive a failed request. The next load after one hour retries outstanding stretches, rotating past a failing stretch. Tile outlines fill gaps. Matching uses the extent of the footprint because tile IDs differ from OSM IDs.
 - `scenery-<route id>`: everything else, refreshed after 180 days.
 
-Building format 6 and scenery format 8 use road detail version 16 (`WAY_TAGS`). Keep older caches readable offline and change the corresponding version when adding new tags. Both queries keep completed stretches and retry outstanding stretches on the next load after an hour.
+Building format 6 and scenery format 8 use road detail version 17 (`WAY_TAGS`). Keep older caches readable offline and change the corresponding version when adding new tags. Both queries keep completed stretches and retry outstanding stretches on the next load after an hour.
 
 Open **OSM queries** under the ride mini-map to see how many stretches returned a complete reply for each requested layer. One stretch may cover less than 20 km. A complete reply can be empty. A separate count shows how many cached building outlines and parts have a usable height or storey count, before visibility and route clearance checks. Neither measure estimates the completeness of OpenStreetMap itself.
 
 In Road Ride, mapped ground pavements clip water while marked fords remain visible. A negative-layer river or stream without a bridge flag is excluded from new Shortbread scenery where it represents underground water.
+
+### Working with surveyed street detail
+
+- The near-road request uses `out body geom` to retain way node IDs. The matcher checks for an actual shared node near the proposed transfer when both identities are known. Where a tile omits identity, the existing geometric check remains. The matcher honours simple via-node turn restrictions, including bicycle-specific restrictions and exceptions. It skips ambiguous, conditional and via-way rules. This is an aid to interpreting a recording, not a navigation service.
+- Indoor passages and roads with restricted access are excluded from normal outdoor matching. Explicit bike permission can override general access on outdoor ways. [Original GPX](routes.md) remains available.
+- On a segregated path, the cycle surface takes precedence over the generic surface. With both materials present, the renderer draws two bands. Mapped widths take precedence. Missing band widths default to 2 m for cycling and 1.5 m for walking. The side is illustrative in way order and does not steer the rider.
+- The [paving layer](../../crates/core/src/world/paving.rs) uses simple closed ground-level street areas, kerb lines and nodes, and mapped tactile paving. An area outline is never a route candidate. Polygons with holes and multi-level aprons need separate geometry and are excluded.
+- Ground-level [steps](../../crates/core/src/world/stairs.rs) use a bounded tread count, open ramp strip and side handrails. Incline direction only orients the tread detail. It supplies no elevation measurement.
+- Road condition and lighting vary pavement colour. Mapped shoulders and parking use edge bands within the existing width. These visual hints add no fictional lamps or vehicles and do not alter training elevation or resistance.
 
 ## The coordinate frame
 
@@ -70,7 +79,7 @@ The road ridden is a separate ribbon (`World::road` → `RoadMesh`) along the ro
 
 ### Shared bridges and engineered banks
 
-Road Ride uses the same OSM way-detail request for bridge outlines, bridge ways, retaining walls, embankments, railings and tagged sidewalks. Way tag version 16 also requests paved walks near the route, including the opposite riverbank. The optional infrastructure list defaults to empty when loading earlier data.
+Road Ride uses the same OSM way-detail request for bridge outlines, bridge ways, retaining walls, embankments, railings and tagged sidewalks. Way tag version 17 also requests paved walks near the route, including the opposite riverbank. The optional infrastructure list defaults to empty when loading earlier data.
 
 - **Bridge membership** uses the span ends and midpoint inside a closed bridge outline, allowing for vector tile rounding. Explicit layer differences keep structures separate. A common slab supports the roads and paths at their mapped offsets. Tram rails follow its grade. At the ends, connected carriageways that converge around the tracks share pavement up to their junction. A continuing divided street keeps its median.
 - **Bank selection** uses the water polygon and its islands to identify the dry side. The renderer looks for aligned embankments, retaining walls and railings beside that edge. A tagged sidewalk or a paved path along a river or canal with a parallel main street on the dry side can also qualify over a continuous 20 m section. This requires terrain and water data.

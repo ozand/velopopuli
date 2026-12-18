@@ -161,6 +161,17 @@ fn outside_streets(polygon: Vec<Point>, streets: &[Street<'_>], applies: impl Fn
     (pieces, clipped)
 }
 
+// A small ambient tint on the existing road mesh. The survey does not
+// locate individual lamps and therefore never creates additional fixtures.
+pub(super) fn street_colour(base: [f32; 3], appearance: super::surface::StreetAppearance) -> [f32; 3] {
+    let light = match appearance.lit {
+        Some(true) => [1.12, 1.09, 1.04],
+        Some(false) => [0.94; 3],
+        None => [1.; 3],
+    };
+    std::array::from_fn(|i| base[i] * light[i] * appearance.tone())
+}
+
 impl Ground<'_> {
     pub(super) fn lay_network<'a>(&self, mesh: &mut TriMesh, strips: impl Iterator<Item = &'a RoadStrip> + Clone, crossings: &[Vec<(f64, f64)>], marks: &RoadMarks) {
         use super::RoadKind;
@@ -318,6 +329,7 @@ impl Ground<'_> {
         } else {
             (surface, BLANK, BLANK)
         };
+        let colour = if strip.steel || strip.casing { colour } else { street_colour(colour, strip.appearance) };
         let c = &strip.corners;
         let between = |a: (f64, f64), b: (f64, f64), t: f64| (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
         let no_dividers = panel.is_none() && (strip.oneway || strip.lanes == Some(1));
@@ -341,6 +353,31 @@ impl Ground<'_> {
         };
         let walking = strip.kind.is_path() || strip.kind == super::RoadKind::Pedestrian;
         let motor = matches!(strip.kind, super::RoadKind::Service | super::RoadKind::Minor | super::RoadKind::Main | super::RoadKind::Major);
+        // Treat each overlay like the pavement it belongs to. In particular,
+        // a divided path must stop at a crossing rather than paint over it.
+        if self.road_ride && !strip.cap && !strip.casing && !strip.steel {
+            let mut split = false;
+            strip.appearance.bands(strip.half * 2., self.left_traffic, |from, to, tint| {
+                let band = [between(c[0], c[1], from), between(c[0], c[1], to), between(c[3], c[2], to), between(c[3], c[2], from)].map(|p| [p.0, p.1, BLANK, BLANK]);
+                let tint = street_colour(tint.map(|v| v.powf(2.2) as f32), strip.appearance);
+                if walking {
+                    split = true;
+                    for piece in outside_streets(band.to_vec(), streets, |_| true).0 {
+                        self.drape(mesh, &piece, tint, false, grade.as_ref());
+                    }
+                } else {
+                    // Paint the main strip once before adding the edge strips.
+                    if !split {
+                        self.drape(mesh, &piece(0., 1.), colour, false, grade.as_ref());
+                        split = true;
+                    }
+                    self.drape(mesh, &band, tint, false, grade.as_ref());
+                }
+            });
+            if split {
+                return;
+            }
+        }
         if !streets.is_empty() && (walking || strip.casing) {
             let polygon = if strip.cap { round() } else { piece(0.0, 1.0).to_vec() };
             // Clip walking surfaces to the outer curb, including their supports.
@@ -384,7 +421,7 @@ impl Ground<'_> {
                     if strip.casing && (overlaps || mouth) {
                         // No edge line of its own where it merges with the route.
                     } else if marked && (overlaps || mouth) {
-                        self.lay_beside(mesh, &plain, middle, heading, strip.half, &kerb, strip.kind.colour().map(|v| v.powf(2.2) as f32), grade.as_ref())
+                        self.lay_beside(mesh, &plain, middle, heading, strip.half, &kerb, street_colour(strip.kind.colour().map(|v| v.powf(2.2) as f32), strip.appearance), grade.as_ref())
                     } else {
                         self.lay_beside(mesh, &slice, middle, heading, strip.half, &kerb, colour, grade.as_ref())
                     }
@@ -465,6 +502,10 @@ impl Ground<'_> {
         let uv = [[BLANK as f32, 0.0]; 3];
         mesh.triangle([a, b, low_a], outward, [colour; 3], uv);
         mesh.triangle([b, low_b, low_a], outward, [colour; 3], uv);
+    }
+
+    pub(super) fn lay_apron(&self, mesh: &mut TriMesh, triangle: [(f64, f64); 3], kind: super::RoadKind) {
+        self.drape(mesh, &triangle.map(|(x, z)| [x, z, BLANK, 0.]), kind.colour().map(|v| v.powf(2.2) as f32), false, None);
     }
 
     /// Lays a convex piece of road, cut along the terrain's triangles.
@@ -555,6 +596,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn surveyed_lighting_only_changes_the_colour_of_the_existing_street() {
+        use crate::gpx::{build_route, RawPoint};
+        use crate::world::{parse_ways, Road, Scene, Scenery};
+        use serde_json::json;
+        let start = RawPoint { lat: 45., lon: 7., ele: Some(100.) };
+        let route = build_route("street lighting", &[start, RawPoint { lat: 45.004, ..start }]).unwrap();
+        let at = |z| {
+            let (lat, lon) = route.to_lat_lon(30., z);
+            [lat, lon]
+        };
+        let line = [at(20.), at(80.)];
+        let geometry = line.map(|[lat, lon]| json!({"lat":lat,"lon":lon}));
+        let street = |lit| {
+            let ways = parse_ways(&json!({"elements":[{"geometry":geometry,"tags":{"highway":"residential","lit":lit}}]}).to_string()).unwrap();
+            let kind = super::super::mvt::road_kind("residential", false, false).unwrap();
+            let roads = vec![Road { kind, line: line.to_vec(), oneway: false, bicycle: None }];
+            let sc = Scene::for_course(&route, &Scenery { ways, roads, ..Default::default() }, true);
+            let strip = sc.road_strips.iter().find(|s| !s.cap && !s.casing).unwrap();
+            let shape = sc.road_strips.iter().map(|s| s.corners).collect::<Vec<_>>();
+            (shape, street_colour([0.5; 3], strip.appearance))
+        };
+        let (geometry, neutral) = street("unknown");
+        assert_eq!(neutral, [0.5; 3]);
+        let (lit, bright) = street("yes");
+        let (unlit, dark) = street("no");
+        assert_eq!(geometry, lit);
+        assert_eq!(geometry, unlit);
+        assert_eq!(street("24/7").1, bright);
+        assert!(dark[0] < neutral[0] && bright[0] > neutral[0] && bright[0] < 0.6);
+    }
+
+    #[test]
     fn paint_bands_distinguish_mapped_lanes_and_legacy_roads() {
         assert_eq!(lane_panel(None), None);
         assert_eq!(lane_panel(Some(1)), None);
@@ -642,6 +715,7 @@ mod tests {
             joins: false,
             oneway: false,
             lanes: Some(1),
+            appearance: Default::default(),
             profile_segment: Some((0, 0)),
             casing: false,
             cap: false,
@@ -703,6 +777,27 @@ mod tests {
         assert!(path_vertices > 0);
         for triangle in unmarked.positions[..path_vertices].chunks_exact(9) {
             assert!(triangle.chunks_exact(3).all(|p| p[0] <= 3.0) || triangle.chunks_exact(3).all(|p| p[0] >= 9.0));
+        }
+
+        // A segregated cycle path has two different materials, both
+        // terminating at the same kerb without raising the cycle surface.
+        let tags = serde_json::json!({"highway":"footway","segregated":"yes","cycleway:surface":"asphalt","footway:surface":"paving_stones"});
+        let data = serde_json::json!({"elements":[{"tags":tags,"geometry":[{"lat":42.,"lon":3.},{"lat":42.001,"lon":3.}]}]});
+        let appearance = super::super::parse_ways(&data.to_string()).unwrap()[0].street.unwrap().appearance;
+        let divided = RoadStrip { appearance, ..path };
+        let mut coloured = TriMesh::default();
+        ground.lay_network(&mut coloured, [&divided, &strip].into_iter(), &[], &RoadMarks::default());
+        for colour in [[0.30f64, 0.31, 0.33], [0.62, 0.58, 0.53]] {
+            let expected = colour.map(|x| x.powf(2.2) as f32);
+            let mut found = false;
+            for (p, c) in coloured.positions.chunks_exact(3).zip(coloured.colors.chunks_exact(3)) {
+                if c == expected {
+                    assert!(p[0] <= 3. || p[0] >= 9.);
+                    assert!((p[1] - (100. + 0.025 * p[2])).abs() < 1e-4);
+                    found = true;
+                }
+            }
+            assert!(found);
         }
 
         let mut marked = TriMesh::default();

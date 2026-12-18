@@ -87,7 +87,11 @@ pub fn diag_open_folder(app: AppHandle) -> Res<()> {
 
 #[tauri::command]
 pub fn kv_del(state: State<AppState>, name: String) -> Res<()> {
-    state.store.del(&name)
+    state.store.del(&name)?;
+    if name.starts_with("route-") {
+        crate::mapdata::clear_shared(&state.store)?;
+    }
+    Ok(())
 }
 
 // ── Routes ─────────────────────────────────────────────────────────────────

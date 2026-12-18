@@ -131,3 +131,11 @@ Open **Ride line** beneath the mini-map to review significant movements. The che
 - Imported routes get a UUID. The demo and velodrome ids are fixed.
 
 A route is rebuilt from its GPX each time a ride starts (`load_route`). That's quick, and it means improvements to route building reach every saved route.
+
+## Compare a recording with historical streets
+
+From the repository root, run `node scripts/osm-history.mjs 48.8566 2.3522 2024-06-01T10:00:00Z` with Node 22 or newer. Replace the example with one point from **Ride line** and a UTC time from the recording. The optional fourth argument is an HTTPS Overpass interpreter URL with [attic data](https://wiki.openstreetmap.org/wiki/Overpass_API#Public_Overpass_API_instances). The default is Private.coffee.
+
+This opt-in tool sends that point and the requested time to the selected server. It compares highway ways within 80 m at that time and today. It reads no ride files and writes no application cache. Matching IDs are compared by geometry and road tags. An ID in just one snapshot may reflect an edit, a split or a change at the sample boundary. Empty results, server errors and timestamps newer than the requested snapshot are inconclusive. An endpoint silently ignoring the date can still give a misleading match. Use a provider with confirmed history support.
+
+Run `node --test scripts/osm-history.test.mjs` for offline checks.

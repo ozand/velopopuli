@@ -210,7 +210,7 @@ fn unit(a: P3) -> P3 {
 }
 
 /// A bar from `a` to `b`, `w` wide and `h` deep, with its ends closed.
-fn beam(m: &mut TriMesh, a: P3, b: P3, w: f64, h: f64, c: [f64; 3]) {
+pub(super) fn beam(m: &mut TriMesh, a: P3, b: P3, w: f64, h: f64, c: [f64; 3]) {
     let d = unit(sub(b, a));
     let side = cross(d, [0.0, 1.0, 0.0]);
     let side = if side.iter().map(|v| v * v).sum::<f64>() < 1e-6 { [1.0, 0.0, 0.0] } else { unit(side) };
@@ -228,7 +228,7 @@ fn beam(m: &mut TriMesh, a: P3, b: P3, w: f64, h: f64, c: [f64; 3]) {
 }
 
 /// An upright post `w` square from `base` up by `height`.
-fn post(m: &mut TriMesh, base: P3, height: f64, w: f64, c: [f64; 3]) {
+pub(super) fn post(m: &mut TriMesh, base: P3, height: f64, w: f64, c: [f64; 3]) {
     beam(m, base, add(base, [0.0, height, 0.0]), w, w, c);
 }
 
