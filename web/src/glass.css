@@ -138,6 +138,7 @@
     0 40px 80px -30px rgba(0, 0, 0, 0.8);
 }
 :where([data-theme='glass']) .modal-backdrop,
+:where([data-theme='glass']) .ride-delete-dialog::backdrop,
 :where([data-theme='glass']) .setup-backdrop {
   -webkit-backdrop-filter: blur(8px);
   backdrop-filter: blur(8px);
