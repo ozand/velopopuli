@@ -1,3 +1,4 @@
+import { TrajectoryChecks } from './TrajectoryChecks'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { errorText } from '../bridge'
 import { distUnit, distValue, fmtDist, fmtEle, fmtTime, gradeColor, powerZone, speedUnit, speedValue, zoneColor } from '../core/fmt'
@@ -195,6 +196,7 @@ export function Ride({ request, onExit, onDevices, onFinish }: Props): React.JSX
           buildings: started.buildings,
           scenery: started.scenery,
           mapCoverage: started.mapCoverage,
+          trajectoryChecks: started.trajectoryChecks,
           covered: started.covered,
           native: nativeRef.current,
           frames: () => frames,
@@ -609,6 +611,7 @@ export function Ride({ request, onExit, onDevices, onFinish }: Props): React.JSX
             <MiniMap route={route} lat={hud.lat} lon={hud.lon} />
             <RideCoordinates lat={hud.lat} lon={hud.lon} />
             <MapCoverage coverage={init.mapCoverage} />
+            {init.trajectoryChecks && <TrajectoryChecks checks={init.trajectoryChecks} step={init.step} />}
             {settings.look.photos && routeId !== 'demo' && <StreetPhoto distance={hud.distance} />}
           </div>
 

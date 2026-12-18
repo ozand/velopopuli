@@ -114,10 +114,20 @@ When one is picked, `route_query` fetches its ways and `join` strings them into 
 
 Herne Hill is a route built in code ([`velodrome.rs`](../../crates/core/src/velodrome.rs)): an oval of two straights and two semicircles round the track's measuring line, at its real place. The route is the measuring line itself, so a lap is exactly the track's official 450 m. Its samples are 1 m apart (not 5 m) so the bends stay round. It's flat (`ele` 0), starts on the line on the home straight, and has two ids: `herne-hill` (anticlockwise, as raced) and `herne-hill-clockwise`. `track_for(id)` maps an id to the track and the direction. The banked track, its paint and the buildings round it are part of the world (see [The world](the-world.md#the-velodrome)).
 
+## Road Ride matching
+
+Choose a default for new files beside **Import GPX**. Solo Road Ride setup lets you change it for a saved route. Starting the ride saves the preference for that route and the checkpoint records the chosen mode. Group rides, races and velodromes retain their own geometry.
+
+- **Automatic** uses the connected network when the recorded line supports a match. Brief drift toward a disconnected parallel walkway does not justify leaving a usable street. Sustained separate paths, real connections and explicit bicycle permissions remain evidence.
+- **Original GPX** uses the saved recording, including any gap repairs already approved during import. It skips OSM matching and lateral lane placement. Normal route sampling and elevation handling still apply.
+- **Prefer cycleways** gives cycling infrastructure a small advantage when nearby candidates are similarly plausible. A reliable position and explicit directional restrictions take precedence.
+
+Open **Ride line** beneath the mini-map to review significant movements. The check runs once during preparation, using the rider's displayed horizontal position at each route sample. It compares a step with the approach and departure headings. A lateral movement above 40% of the sample spacing (minimum 1 m) on a locally straight course or a step longer than 145% of the spacing is a candidate. Nearby findings within 20 m are grouped, keeping the strongest. Each shows distance, movement and copyable coordinates. Real manoeuvres can appear here. The check never edits the recording or steers the rider.
+
 ## The library
 
-- `routes` in the store is the list the Routes page shows: `RouteMeta { id, name, distance, ascent, climbs, addedAt, preview }`. `preview` is the outline drawn on the card, at most 160 points.
-- `route-<id>` holds `{ name, gpx }`: the original GPX text, so a route can be rebuilt if the route code changes.
+- `routes` in the store is the list the Routes page shows: `RouteMeta { id, name, distance, ascent, climbs, addedAt, preview, normalization? }`. `preview` is the outline drawn on the card, at most 160 points.
+- `route-<id>` holds the saved GPX and name. New imports with approved gap repairs also store the input text separately as `sourceGpx`. Normalization is derived from the saved GPX at ride start. Older entries without a preference use Automatic.
 - Imported routes get a UUID. The demo and velodrome ids are fixed.
 
 A route is rebuilt from its GPX each time a ride starts (`load_route`). That's quick, and it means improvements to route building reach every saved route.

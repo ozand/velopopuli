@@ -160,7 +160,11 @@ export interface RouteImportResult {
   reviews: RecordingReview[]
 }
 
+export type TrackMatching = 'automatic' | 'original' | 'bicycle'
+
 export interface RouteMeta {
+  /** Per-route Road Ride preference. The source GPX remains separate. */
+  normalization?: TrackMatching
   id: string
   name: string
   distance: number
@@ -331,6 +335,8 @@ export type Course = 'race' | 'road'
 export type TrafficSide = 'right' | 'left'
 
 export interface RideRequest {
+  /** Snapshotted on the request so a resumed ride keeps its original mode. */
+  normalization?: TrackMatching
   course?: Course
   /** Visual placement in Road Ride. Older requests default to right-hand traffic. */
   trafficSide?: TrafficSide
@@ -517,6 +523,7 @@ export interface RideInit {
   realTerrain: boolean
   /** How many OpenStreetMap buildings were placed along the route. */
   buildings: number
+  trajectoryChecks: { distance: number; lat: number; lon: number; kind: 'sideShift' | 'longStep'; metres: number }[] | null
   /** Overpass stretches completed and outlines with mapped height or levels. Null means disabled. */
   mapCoverage: { planned: number; buildings: number | null; ways: number | null; tagged: number; footprints: number }
   /** What other OpenStreetMap scenery the route has. */

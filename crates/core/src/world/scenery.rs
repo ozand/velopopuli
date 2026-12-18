@@ -1390,7 +1390,11 @@ impl Scene {
                 let exit = if to == route.n { 1.0 } else { (to - i - 1) as f64 * route.step / 12.0 };
                 if let Some(lanes) = road.placement_lanes[i] {
                     let half_lane = road.widths[i] / (2.0 * f64::from(lanes));
-                    scene.rider_offsets[i] = (road.widths[i] * 0.5 - half_lane) * entry.min(exit).min(1.0);
+                    // Road Ride transitions are fitted in world space after the street
+                    // footprints are available. Fading here would pull the rider to
+                    // the axis twice, even across a single untagged interval.
+                    let weight = if road_ride { 1. } else { entry.min(exit).min(1.0) };
+                    scene.rider_offsets[i] = (road.widths[i] * 0.5 - half_lane) * weight;
                 }
             }
         }

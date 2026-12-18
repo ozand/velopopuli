@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use super::scenery::{nearest_on_segment, resample, to_segment};
-use super::{linear, AreaKind, InfrastructureKind as Kind, RoadKind, Scenery, TriMesh, World, CELLS, CHUNK, WATER};
+use super::{linear, AreaKind, InfrastructureKind as Kind, RoadKind, Scenery, TriMesh, World, CELLS, CHUNK};
 
 type Point = (f64, f64);
 type Cell = (i32, i32);
@@ -12,6 +12,9 @@ const GRID: f64 = CHUNK / CELLS as f64;
 const WATER_BELOW: f64 = 1.65;
 const SPACING: f64 = 2.5;
 const RUN: f64 = 20.0;
+// A landscaped strip can separate the walk from the coping. Still require
+// both the river and a parallel through street on the correct side.
+const WALK_REACH: f64 = 6.0;
 
 #[derive(Default)]
 pub(super) struct Quays {
@@ -24,6 +27,8 @@ struct Edge {
     b: Point,
     wet: Point,
     height: [f64; 2],
+    water: [f64; 2],
+    apron: [f64; 2],
     rail: bool,
     urban_walk: bool,
     explicit: bool,
@@ -59,8 +64,8 @@ impl Quays {
             }
             for w in resample(&local(&feature.line), 24.0).windows(2) {
                 let (a, b) = (w[0], w[1]);
-                let lo = chunk((a.0.min(b.0) - 4.0, a.1.min(b.1) - 4.0));
-                let hi = chunk((a.0.max(b.0) + 4.0, a.1.max(b.1) + 4.0));
+                let lo = chunk((a.0.min(b.0) - WALK_REACH, a.1.min(b.1) - WALK_REACH));
+                let hi = chunk((a.0.max(b.0) + WALK_REACH, a.1.max(b.1) + WALK_REACH));
                 for x in lo.0..=hi.0 {
                     for z in lo.1..=hi.1 {
                         evidence.entry((x, z)).or_default().push((feature.kind, a, b));
@@ -116,7 +121,7 @@ impl Quays {
                         match kind {
                             Kind::Embankment | Kind::RetainingWall if d < 2.0 => explicit = true,
                             Kind::Railing if d < 1.6 => rail = true,
-                            Kind::Sidewalk if d <= 3.5 && across < -0.5 => walk = true,
+                            Kind::Sidewalk if d <= WALK_REACH && across < -0.5 => walk = true,
                             _ => {}
                         }
                     }
@@ -158,17 +163,20 @@ impl Quays {
                         out.add_run(&mut run);
                         continue;
                     }
-                    let height = [a, b].map(|p| {
+                    let path = [a, b].map(|p| {
                         let closest = world
                             .scene
                             .roads_in(key.0, key.1)
                             .filter(|s| !s.cap && !s.casing && s.kind.is_path() && aligned(s.a, s.b, wet))
                             .map(|s| (s, nearest_on_segment(p, s.a, s.b), to_segment(p, s.a, s.b)))
-                            .filter(|&(_, q, d)| d < 5.0 && side(p, q, wet) < 0.0)
+                            .filter(|&(_, q, d)| d <= WALK_REACH && side(p, q, wet) < 0.0)
                             .min_by(|a, b| a.2.total_cmp(&b.2));
-                        closest.and_then(|(s, q, _)| world.road_top(s, q)).unwrap_or_else(|| world.field.roadbed_ground(p.0, p.1))
+                        closest.and_then(|(s, q, d)| world.road_top(s, q).map(|height| (height, (d - s.half + 0.1).max(2.5)))).unwrap_or_else(|| (world.field.roadbed_ground(p.0, p.1), 2.5))
                     });
-                    run.push(Edge { a, b, wet, height, rail, urban_walk: walk && road && river, explicit: explicit || rail });
+                    let height = path.map(|p| p.0);
+                    let apron = path.map(|p| p.1);
+                    let water = [0, 1].map(|i| world.water_levels.level_at(shift([a, b][i], wet, 0.15)).unwrap_or(height[i] - WATER_BELOW));
+                    run.push(Edge { a, b, wet, height, water, apron, rail, urban_walk: walk && road && river, explicit: explicit || rail });
                 }
                 out.add_run(&mut run);
             }
@@ -197,7 +205,7 @@ impl Quays {
         self.nearby.get(&(cx, cz)).into_iter().flatten().map(|&i| &self.edges[i])
     }
 
-    pub(super) fn grade(&self, cx: i32, cz: i32, m: usize, pad: usize, h: &mut [f64], level: &mut [f64], trench: &[bool]) {
+    pub(super) fn grade(&self, cx: i32, cz: i32, m: usize, pad: usize, h: &mut [f64], trench: &[bool]) {
         let (x0, z0) = (cx as f64 * CHUNK - m as f64 * GRID, cz as f64 * CHUNK - m as f64 * GRID);
         for e in self.in_chunk(cx, cz) {
             let (x, z) = (((e.a.0 - x0) / GRID).round() as i32, ((e.a.1 - z0) / GRID).round() as i32);
@@ -208,9 +216,8 @@ impl Quays {
                     if trench[k] || side(e.a, p, e.wet) < -2.5 || to_segment(p, e.a, e.b) > 10.0 {
                         continue;
                     }
-                    let water = e.height[0].min(e.height[1]) - WATER_BELOW;
+                    let water = e.water[0].min(e.water[1]);
                     h[k] = h[k].min(water - 0.65);
-                    level[k] = level[k].min(water);
                 }
             }
         }
@@ -219,30 +226,15 @@ impl Quays {
     /// Avoid extending a grassy shoulder through the stone coping into the water.
     pub(super) fn covers_verge(&self, p: Point) -> bool {
         let (cx, cz) = chunk(p);
-        self.in_chunk(cx, cz).any(|e| to_segment(p, e.a, e.b) <= 2.5 && side(e.a, p, e.wet) >= -2.5)
+        self.in_chunk(cx, cz).any(|e| {
+            let width = e.apron[0].max(e.apron[1]);
+            to_segment(p, e.a, e.b) <= width && side(e.a, p, e.wet) >= -width
+        })
     }
 
     pub(super) fn clip_land(&self, cx: i32, cz: i32, footprints: &mut Vec<[Point; 4]>) {
         for edge in self.in_chunk(cx, cz).filter(|e| chunk(e.a) == (cx, cz) || chunk(e.b) == (cx, cz)) {
             footprints.push([edge.a, edge.b, shift(edge.b, edge.wet, -3.0), shift(edge.a, edge.wet, -3.0)]);
-        }
-    }
-
-    pub(super) fn water_edge(&self, cx: i32, cz: i32, water: &mut Vec<f32>, colors: &mut Vec<f32>) {
-        let colour = linear(WATER);
-        for e in self.in_chunk(cx, cz).filter(|e| chunk(e.a) == (cx, cz)) {
-            let p = |i: usize, d| {
-                let q = shift([e.a, e.b][i], e.wet, d);
-                [q.0 as f32, (e.height[i] - WATER_BELOW) as f32, q.1 as f32]
-            };
-            let mut corners = [p(0, 0.0), p(1, 0.0), p(1, 5.0), p(0, 5.0)];
-            if (e.b.0 - e.a.0) * e.wet.1 - (e.b.1 - e.a.1) * e.wet.0 > 0.0 {
-                corners.reverse();
-            }
-            for i in [0, 1, 2, 0, 2, 3] {
-                water.extend_from_slice(&corners[i]);
-                colors.extend_from_slice(&colour);
-            }
         }
     }
 
@@ -257,11 +249,12 @@ impl Quays {
             };
             let normal = [e.wet.0, 0.0, e.wet.1];
             let up = [0., 1., 0.];
-            mesh.quad([p(0, 0., 0.12), p(1, 0., 0.12), p(1, 0., -WATER_BELOW - 1.), p(0, 0., -WATER_BELOW - 1.)], normal, [stone, stone, base, base]);
+            let bottom = |i: usize| p(i, 0., (e.water[i] - e.height[i] - 1.).min(-1.));
+            mesh.quad([p(0, 0., 0.12), p(1, 0., 0.12), bottom(1), bottom(0)], normal, [stone, stone, base, base]);
             mesh.quad([p(0, 0., 0.12), p(1, 0., 0.12), p(1, -0.26, 0.12), p(0, -0.26, 0.12)], up, [stone; 4]);
             let dry = [-normal[0], 0., -normal[2]];
             mesh.quad([p(0, -0.26, 0.12), p(1, -0.26, 0.12), p(1, -0.26, -0.25), p(0, -0.26, -0.25)], dry, [stone; 4]);
-            mesh.quad([p(0, -0.26, -0.04), p(1, -0.26, -0.04), p(1, -2.5, -0.025), p(0, -2.5, -0.025)], up, [stone; 4]);
+            mesh.quad([p(0, -0.26, -0.04), p(1, -0.26, -0.04), p(1, -e.apron[1], -0.025), p(0, -e.apron[0], -0.025)], up, [stone; 4]);
             if e.rail {
                 for y in [0.35, 0.98] {
                     let rail = [p(0, -0.1, y), p(1, -0.1, y), p(1, -0.1, y + 0.07), p(0, -0.1, y + 0.07)];
@@ -339,12 +332,20 @@ mod tests {
         let edges = &world.scene.quays.edges;
         assert!(edges.len() > 50);
         assert!(edges.iter().all(|e| (e.a.0 + 2.).abs() < 0.05 && e.wet.0 < -0.99 && e.rail));
-        let mut water = Vec::new();
-        let mut colors = Vec::new();
-        world.scene.quays.water_edge(-1, 0, &mut water, &mut colors);
-        assert!(!water.is_empty());
-        assert_eq!(colors.len(), water.len());
-        assert!(water.chunks_exact(3).all(|p| p[0] <= -1.99 && p[1] < 99.));
+        let chunk = world.chunk(-1, 0);
+        assert!(!chunk.water.is_empty());
+        assert_eq!(chunk.water_colors.len(), chunk.water.len());
+        assert!(chunk.water.chunks_exact(3).all(|p| p[0] <= -1.99 && p[1] < 100.));
+        assert!(edges.iter().all(|e| e.water.iter().all(|&y| (y - 99.5).abs() < 0.01)));
+        let mut setback = scene.clone();
+        let path = line(&[(3., -90.), (3., 90.)]);
+        setback.infrastructure[0].line = path.clone();
+        setback.roads.push(Road { kind: RoadKind::Footway, oneway: false, bicycle: None, line: path });
+        let setback_world = fixture(setback, 0.);
+        let middle: Vec<_> = setback_world.scene.quays.edges.iter().filter(|e| e.a.1.abs() < 40.).collect();
+        assert!(!middle.is_empty() && middle.iter().all(|edge| edge.apron[0] > 4. && edge.rail));
+        assert!(setback_world.scene.quays.covers_verge((1.8, 0.)));
+        assert!(!setback_world.scene.quays.covers_verge((3.0, 0.)));
         let mut partial = scene.clone();
         partial.infrastructure.push(Infrastructure { kind: Kind::Railing, layer: 0, line: line(&[(-2., -70.), (-2., -40.)]) });
         let marked = fixture(partial, 0.);

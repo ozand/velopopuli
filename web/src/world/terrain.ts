@@ -210,9 +210,9 @@ export class Terrain {
   private buildingMaterial = facadeMaterial()
   // Slightly see-through, with a sheen where the sun catches it.
   private waterMaterial = new THREE.MeshPhongMaterial({ vertexColors: true, transparent: true, opacity: 0.86, shininess: 90, specular: 0x8899aa })
-  // Roads lie on the ground and are painted over it, lesser ways first: they are drawn after
-  // everything solid and leave the depth buffer alone, so they can't flicker against the
-  // ground or against each other where they meet.
+  // Paint casing, asphalt and markings in order without mutually occluding them.
+  // Only after that, write the road depth to block the transparent water pass.
+  private roadDepth = new THREE.MeshBasicMaterial({ colorWrite: false })
   private roadMaterial = new THREE.MeshLambertMaterial({
     vertexColors: true,
     map: waysTexture(),
@@ -396,6 +396,11 @@ export class Terrain {
         ways.computeBoundingSphere()
         roads = new THREE.Mesh(ways, this.roadMaterial)
         roads.renderOrder = 1
+        if (water) {
+          const depth = new THREE.Mesh(ways, this.roadDepth)
+          depth.renderOrder = 2
+          roads.add(depth)
+        }
         this.group.add(roads)
       }
       this.chunks.set(k, { mesh, trees, buildings, water, roads, positions: data.positions })
@@ -487,5 +492,6 @@ export class Terrain {
     this.waterMaterial.dispose()
     this.roadMaterial.map?.dispose()
     this.roadMaterial.dispose()
+    this.roadDepth.dispose()
   }
 }

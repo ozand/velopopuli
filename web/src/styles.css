@@ -261,6 +261,12 @@ textarea:focus {
   margin: 0;
   max-width: 720px;
 }
+.track-matching {
+  margin-top: 12px;
+}
+.track-matching p {
+  margin: 4px 0 0;
+}
 .page h2 {
   margin-top: 26px;
 }
@@ -914,6 +920,24 @@ textarea {
   justify-content: space-between;
   margin-top: 5px;
   color: #d7ddce;
+}
+.trajectory-checks > div:first-of-type {
+  align-items: center;
+}
+.trajectory-checks p {
+  margin: 6px 0 0;
+  color: #d7ddce;
+}
+.trajectory-checks > div.ride-coordinates {
+  display: grid;
+  padding: 0;
+  background: none;
+  border: none;
+}
+.trajectory-checks button {
+  padding: 3px 8px;
+  min-width: 28px;
+  font-size: 13px;
 }
 .ride-coordinates input {
   border: 0;

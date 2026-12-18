@@ -10,8 +10,8 @@ use super::mesh::TriMesh;
 use super::scenery::{Kerb, RoadStrip};
 use super::{CELLS, ROAD_LIFT};
 
-/// How far the surface sits above the ground. The renderer also draws roads without
-/// writing depth, in the order given, so they never fight the ground or each other.
+/// Height above terrain. The road and its markings are painted in order,
+/// then a depth-only pass hides water behind them.
 const LIFT: f64 = 0.05;
 /// The first texture panel preserves the fallback centre line and blank sample.
 const WAY_PANELS: f64 = 8.0;

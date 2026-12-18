@@ -13,6 +13,7 @@ pub mod physics;
 pub mod planner;
 pub mod ride;
 pub mod segments;
+pub mod trajectory;
 pub mod types;
 pub mod velodrome;
 pub mod waymarked;

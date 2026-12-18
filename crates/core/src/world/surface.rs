@@ -342,7 +342,7 @@ pub struct MappedWay {
 
 /// Version of what `MappedWay` holds, and of the boundaries asked for with them; caches from
 /// older versions are fetched again.
-pub const WAY_TAGS: u32 = 14;
+pub const WAY_TAGS: u32 = 15;
 
 /// Usual carriageway width in metres for an OpenStreetMap `highway` class.
 pub fn highway_width(highway: &str) -> Option<f64> {
@@ -432,6 +432,7 @@ pub fn way_query(route: &Route, from: usize, to: usize, radius_m: f64, spacing_m
             "way[\"bridge\"][\"bridge\"!=\"no\"](around:{nearby:.0},{line});",
             "way[\"barrier\"~\"^(retaining_wall|railing|guard_rail)$\"](around:{nearby:.0},{line});",
             "way[\"footway\"=\"sidewalk\"](around:{nearby:.0},{line});",
+            "nw[\"waterway\"~\"^(dam|weir|waterfall|lock_gate)$\"](around:{nearby:.0},{line});",
             "nw[\"ford\"][\"ford\"!=\"no\"](around:{radius:.0},{line});",
             "way[\"barrier\"~\"^(hedge|hedge_bank|wall|fence)$\"](around:{boundary:.0},{line}););out tags geom;"
         ),
@@ -616,6 +617,7 @@ pub fn parse_ways(json: &str) -> Result<Vec<MappedWay>, String> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InfrastructureKind {
+    HydraulicBreak,
     CrossingIsland,
     Bridge,
     Span,
@@ -635,9 +637,10 @@ pub struct Infrastructure {
 fn infrastructure(e: &Element) -> Option<Infrastructure> {
     use InfrastructureKind::*;
     let tag = |key: &str| e.tags.get(key).map(String::as_str);
-    if tag("crossing:island") == Some("yes") && at_grade(&tag) {
+    let feature = if matches!(tag("waterway"), Some("dam" | "weir" | "waterfall" | "lock_gate")) { Some(HydraulicBreak) } else { (tag("crossing:island") == Some("yes")).then_some(CrossingIsland) };
+    if let Some(kind) = feature.filter(|_| at_grade(&tag)) {
         let line: Vec<_> = e.lat.zip(e.lon).map(|(lat, lon)| [lat, lon]).into_iter().chain(e.geometry.iter().map(|p| [p.lat, p.lon])).collect();
-        return (!line.is_empty()).then_some(Infrastructure { kind: CrossingIsland, layer: 0, line });
+        return (!line.is_empty()).then_some(Infrastructure { kind, layer: 0, line });
     }
     let kind = match (tag("man_made"), tag("barrier")) {
         (Some("bridge"), _) => Bridge,
