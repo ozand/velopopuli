@@ -115,6 +115,7 @@ fn store_imported_gpx(store: &crate::store::Store, file_name: &str, name: &str, 
         stored["sourceGpx"] = original.into();
     }
     store.set(&format!("route-{}", meta.id), &stored)?;
+    crate::mapdata::reuse_for_import(store, &meta.id, text);
     Ok(meta)
 }
 
@@ -1382,7 +1383,14 @@ mod import_tests {
         let dir = std::env::temp_dir().join(format!("vp-normalize-{}", uuid::Uuid::new_v4()));
         let store = Store::new(dir.clone());
         let meta = store_imported_gpx(&store, "test.gpx", &name, source, &points, None).unwrap();
+        store.set("routes", &[&meta]).unwrap();
+        let cache = serde_json::json!({"format":6,"fetched_at":123,"detailed":true,"footprints":[{"id":7,"ring":[],"height":16.,"levels":5}]});
+        store.set(&format!("buildings-{}", meta.id), &cache).unwrap();
         let repaired = store_imported_gpx(&store, "test.gpx", &name, source, &points, Some("raw recording")).unwrap();
+        assert_ne!(meta.id, repaired.id);
+        let copied: Value = store.get(&format!("buildings-{}", repaired.id)).unwrap();
+        assert_eq!(copied["footprints"][0]["levels"], 5);
+        assert_eq!(copied["fetched_at"], 123);
         let reopened = Store::new(dir.clone());
         let loaded = load_route(&reopened, &meta.id).unwrap();
         assert_eq!(loaded.total, meta.distance);

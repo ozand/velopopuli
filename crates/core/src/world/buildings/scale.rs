@@ -102,12 +102,35 @@ fn cell((x, z): (f64, f64)) -> (i32, i32) {
 struct District {
     floors: HashMap<(i32, i32), [u32; 6]>,
     rural: HashSet<(i32, i32)>,
+    urban: HashSet<(i32, i32)>,
+    blocks: HashMap<(i32, i32), u16>,
+}
+
+// Ground plans of residential blocks tend to be substantial without
+// the depth of a warehouse. Use a rotation-independent width proxy.
+fn block_shape(b: &Building, area: f64) -> bool {
+    if !(400. ..=4500.).contains(&area) || b.ring.len() < 3 {
+        return false;
+    }
+    let perimeter: f64 = b.ring.iter().zip(b.ring.iter().cycle().skip(1)).map(|(a, b)| (a.0 - b.0).hypot(a.1 - b.1)).sum();
+    (4. ..16.).contains(&(2. * area / perimeter.max(1.)))
 }
 
 impl District {
     fn observe(&mut self, b: &Building) {
         if b.part || b.min_height > 0. || matches!(b.use_kind, BuildingUse::Utility | BuildingUse::Hall | BuildingUse::Other) {
             return;
+        }
+        // Count original footprints once. Neither their guessed height
+        // nor the result of applying this pass is evidence for neighbours.
+        if b.use_kind != BuildingUse::Home && block_shape(b, b.area()) {
+            let (x, z) = cell(b.centre);
+            for i in x - 1..=x + 1 {
+                for j in z - 1..=z + 1 {
+                    let n = self.blocks.entry((i, j)).or_default();
+                    *n = n.saturating_add(1);
+                }
+            }
         }
         let floors = if let Some(n) = b.levels {
             n
@@ -158,10 +181,29 @@ impl District {
         }
         let typical = self.typical(key);
         let rural = self.rural.contains(&key) || zone == Some(AreaKind::Allotments);
+        let urban = zone == Some(AreaKind::Residential) || self.urban.contains(&key);
+        let dense = self.blocks.get(&key).is_some_and(|&n| n >= if urban { 4 } else { 8 });
         if let Some(n) = typical.filter(|&n| n >= 3 && area >= 350. && b.height == 7. && zone != Some(AreaKind::Allotments)) {
             // Require a coherent local group. A lone tower cannot raise its neighbours.
             b.height = 3. * n as f64 + 1.;
             b.use_kind = BuildingUse::Apartments;
+        } else if !rural && typical.is_none() && dense {
+            if b.height == 7. && block_shape(b, area) {
+                // Without independent land or settlement evidence, repeat
+                // outlines alone can suggest at most three storeys.
+                b.height = if !urban || area < 650. {
+                    10.
+                } else if area < 1200. {
+                    13.
+                } else {
+                    16.
+                };
+                b.use_kind = BuildingUse::Apartments;
+            } else if area < 450. {
+                // An anonymous annex in a block is not evidence for a
+                // cottage, front garden, parked car or pitched roof.
+                b.use_kind = BuildingUse::Other;
+            }
         } else if rural || typical.is_some_and(|n| n <= 2) || zone == Some(AreaKind::Residential) {
             if area < 45. {
                 b.use_kind = BuildingUse::Utility;
@@ -187,12 +229,23 @@ impl Buildings {
         // The outskirts can extend beyond mapped housing polygons. Only use
         // this wider area for planting, never for estimating a building's use.
         let mut outskirts = HashSet::new();
-        for place in labels.iter().filter(|l| matches!(l.kind.as_str(), "village" | "hamlet")) {
+        for place in labels {
+            let urban = match place.kind.as_str() {
+                "city" | "town" | "suburb" => true,
+                "village" | "hamlet" => false,
+                _ => continue,
+            };
             let at = route.to_local(place.at[0], place.at[1]);
             let (x, z) = cell(at);
             for i in x - 14..=x + 14 {
                 for j in z - 14..=z + 14 {
                     let d = ((i as f64 + 0.5) * CELL - at.0).hypot((j as f64 + 0.5) * CELL - at.1);
+                    if urban {
+                        if d <= 1400. {
+                            district.urban.insert((i, j));
+                        }
+                        continue;
+                    }
                     if d <= 1400. {
                         outskirts.insert((i, j));
                     }
@@ -203,7 +256,10 @@ impl Buildings {
             }
         }
         for b in self.by_chunk.values().flatten() {
-            district.observe(b);
+            let (x, z) = b.centre;
+            if !scene.industrial.at(x, z) && !scene.allotments.at(x, z) {
+                district.observe(b);
+            }
         }
         let mut groups = HashMap::<_, u8>::new();
         for b in self.by_chunk.values_mut().flatten() {
@@ -265,6 +321,73 @@ mod tests {
     fn block(area: f64) -> Building {
         let w = area.sqrt();
         Building { ring: vec![(0., 0.), (w, 0.), (w, w), (0., w)], height: 7., ..Default::default() }
+    }
+
+    #[test]
+    fn urban_evidence_needs_similar_neighbours_and_excludes_rural_or_surveyed_buildings() {
+        let mut d = District::default();
+        d.urban.insert((0, 0));
+        let mut weak = block(800.);
+        d.observe(&weak);
+        d.apply(&mut weak, Some(AreaKind::Residential));
+        assert_eq!(weak.height, 7.);
+        for x in [-50., 50., 120.] {
+            d.observe(&Building { centre: (x, 30.), ..block(850.) });
+        }
+        let mut urban = block(800.);
+        d.apply(&mut urban, None);
+        assert_eq!((urban.height, urban.use_kind), (13., BuildingUse::Apartments));
+        let mut annex = block(200.);
+        d.apply(&mut annex, Some(AreaKind::Residential));
+        assert_eq!((annex.height, annex.use_kind), (7., BuildingUse::Other));
+        for mut b in [
+            Building { height: 7., measured: true, ..block(800.) },
+            Building { levels: Some(2), ..block(800.) },
+            Building { height: 18.5, ..block(800.) },
+            Building { use_kind: BuildingUse::Home, ..block(800.) },
+            Building { part: true, ..block(800.) },
+            block(2400.),
+        ] {
+            let before = (b.height, b.use_kind);
+            d.apply(&mut b, Some(AreaKind::Residential));
+            assert_eq!((b.height, b.use_kind), before);
+        }
+        for zone in [AreaKind::Allotments, AreaKind::Farmyard, AreaKind::Industrial] {
+            let mut b = block(800.);
+            d.apply(&mut b, Some(zone));
+            assert_eq!(b.height, 7.);
+        }
+        d.rural.insert((0, 0));
+        let mut village = block(800.);
+        d.apply(&mut village, Some(AreaKind::Residential));
+        assert_eq!(village.height, 7.);
+    }
+
+    #[test]
+    fn fallback_outlines_without_scenery_need_a_dense_block() {
+        use crate::gpx::{build_route, RawPoint};
+        use crate::world::World;
+        use std::sync::Arc;
+        let r = Arc::new(build_route("block", &[-0.005, 0.005].map(|lon| RawPoint { lat: 45., lon, ele: Some(100.) })).unwrap());
+        let geo = |x, z| {
+            let (lat, lon) = r.to_lat_lon(x, z);
+            [lat, lon]
+        };
+        let mut footprints = Vec::new();
+        for x in [5., 35., 65., 95.] {
+            for z in [20., 80.] {
+                footprints.push(Footprint { height: 7., ring: vec![geo(x, z), geo(x + 18., z), geo(x + 18., z + 45.), geo(x, z + 45.), geo(x, z)], ..Default::default() });
+            }
+        }
+        let count = |f: &[Footprint]| {
+            let w = World::with_map_course(r.clone(), None, 0., None, f, true);
+            w.buildings.by_chunk.values().flatten().filter(|b| b.height == 10.).count()
+        };
+        assert_eq!(count(&footprints[..4]), 0);
+        assert_eq!(count(&footprints), 8);
+        footprints.reverse();
+        assert_eq!(count(&footprints), 8);
+        assert!(footprints.iter().all(|f| f.height == 7. && f.levels.is_none()));
     }
 
     #[test]

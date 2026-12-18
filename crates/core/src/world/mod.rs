@@ -236,7 +236,13 @@ impl World {
     }
 
     pub fn with_map_course(route: Arc<Route>, dem: Option<Dem>, dem_offset: f64, scenery: Option<&Scenery>, footprints: &[Footprint], road_ride: bool) -> Self {
-        let Some(scenery) = scenery else { return Self::new(route, dem, dem_offset).with_road_ride(road_ride).with_buildings(footprints) };
+        let Some(scenery) = scenery else {
+            let mut world = Self::new(route, dem, dem_offset).with_road_ride(road_ride).with_buildings(footprints);
+            if road_ride {
+                world.buildings.fit_neighbourhood(&world.route, &world.scene, &[]);
+            }
+            return world;
+        };
         let mut scene = Scene::for_course(&route, scenery, road_ride);
         let tree_line = (3600.0 - route.lat0.abs() * 38.0).max(600.0);
         let mut field = HeightField::with_kinds(route.clone(), dem, dem_offset, scene.kinds.clone());

@@ -26,6 +26,10 @@ impl Store {
         Ok(self.dir.join("data").join(format!("{name}.json")))
     }
 
+    pub fn contains(&self, name: &str) -> bool {
+        self.file(name).is_ok_and(|path| path.is_file())
+    }
+
     pub fn get<T: DeserializeOwned>(&self, name: &str) -> Option<T> {
         self.read(name).ok().flatten()
     }

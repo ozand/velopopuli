@@ -116,3 +116,9 @@ The ride uses the simulated demo rider. With `"nativeRenderer": true` in the dat
 | `release` | Only for `v*` tags: gathers everything into a GitHub Release (see [Releasing](releasing.md)) |
 
 `main` is protected: `test`, `Linux`, `Windows` and `macOS` must pass on a branch that's up to date with `main`. The Arch package check is optional. GitHub's macOS runners are sometimes short; a macOS job that was cancelled before it started ("The job was not acquired by Runner") is a queue problem, so re-run it.
+
+### Check a dropped vector tile
+
+In a debug build with the usual `VP_SMOKE` screenshot path and a disposable `VP_DATA_DIR`, set `VP_SMOKE_DROP_TILE` to a single planned `x,y` coordinate. Use a newly imported route without map files. The first run should show the missing tile, retain other geometry and log the number decoded. Unset the variable and reopen the same route. Only missing coordinates should be requested. A warm third run should not fetch fresh tiles. For an independent tile-only test set `VP_SKIP_OVERPASS=1`. The fault switch is ignored outside debug smoke runs.
+
+Run `node --test web/src/ui/mapCoverage.test.mjs` to check the status messages without a browser or network.

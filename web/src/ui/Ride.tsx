@@ -1,3 +1,4 @@
+import { mapStatus } from './mapCoverage'
 import { TrajectoryChecks } from './TrajectoryChecks'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { errorText } from '../bridge'
@@ -36,18 +37,27 @@ function fmtGap(seconds: number): string {
 }
 
 function MapCoverage({ coverage }: { coverage: RideInit['mapCoverage'] }): React.JSX.Element | null {
-  const { planned, buildings, ways, tagged, footprints } = coverage
-  if (!planned || (buildings === null && ways === null)) return null
-  const completed = (buildings ?? 0) + (ways ?? 0)
-  const total = planned * (Number(buildings !== null) + Number(ways !== null))
+  const status = mapStatus(coverage)
+  if (!status) return null
+  const { tiles, tilesPlanned, planned, buildings, ways, tagged, footprints } = coverage
   return (
     <details
-      className="map-coverage"
+      className={status.warning ? 'map-coverage map-warning' : 'map-coverage'}
       onKeyDown={(event) => {
         if (event.key === ' ') event.stopPropagation()
       }}
     >
-      <summary>OSM queries · {Math.floor((100 * completed) / total)}% complete</summary>
+      <summary>
+        <span role="status">{status.summary}</span>
+      </summary>
+      {tiles != null && tilesPlanned != null && (
+        <div>
+          Map tiles{' '}
+          <b>
+            {tiles}/{tilesPlanned}
+          </b>
+        </div>
+      )}
       {buildings !== null && (
         <div>
           Building stretches{' '}
@@ -69,6 +79,7 @@ function MapCoverage({ coverage }: { coverage: RideInit['mapCoverage'] }): React
           Height or levels <b>{footprints ? `${tagged}/${footprints} (${Math.floor((100 * tagged) / footprints)}%)` : 'No outlines'}</b>
         </div>
       )}
+      {status.guidance && <p>{status.guidance}</p>}
     </details>
   )
 }
