@@ -550,6 +550,7 @@ struct Pipelines {
     sky: wgpu::RenderPipeline,
     opaque: wgpu::RenderPipeline,
     overlay: wgpu::RenderPipeline,
+    road_depth: wgpu::RenderPipeline,
     blended: wgpu::RenderPipeline,
     trees: wgpu::RenderPipeline,
     sprites: wgpu::RenderPipeline,
@@ -642,50 +643,54 @@ impl Renderer {
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Float32x2, 3 => Float32x2],
         };
-        let pipeline_of =
-            |vs: &str, fs: &str, buffers: &[wgpu::VertexBufferLayout], blend: bool, depth_write: bool, compare: wgpu::CompareFunction, bias: (i32, f32), topology: wgpu::PrimitiveTopology| {
-                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some(vs),
-                    layout: Some(&layout),
-                    vertex: wgpu::VertexState { module: &shader, entry_point: Some(vs), buffers, compilation_options: Default::default() },
-                    fragment: Some(wgpu::FragmentState {
-                        module: &shader,
-                        entry_point: Some(fs),
-                        targets: &[Some(wgpu::ColorTargetState {
-                            format,
-                            blend: Some(if blend { wgpu::BlendState::ALPHA_BLENDING } else { wgpu::BlendState::REPLACE }),
-                            write_mask: wgpu::ColorWrites::ALL,
-                        })],
-                        compilation_options: Default::default(),
-                    }),
-                    primitive: wgpu::PrimitiveState { topology, cull_mode: None, ..Default::default() },
-                    depth_stencil: Some(wgpu::DepthStencilState {
-                        format: DEPTH,
-                        depth_write_enabled: depth_write,
-                        depth_compare: compare,
-                        stencil: Default::default(),
-                        bias: wgpu::DepthBiasState { constant: bias.0, slope_scale: bias.1, clamp: 0.0 },
-                    }),
-                    multisample: wgpu::MultisampleState { count: SAMPLES, mask: !0, alpha_to_coverage_enabled: false },
-                    multiview: None,
-                    cache: None,
-                })
-            };
+        let pipeline_of = |vs: &str,
+                           fs: &str,
+                           buffers: &[wgpu::VertexBufferLayout],
+                           blend: bool,
+                           depth_write: bool,
+                           compare: wgpu::CompareFunction,
+                           bias: (i32, f32),
+                           topology: wgpu::PrimitiveTopology,
+                           write_mask: wgpu::ColorWrites| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(vs),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState { module: &shader, entry_point: Some(vs), buffers, compilation_options: Default::default() },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some(fs),
+                    targets: &[Some(wgpu::ColorTargetState { format, blend: Some(if blend { wgpu::BlendState::ALPHA_BLENDING } else { wgpu::BlendState::REPLACE }), write_mask })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState { topology, cull_mode: None, ..Default::default() },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH,
+                    depth_write_enabled: depth_write,
+                    depth_compare: compare,
+                    stencil: Default::default(),
+                    bias: wgpu::DepthBiasState { constant: bias.0, slope_scale: bias.1, clamp: 0.0 },
+                }),
+                multisample: wgpu::MultisampleState { count: SAMPLES, mask: !0, alpha_to_coverage_enabled: false },
+                multiview: None,
+                cache: None,
+            })
+        };
         let pipeline = |vs: &str, fs: &str, buffers: &[wgpu::VertexBufferLayout], blend: bool, depth_write: bool, compare: wgpu::CompareFunction, bias: (i32, f32)| {
-            pipeline_of(vs, fs, buffers, blend, depth_write, compare, bias, wgpu::PrimitiveTopology::TriangleList)
+            pipeline_of(vs, fs, buffers, blend, depth_write, compare, bias, wgpu::PrimitiveTopology::TriangleList, wgpu::ColorWrites::ALL)
         };
         use wgpu::CompareFunction::*;
         let pipes = Pipelines {
             sky: pipeline("vs_sky", "fs_sky", &[], false, false, Always, (0, 0.0)),
             opaque: pipeline("vs_main", "fs_main", &[vertex_layout.clone()], false, true, Less, (0, 0.0)),
             overlay: pipeline("vs_main", "fs_main", &[vertex_layout.clone()], false, false, LessEqual, (-4, -2.0)),
+            road_depth: pipeline_of("vs_main", "fs_main", &[vertex_layout.clone()], false, true, LessEqual, (0, 0.0), wgpu::PrimitiveTopology::TriangleList, wgpu::ColorWrites::empty()),
             blended: pipeline("vs_main", "fs_main", &[vertex_layout.clone()], true, false, Less, (0, 0.0)),
             trees: pipeline("vs_tree", "fs_main", &[vertex_layout.clone(), tree_instance.clone()], false, true, Less, (0, 0.0)),
             sprites: pipeline("vs_sprite", "fs_sprite", &[vertex_layout.clone(), tree_instance], false, true, Less, (0, 0.0)),
             barriers: pipeline("vs_barrier", "fs_main", &[vertex_layout.clone(), barrier_instance], false, true, Less, (0, 0.0)),
             labels: pipeline("vs_label", "fs_label", &[label_layout], true, false, Less, (0, 0.0)),
             shadow: pipeline("vs_main", "fs_shadow", &[vertex_layout.clone()], true, false, LessEqual, (-4, -2.0)),
-            rain: pipeline_of("vs_rain", "fs_rain", &[], true, false, Less, (0, 0.0), wgpu::PrimitiveTopology::LineList),
+            rain: pipeline_of("vs_rain", "fs_rain", &[], true, false, Less, (0, 0.0), wgpu::PrimitiveTopology::LineList, wgpu::ColorWrites::ALL),
             snow: pipeline("vs_snow", "fs_snow", &[], true, false, Less, (0, 0.0)),
         };
 
@@ -1269,6 +1274,15 @@ impl Renderer {
                     if !ghost {
                         pass.set_bind_group(2, &self.draws_bg, &[(slot as u64 * DRAW_STRIDE) as u32]);
                         self.shadow_mesh.draw(&mut pass);
+                    }
+                }
+                // The colour pass relies on draw order for the road casing, asphalt
+                // and lane symbols. Seal the finished surface before blending water.
+                pass.set_pipeline(&self.pipes.road_depth);
+                pass.set_bind_group(2, &self.draws_bg, &[0]);
+                for c in chunks.values().filter(|c| c.water.is_some()) {
+                    if let Some(roads) = &c.roads {
+                        roads.draw(&mut pass);
                     }
                 }
                 // Water and ghosts, see-through.

@@ -20,7 +20,7 @@ use velopopuli_core::ride::{freewheel_grade, ClimbResult, LapResult, RideEngine,
 use velopopuli_core::segments::{Segment, SegmentSource};
 use velopopuli_core::types::{PersonalBest, Profile, RideSummary, Settings, TrainerMode};
 use velopopuli_core::workout::{Workout, WorkoutPos};
-use velopopuli_core::world::{align_dem_with, landmarks, match_road, reconcile_road_profile, route_structures, Landmark, SceneryCounts, World, WorldLayout, LAYOUT};
+use velopopuli_core::world::{align_dem_with, landmarks, match_road_with_preference, reconcile_road_profile, route_structures, Landmark, Scenery, SceneryCounts, World, WorldLayout, LAYOUT};
 
 use crate::checkpoint;
 use crate::devices::sim::DemoRider;
@@ -59,6 +59,27 @@ pub enum TrafficSide {
     Left,
 }
 
+/// A per-route library preference, copied into the checkpoint request.
+#[derive(Debug, serde::Deserialize, Serialize, Default, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum TrackMatching {
+    #[default]
+    Automatic,
+    Original,
+    Bicycle,
+}
+
+impl TrackMatching {
+    fn apply(self, route: &mut Route, scenery: Option<&Scenery>) -> Option<Vec<bool>> {
+        if self == Self::Original {
+            return None;
+        }
+        let (matched, support) = match_road_with_preference(route, scenery?, self == Self::Bicycle)?;
+        *route = matched;
+        Some(support)
+    }
+}
+
 /// What the rider chose before setting off.
 #[derive(serde::Deserialize, Serialize, Default, Clone)]
 #[serde(rename_all = "camelCase", default)]
@@ -75,6 +96,7 @@ pub struct RideRequest {
     pub direction: Direction,
     pub course: Course,
     pub traffic_side: TrafficSide,
+    pub normalization: TrackMatching,
     /// Carry on the ride in the checkpoint (whose own request is used instead of this one).
     #[serde(skip_serializing)]
     pub resume: bool,
@@ -129,6 +151,7 @@ pub struct RideInit {
     /// What other OpenStreetMap scenery the route has.
     scenery: SceneryCounts,
     map_coverage: mapdata::MapCoverage,
+    trajectory_checks: Option<Vec<velopopuli_core::trajectory::Finding>>,
     /// Stretches of the route in a tunnel or under cover, as `[from, to]` in metres.
     covered: Vec<[f64; 2]>,
     layout: WorldLayout,
@@ -292,11 +315,7 @@ impl Session {
             mapdata::load(http, store, route_id, map_route.as_ref().unwrap_or(&route), want_buildings, want_scenery)
         );
         // A route with no elevation of its own takes it from the terrain — except on bridges and in tunnels.
-        let matched = if road_course { map.scenery.as_ref().and_then(|s| match_road(&route, s)) } else { None };
-        let support = matched.map(|(rebuilt, support)| {
-            route = rebuilt;
-            support
-        });
+        let support = if road_course { req.normalization.apply(&mut route, map.scenery.as_ref()) } else { None };
         let structures = map.scenery.as_ref().map(|s| route_structures(&route, s)).unwrap_or_default();
         let had_elevation = route.has_elevation;
         let dem_offset = dem.as_ref().map_or(0.0, |d| align_dem_with(&mut route, d, &structures));
@@ -329,7 +348,9 @@ impl Session {
                     .collect();
                 world.with_buildings(&footprints)
             }
-            None => World::with_map_course(route.clone(), dem, dem_offset, map.scenery.as_ref(), &map.footprints, req.course == Course::Road).with_left_traffic(req.traffic_side == TrafficSide::Left),
+            None => World::with_map_course(route.clone(), dem, dem_offset, map.scenery.as_ref(), &map.footprints, req.course == Course::Road)
+                .with_left_traffic(req.traffic_side == TrafficSide::Left)
+                .with_original_track(road_course && req.normalization == TrackMatching::Original),
         };
         // Automated check only: VP_SMOKE_SURFACE=<0–4> lays the whole route in one surface.
         if let Some(s) = std::env::var("VP_SMOKE_SURFACE")
@@ -440,6 +461,7 @@ impl Session {
             buildings: world.buildings.count(),
             scenery: world.scene.counts,
             map_coverage: map.coverage,
+            trajectory_checks: road_course.then(|| velopopuli_core::trajectory::inspect(&world)),
             covered: world.scene.covered.clone(),
             layout: LAYOUT,
             rivals: engine.rivals.clone(),
@@ -1029,6 +1051,40 @@ mod tests {
 #[cfg(test)]
 mod road_profile_tests {
     use super::*;
+
+    #[test]
+    fn matching_modes_round_trip_in_checkpoint_requests_and_default_for_legacy_rides() {
+        let old: RideRequest = serde_json::from_str(r#"{"routeId":"test","course":"road"}"#).unwrap();
+        assert_eq!(old.normalization, TrackMatching::Automatic);
+        for mode in [TrackMatching::Original, TrackMatching::Automatic, TrackMatching::Bicycle] {
+            let req = RideRequest { normalization: mode, ..old.clone() };
+            let restored: RideRequest = serde_json::from_slice(&serde_json::to_vec(&req).unwrap()).unwrap();
+            assert_eq!(restored.normalization, mode);
+        }
+    }
+
+    #[test]
+    fn original_ride_uses_saved_geometry_and_offline_matching_keeps_it() {
+        use velopopuli_core::gpx::RawPoint;
+        use velopopuli_core::world::{Road, RoadKind};
+        let raw = [7., 7.003, 7.006].map(|lon| RawPoint { lat: 45., lon, ele: Some(100.) });
+        let source = build_route("Parallel street", &raw).unwrap();
+        let road = Road { kind: RoadKind::Main, oneway: false, bicycle: None, line: vec![[45.00003, 7.], [45.00003, 7.006]] };
+        let map = Scenery { roads: vec![road], ..Default::default() };
+        let mut original = source.clone();
+        assert!(TrackMatching::Original.apply(&mut original, Some(&map)).is_none());
+        assert_eq!(original.lat, source.lat);
+        assert_eq!(original.lon, source.lon);
+        let world = World::with_map_course(Arc::new(original), None, 0., Some(&map), &[], true).with_original_track(true);
+        assert!((0..source.n).all(|i| world.rider_offset(i) == 0.));
+        for mode in [TrackMatching::Automatic, TrackMatching::Bicycle] {
+            let mut ride = source.clone();
+            assert!(mode.apply(&mut ride, None).is_none());
+            assert_eq!(ride.lat, source.lat);
+            assert!(mode.apply(&mut ride, Some(&map)).is_some());
+            assert!((ride.lat[ride.n / 2] - 45.00003).abs() < 0.000001);
+        }
+    }
 
     #[test]
     fn traffic_side_defaults_to_right_and_round_trips_through_the_request() {

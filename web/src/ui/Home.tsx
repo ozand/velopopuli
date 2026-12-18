@@ -2,9 +2,9 @@ import { useEffect, useMemo, useState } from 'react'
 import { errorText } from '../bridge'
 import { fmtDist, fmtEle, fmtTime } from '../core/fmt'
 import { api, useSettings, useStored } from '../state'
-import type { ConnectorEntry, Planned, RecordingReview, RideRequest, RouteImportResult, RouteMeta } from '../types'
+import type { ConnectorEntry, Planned, RecordingReview, RideRequest, RouteImportResult, RouteMeta, TrackMatching } from '../types'
 import { RemoteImport } from './RemoteImport'
-import { RideSetup } from './RideSetup'
+import { RideSetup, TrackMatchingSelect } from './RideSetup'
 
 type LatLon = [number, number]
 
@@ -142,6 +142,7 @@ export function Home({ onRide }: { onRide: (request: RideRequest) => void }): Re
   const [reviews, setReviews] = useState<RecordingReview[]>([])
   const [reviewNumber, setReviewNumber] = useState(0)
   const [reading, setReading] = useState(false)
+  const [normalization, setNormalization] = useState<TrackMatching>('automatic')
   useEffect(() => void api.routes.demoMeta().then(setDemo), [])
   useEffect(() => void api.routes.tracksMeta().then(setTracks), [])
   useEffect(() => void api.connectors.list().then((all) => setSources(all.filter((c) => c.importsRoutes && c.listsRides && c.status.connected))), [])
@@ -152,7 +153,10 @@ export function Home({ onRide }: { onRide: (request: RideRequest) => void }): Re
   }
 
   const handleImport = (result: RouteImportResult): void => {
-    add(result.added, result.problems)
+    add(
+      result.added.map((route) => ({ ...route, normalization })),
+      result.problems
+    )
     setReviews(result.reviews)
   }
 
@@ -241,7 +245,8 @@ export function Home({ onRide }: { onRide: (request: RideRequest) => void }): Re
       <div className="page-head">
         <div>
           <h1>Your routes</h1>
-          <p className="muted">Import a GPX from Strava, Komoot, RideWithGPS or your bike computer — or drag files onto this window.</p>
+          <p className="muted">Import a GPX from Strava, Komoot, RideWithGPS or your bike computer, or drag files onto this window.</p>
+          <TrackMatchingSelect value={normalization} onChange={setNormalization} importing disabled={reading || reviews.length > 0} />
         </div>
         <div className="row">
           <button onClick={() => setJoining(true)}>Join a group ride</button>
@@ -308,14 +313,27 @@ export function Home({ onRide }: { onRide: (request: RideRequest) => void }): Re
           key={reviewNumber}
           recording={reviews[0]}
           onAdded={(route) => {
-            add([route], [])
+            add([{ ...route, normalization }], [])
             nextReview()
           }}
           onClose={nextReview}
         />
       )}
       {importing && <RemoteImport connector={importing} onAdded={(route) => add([route], [])} onClose={() => setImporting(null)} />}
-      {setup && <RideSetup route={setup.route} room={setup.room} onCancel={() => setSetup(null)} onStart={(r) => (setSetup(null), onRide(r))} />}
+      {setup && (
+        <RideSetup
+          route={setup.route}
+          room={setup.room}
+          onCancel={() => setSetup(null)}
+          onStart={(request) => {
+            if (routes && request.normalization && request.normalization !== (setup.route.normalization ?? 'automatic')) {
+              saveRoutes(routes.map((r) => (r.id === request.routeId ? { ...r, normalization: request.normalization } : r)))
+            }
+            setSetup(null)
+            onRide(request)
+          }}
+        />
+      )}
       {error && <div className="error">{error}</div>}
       <div className="grid">
         {(routes ?? []).map((r) => card(r, false))}

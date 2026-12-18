@@ -33,11 +33,13 @@ async function runSmoke(setScreen: (s: Screen) => void): Promise<void> {
   if (smoke.screen === 'ride') {
     // Ride the newest library route (or the demo) with the simulated rider.
     const routes = await api.kv.get<RouteMeta[]>('routes')
+    const routeId = smoke.route ?? routes?.[0]?.id ?? 'demo'
     await api.devices.demoAdd()
     setScreen({
       name: 'ride',
       request: {
-        routeId: smoke.route ?? routes?.[0]?.id ?? 'demo',
+        routeId,
+        normalization: routes?.find((r) => r.id === routeId)?.normalization,
         workoutId: smoke.workout,
         groupRoom: smoke.room,
         ghostIds: smoke.ghosts ?? [],

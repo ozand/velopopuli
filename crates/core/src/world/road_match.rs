@@ -355,47 +355,73 @@ fn prefer_carriageway(p: Point, candidates: &mut [(Candidate, f64)], roads: &[&s
     }
 }
 
-/// A short excursion onto an ordinary footway can require an unmapped jump
-/// at both ends. Retain the through street only if the existing candidates
-/// form a connected route and most fixes lie outside the walking surface.
-fn keep_connected_street(route: &Route, roads: &[&super::Road], details: &NearbyRoadDetails, rows: &[Vec<Choice>], matched: &mut [Option<Candidate>]) {
+/// Two unmatched transitions are weak evidence for leaving a continuous
+/// street or cycleway. Require a sustained run on an ordinary parallel walk.
+/// A connected turn or a dedicated cycling alternative keeps its own match.
+fn keep_connected_corridor(route: &Route, roads: &[&super::Road], details: &NearbyRoadDetails, rows: &[Vec<Choice>], matched: &mut [Option<Candidate>]) {
     for start in 1..matched.len() - 1 {
-        let Some(mut previous) = matched[start - 1].filter(|c| c.direction.unrestricted() && motor(c.segment, roads)) else { continue };
         if matched[start].is_some() {
             continue;
         }
+        let Some(mut previous) = matched[start - 1].filter(|c| !c.segment.structure && c.direction.unrestricted()) else { continue };
+        let cycleway = roads[previous.segment.way].kind == RoadKind::Cycleway;
+        if !cycleway && !motor(previous.segment, roads) {
+            continue;
+        }
+        let through = |c: &Candidate| {
+            if !c.direction.unrestricted() || c.segment.structure {
+                return false;
+            }
+            if cycleway {
+                roads[c.segment.way].kind == RoadKind::Cycleway
+            } else {
+                motor(c.segment, roads)
+            }
+        };
         let limit = (start + 1 + (120.0 / route.step) as usize).min(matched.len());
-        let Some(end) = (start + 1..limit).find(|&i| matched[i].is_some_and(|c| c.direction.unrestricted() && motor(c.segment, roads))) else { continue };
+        let Some(end) = (start + 1..limit).find(|&i| matched[i].as_ref().is_some_and(through)) else { continue };
         if end < start + 3 || matched[end - 1].is_some() {
             continue;
         }
         let mut path = Vec::new();
+        let mut walk_samples = 0;
+        let mut parallel = 0;
         let mut on_walk = 0;
         for i in start..end {
             let at = (route.x[i], route.z[i]);
             if let Some(c) = matched[i] {
-                if c.segment.structure || roads[c.segment.way].kind != RoadKind::Footway || c.direction.access.is_some() {
+                if c.segment.structure || roads[c.segment.way].kind != RoadKind::Footway || c.direction.access.is_some() || c.direction.network {
                     break;
                 }
+                walk_samples += 1;
                 let width = details.mapped_width(RoadKind::Footway, c.segment.ends).unwrap_or_else(|| RoadKind::Footway.width());
                 if distance(at, c.foot) <= width / 2.0 {
                     on_walk += 1;
                 }
-            } else if i != start && i != end - 1 {
-                break;
             }
             let Some(next) = rows[i]
                 .iter()
                 .filter_map(|choice| choice.candidate)
-                .filter(|c| c.direction.unrestricted() && motor(c.segment, roads) && transition(Some(previous), Some(*c), route.step).is_finite())
+                .filter(|c| through(c) && transition(Some(previous), Some(*c), route.step).is_finite())
                 .min_by(|a, b| distance(a.foot, at).total_cmp(&distance(b.foot, at)))
             else {
                 break;
             };
+            if let Some(walk) = matched[i] {
+                let [a, b] = walk.segment.ends;
+                let [u, v] = next.segment.ends;
+                let dot = (b.0 - a.0) * (v.0 - u.0) + (b.1 - a.1) * (v.1 - u.1);
+                if dot.abs() >= 0.9 * distance(a, b) * distance(u, v) {
+                    parallel += 1;
+                }
+            }
             path.push(Some(next));
             previous = next;
         }
-        if path.len() == end - start && on_walk * 2 < path.len() - 2 && transition(Some(previous), matched[end], route.step).is_finite() {
+        let transient = (end - start) as f64 * route.step <= 45.0;
+        // A curved approach or a short spur can disagree at the ends. Judge
+        // the run as a whole; one oblique segment cannot veto a through road.
+        if path.len() == end - start && parallel * 2 > walk_samples && (transient || on_walk * 2 < walk_samples) && transition(Some(previous), matched[end], route.step).is_finite() {
             matched[start..end].copy_from_slice(&path);
         }
     }
@@ -403,6 +429,11 @@ fn keep_connected_street(route: &Route, roads: &[&super::Road], details: &Nearby
 
 /// Keeps the GPX wherever there is no supported way. None means the input route can be reused.
 pub fn match_road(route: &Route, scenery: &Scenery) -> Option<(Route, Vec<bool>)> {
+    match_road_with_preference(route, scenery, false)
+}
+
+/// Prefer cycling infrastructure only when the recorded line is ambiguous.
+pub fn match_road_with_preference(route: &Route, scenery: &Scenery, prefer_bicycle: bool) -> Option<(Route, Vec<bool>)> {
     let point = |i| (route.x[i], route.z[i]);
     let mut index: HashMap<(i32, i32), Vec<Segment>> = HashMap::new();
     let cycling = cycling_index(route, scenery);
@@ -476,6 +507,18 @@ pub fn match_road(route: &Route, scenery: &Scenery) -> Option<(Route, Vec<bool>)
             }
         }
         prefer_carriageway(p, &mut candidates, &surface_roads, &details);
+        // A cycling preference can resolve a close choice, but must never
+        // pull a reliable fix off a different centreline or bridge.
+        if prefer_bicycle && !candidates.iter().any(|(c, _)| distance(p, c.foot) <= 0.9) {
+            for (c, cost) in &mut candidates {
+                let Some(way) = c.segment.approach else { continue };
+                let kind = surface_roads[way].kind;
+                let designated = kind == RoadKind::Cycleway || (kind.is_path() && c.direction.access == Some(BicycleAccess::Allowed));
+                if c.direction.unrestricted() && (designated || c.direction.network) && distance(p, c.foot) <= 5.0 {
+                    *cost -= 1.0;
+                }
+            }
+        }
         let row: Vec<_> = std::iter::once((None, UNMATCHED))
             .chain(candidates.into_iter().map(|(c, cost)| (Some(c), cost)))
             .map(|(candidate, emission)| {
@@ -498,7 +541,37 @@ pub fn match_road(route: &Route, scenery: &Scenery) -> Option<(Route, Vec<bool>)
         return None;
     }
 
-    keep_connected_street(route, &surface_roads, &details, &rows, &mut matched);
+    keep_connected_corridor(route, &surface_roads, &details, &rows, &mut matched);
+
+    // A fix at the mouth of a side street may be closer to that street.
+    // Reject a brief detour only when the original track stays straight and
+    // the same through way supports every intervening fix in travel order.
+    for i in 1..matched.len() - 1 {
+        let (Some(a), Some(side)) = (matched[i - 1], matched[i]) else { continue };
+        if a.segment.way == side.segment.way || !motor(a.segment, &surface_roads) || !motor(side.segment, &surface_roads) || !a.direction.unrestricted() {
+            continue;
+        }
+        let end = (i + 1..matched.len().min(i + 1 + (10. / route.step) as usize)).find(|&j| !matched[j].is_some_and(|c| c.segment.way == side.segment.way));
+        let Some((j, b)) = end.and_then(|j| matched[j].map(|b| (j, b))) else { continue };
+        let span = (j + 1 - i) as f64 * route.step;
+        if b.segment.way != a.segment.way || !b.direction.unrestricted() || distance(point(i - 1), point(j)) < 0.95 * span || !(0.8 * span..=1.15 * span).contains(&(b.chainage - a.chainage).abs()) {
+            continue;
+        }
+        let replacement: Option<Vec<_>> = (i..j)
+            .map(|k| {
+                let along = a.chainage + (b.chainage - a.chainage) * (k + 1 - i) as f64 / (j + 1 - i) as f64;
+                rows[k]
+                    .iter()
+                    .filter_map(|choice| choice.candidate)
+                    .filter(|c| c.segment.way == a.segment.way && c.direction.unrestricted() && (c.chainage - along).abs() < 0.4 * route.step)
+                    .min_by(|u, v| distance(u.foot, point(k)).total_cmp(&distance(v.foot, point(k))))
+                    .map(Some)
+            })
+            .collect();
+        if let Some(path) = replacement {
+            matched[i..j].copy_from_slice(&path);
+        }
+    }
 
     // A turn may briefly snap to a crossing footway before losing the street.
     let mut turns = HashMap::new();
@@ -513,7 +586,10 @@ pub fn match_road(route: &Route, scenery: &Scenery) -> Option<(Route, Vec<bool>)
         let b = matched[j].unwrap();
         let Some(next) = matched[j + 1].filter(|c| c.segment.way == b.segment.way) else { continue };
         if matched[i + 1..j].iter().all(Option::is_some)
-            || matched[i + 1..j].iter().flatten().any(|c| c.segment.structure || surface_roads[c.segment.way].kind != RoadKind::Footway || c.direction.access == Some(BicycleAccess::Allowed))
+            || matched[i + 1..j]
+                .iter()
+                .flatten()
+                .any(|c| c.segment.structure || surface_roads[c.segment.way].kind != RoadKind::Footway || c.direction.access == Some(BicycleAccess::Allowed) || c.direction.network)
         {
             continue;
         }
@@ -788,6 +864,91 @@ mod tests {
         wide.ways = crate::world::parse_ways(&reply.to_string()).unwrap();
         let (on_walk, _) = match_road(&raw, &wide).unwrap();
         assert!((on_walk.sample_at(110.).lat * -111000. - 7.).abs() < 0.1);
+    }
+
+    #[test]
+    fn brief_drift_at_a_side_street_does_not_leave_and_rejoin_the_same_road() {
+        let main = road(&[(0., 0.), (100., 0.), (220., 0.)]);
+        let branch = Road { kind: RoadKind::Minor, ..road(&[(100., 0.), (140., 28.)]) };
+        let scene = Scenery { roads: vec![main, branch], ..Default::default() };
+        for reverse in [false, true] {
+            let mut line = [(0., 3.7), (220., 3.7)];
+            if reverse {
+                line.reverse();
+            }
+            let (r, _) = match_road(&coast(&line), &scene).unwrap();
+            assert!(r.lat.iter().all(|lat| lat.abs() * 111195. < 0.1));
+        }
+    }
+
+    #[test]
+    fn short_oblique_ends_do_not_break_a_parallel_corridor() {
+        let street = road(&[(0., 0.), (250., 0.)]);
+        let sidewalk = Road { kind: RoadKind::Footway, ..road(&[(60., 11.), (70., 7.), (142., 7.), (154., 13.)]) };
+        let scene = Scenery { roads: vec![street, sidewalk], ..Default::default() };
+        for reverse in [false, true] {
+            let mut line = [(0., 0.), (55., 0.), (75., 5.8), (150., 5.8), (165., 0.), (250., 0.)];
+            if reverse {
+                line.reverse();
+            }
+            let (r, _) = match_road(&coast(&line), &scene).unwrap();
+            assert!(r.sample_at(120.).lat.abs() < 1e-7);
+        }
+    }
+
+    #[test]
+    fn short_drift_onto_a_disconnected_parallel_walk_preserves_the_corridor_in_both_directions() {
+        for kind in [RoadKind::Main, RoadKind::Cycleway] {
+            let through = Road { kind, ..road(&[(0., 0.), (250., 0.)]) };
+            let walk = Road { kind: RoadKind::Footway, ..road(&[(0., 9.), (250., 9.)]) };
+            let scene = Scenery { roads: vec![through, walk], ..Default::default() };
+            let mut shared = scene.clone();
+            shared.roads[1].bicycle = Some(BicycleAccess::Allowed);
+            for reverse in [false, true] {
+                let mut fixes = [(0., 0.), (85., 0.), (100., 9.), (130., 9.), (145., 0.), (250., 0.)];
+                if reverse {
+                    fixes.reverse();
+                }
+                let raw = coast(&fixes);
+                let (matched, _) = match_road(&raw, &scene).unwrap();
+                assert!(matched.lat.iter().all(|lat| lat.abs() * 111000. < 0.1), "{kind:?}, reversed={reverse}");
+                // The same trace has enough evidence to follow a shared path.
+                let (shared_path, _) = match_road(&raw, &shared).unwrap();
+                assert!(shared_path.lat.iter().any(|lat| lat.abs() * 111000. > 8.9));
+            }
+        }
+    }
+
+    #[test]
+    fn connected_departure_onto_a_cycleway_is_preserved_in_both_directions() {
+        let street = road(&[(0., 0.), (100., 0.), (250., 0.)]);
+        let cycleway = Road { kind: RoadKind::Cycleway, ..road(&[(100., 0.), (125., 6.), (250., 6.)]) };
+        let scene = Scenery { roads: vec![street, cycleway], ..Default::default() };
+        for reverse in [false, true] {
+            let mut line = [(0., 0.), (100., 0.), (125., 6.), (250., 6.)];
+            if reverse {
+                line.reverse();
+            }
+            let (matched, _) = match_road(&coast(&line), &scene).unwrap();
+            let at = |d| -matched.sample_at(if reverse { matched.total - d } else { d }).lat * 111000.;
+            assert!(at(60.).abs() < 0.1 && (at(190.) - 6.).abs() < 0.1);
+        }
+    }
+
+    #[test]
+    fn bicycle_preference_only_breaks_close_legal_choices() {
+        let street = road(&[(0., 0.), (220., 0.)]);
+        let cycleway = Road { kind: RoadKind::Cycleway, ..road(&[(0., 6.), (220., 6.)]) };
+        let mut scene = Scenery { roads: vec![street, cycleway], ..Default::default() };
+        let choose = |z, prefer, map: &Scenery| {
+            let (matched, _) = match_road_with_preference(&coast(&[(0., z), (220., z)]), map, prefer).unwrap();
+            -matched.sample_at(120.).lat * 111000.
+        };
+        assert!(choose(2.6, false, &scene).abs() < 0.1);
+        assert!((choose(2.6, true, &scene) - 6.).abs() < 0.1);
+        assert!(choose(0.1, true, &scene).abs() < 0.1);
+        scene.roads[1].bicycle = Some(BicycleAccess::Prohibited);
+        assert!(choose(2.6, true, &scene).abs() < 0.1);
     }
 
     #[test]

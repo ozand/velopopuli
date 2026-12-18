@@ -12,12 +12,47 @@ import type {
   RouteDirection,
   RouteMeta,
   Segment,
+  TrackMatching,
   TrafficSide,
   WorkoutMeta
 } from '../types'
 import { WorkoutShape } from './Workouts'
 
 const hex = (c: number): string => `#${c.toString(16).padStart(6, '0')}`
+
+const matchingHelp: Record<TrackMatching, string> = {
+  automatic: 'Follow connected roads and paths where the recording supports them.',
+  original: 'Follow the saved track without snapping to roads or shifting into a lane.',
+  bicycle: 'Prefer cycleways when nearby roads and paths fit the recording equally well.'
+}
+
+export function TrackMatchingSelect({
+  value,
+  onChange,
+  importing,
+  disabled
+}: {
+  value: TrackMatching
+  onChange: (mode: TrackMatching) => void
+  importing?: boolean
+  disabled?: boolean
+}): React.JSX.Element {
+  return (
+    <div className="track-matching">
+      <label className="row wrap">
+        {importing ? 'Road ride matching for new GPX files' : 'Track matching'}
+        <select value={value} disabled={disabled} onChange={(e) => onChange(e.target.value as TrackMatching)}>
+          <option value="automatic">Automatic</option>
+          <option value="original">Original GPX</option>
+          <option value="bicycle">Prefer cycleways</option>
+        </select>
+      </label>
+      <p className="muted small">
+        {matchingHelp[value]} {importing ? 'You can change this before riding.' : 'Saved for this route when you start. Your GPX stays unchanged.'}
+      </p>
+    </div>
+  )
+}
 
 /** Chosen before a ride: a workout, ghosts to race, segments from connected services and a group-ride room. */
 export function RideSetup(props: { route: RouteMeta; room?: string; onCancel: () => void; onStart: (r: RideRequest) => void }): React.JSX.Element {
@@ -44,6 +79,7 @@ export function RideSetup(props: { route: RouteMeta; room?: string; onCancel: ()
   const [clockwise, setClockwise] = useState(false)
   // Any other route can be ridden backwards, or there and back (not in a group ride: everyone rides the same way).
   const [course, setCourse] = useState<Course>('race')
+  const [normalization, setNormalization] = useState<TrackMatching>(route.normalization ?? 'automatic')
   const [trafficSide, setTrafficSide] = useState<TrafficSide>('right')
   const [chosenDirection, setDirection] = useState<RouteDirection>('forward')
   const remapRoad = course === 'road' && !isTrack && !group
@@ -145,6 +181,8 @@ export function RideSetup(props: { route: RouteMeta; room?: string; onCancel: ()
             </select>
           </label>
         )}
+
+        {remapRoad && !isDemo && <TrackMatchingSelect value={normalization} onChange={setNormalization} />}
 
         {!isTrack && course === 'road' && (
           <label className="row">
@@ -329,6 +367,7 @@ export function RideSetup(props: { route: RouteMeta; room?: string; onCancel: ()
                 laps: lapRide ? Number(laps) : null,
                 direction,
                 course: isTrack ? 'race' : course,
+                normalization: remapRoad && !isDemo ? normalization : undefined,
                 trafficSide: !isTrack && course === 'road' ? trafficSide : undefined
               })
             }

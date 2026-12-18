@@ -54,7 +54,7 @@ fn cross(a: Point, b: Point, p: Point) -> f64 {
     (b.0 - a.0) * (p.1 - a.1) - (b.1 - a.1) * (p.0 - a.0)
 }
 
-fn coverage(quad: [Point; 4], a: Point, b: Point) -> Option<(f64, f64)> {
+pub(super) fn coverage(quad: [Point; 4], a: Point, b: Point) -> Option<(f64, f64)> {
     let orientation = (cross(quad[0], quad[1], quad[2]) + cross(quad[0], quad[2], quad[3])).signum();
     if orientation == 0.0 {
         return None;
@@ -282,7 +282,7 @@ impl World {
         }
     }
 
-    fn strips_at(&self, at: Point) -> impl Iterator<Item = &RoadStrip> + Clone {
+    pub(super) fn strips_at(&self, at: Point) -> impl Iterator<Item = &RoadStrip> + Clone {
         let (cx, cz) = cell(at, CHUNK);
         self.scene.roads_in(cx, cz).filter(|s| profiled(s) && !s.casing)
     }

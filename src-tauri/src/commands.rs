@@ -99,14 +99,18 @@ fn meta_for(id: String, route: &Route, added_at: u64) -> RouteMeta {
 /// Validates a GPX file and adds it to the library.
 fn import_gpx(state: &AppState, file_name: &str, text: &str) -> Res<RouteMeta> {
     let (name, points) = parse_gpx(text)?;
-    store_imported_gpx(state, file_name, &name, text, &points)
+    store_imported_gpx(&state.store, file_name, &name, text, &points, None)
 }
 
-fn store_imported_gpx(state: &AppState, file_name: &str, name: &str, text: &str, points: &[RawPoint]) -> Res<RouteMeta> {
+fn store_imported_gpx(store: &crate::store::Store, file_name: &str, name: &str, text: &str, points: &[RawPoint], source: Option<&str>) -> Res<RouteMeta> {
     let name = if name.is_empty() { file_name } else { name };
     let route = build_route(name, points)?;
     let meta = meta_for(uuid::Uuid::new_v4().to_string(), &route, now_ms());
-    state.store.set(&format!("route-{}", meta.id), &serde_json::json!({ "name": name, "gpx": text }))?;
+    let mut stored = serde_json::json!({ "name": name, "gpx": text });
+    if let Some(original) = source {
+        stored["sourceGpx"] = original.into();
+    }
+    store.set(&format!("route-{}", meta.id), &stored)?;
     Ok(meta)
 }
 
@@ -128,7 +132,7 @@ pub struct ImportResult {
 fn review_or_import(state: &AppState, result: &mut ImportResult, name: String, text: String) -> Res<()> {
     let recording = inspect_recording(&text)?;
     if recording.gaps.is_empty() {
-        result.added.push(store_imported_gpx(state, &name, &recording.name, &text, &recording.points)?);
+        result.added.push(store_imported_gpx(&state.store, &name, &recording.name, &text, &recording.points, None)?);
     } else {
         let outline = recording.outline();
         let name = if recording.name.is_empty() { name } else { recording.name };
@@ -169,7 +173,8 @@ pub async fn routes_plan_gap(state: State<'_, AppState>, from: [f64; 2], to: [f6
 #[tauri::command]
 pub fn routes_save_repaired_gpx(state: State<AppState>, name: String, text: String, repairs: Vec<String>) -> Res<RouteMeta> {
     let gpx = inspect_recording(&text)?.repaired_gpx(&name, &repairs)?;
-    import_gpx(&state, &name, &gpx)
+    let (title, points) = parse_gpx(&gpx)?;
+    store_imported_gpx(&state.store, &name, &title, &gpx, &points, Some(&text))
 }
 
 #[tauri::command]
@@ -178,7 +183,7 @@ pub fn routes_import_text(state: State<AppState>, name: String, text: String) ->
     if !recording.gaps.is_empty() {
         return Err("This recording has gaps. Open it with Import GPX to review them before importing.".into());
     }
-    store_imported_gpx(&state, &name, &recording.name, &text, &recording.points)
+    store_imported_gpx(&state.store, &name, &recording.name, &text, &recording.points, None)
 }
 
 #[tauri::command]
@@ -1359,4 +1364,30 @@ pub fn overlay_set(app: AppHandle, state: State<AppState>, on: bool) -> Res<()> 
         (false, None) => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod import_tests {
+    use super::*;
+    use crate::store::Store;
+
+    #[test]
+    fn imported_track_survives_reload_and_explicit_repair_retains_the_original() {
+        let source = r#"<gpx><trk><name>Test</name><trkseg><trkpt lat="45" lon="7"/><trkpt lat="45" lon="7.003"/><trkpt lat="45" lon="7.006"/></trkseg></trk></gpx>"#;
+        let (name, points) = parse_gpx(source).unwrap();
+        let dir = std::env::temp_dir().join(format!("vp-normalize-{}", uuid::Uuid::new_v4()));
+        let store = Store::new(dir.clone());
+        let meta = store_imported_gpx(&store, "test.gpx", &name, source, &points, None).unwrap();
+        let repaired = store_imported_gpx(&store, "test.gpx", &name, source, &points, Some("raw recording")).unwrap();
+        let reopened = Store::new(dir.clone());
+        let loaded = load_route(&reopened, &meta.id).unwrap();
+        assert_eq!(loaded.total, meta.distance);
+        let entry: Value = reopened.get(&format!("route-{}", meta.id)).unwrap();
+        assert_eq!(entry["gpx"], source);
+        assert!(entry.get("sourceGpx").is_none());
+        let entry: Value = reopened.get(&format!("route-{}", repaired.id)).unwrap();
+        assert_eq!(entry["gpx"], source);
+        assert_eq!(entry["sourceGpx"], "raw recording");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
