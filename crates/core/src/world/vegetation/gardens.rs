@@ -110,3 +110,61 @@ pub(in crate::world) fn fill(scene: &Scene, buildings: &Buildings, (cx, cz): (i3
         push(out, kind, p, y, size, rand(8));
     }
 }
+
+/// A second, finer layer on village approaches. Keep the planting close to
+/// a mapped street or home. Empty fields beyond the settlement remain open.
+pub(in crate::world) fn shelter(scene: &Scene, buildings: &Buildings, (cx, cz): (i32, i32), climate: TreeClimate, ground: impl Fn(f64, f64) -> Option<f64>, out: &mut Vec<Plant>) {
+    let x0 = cx as f64 * CHUNK;
+    let z0 = cz as f64 * CHUNK;
+    if !buildings.has_verges(x0, z0, CHUNK) {
+        return;
+    }
+    let roads: Vec<_> = scene.roads_in(cx, cz).filter(|s| !s.cap && !s.casing && matches!(s.kind, RoadKind::Main | RoadKind::Minor | RoadKind::Service)).collect();
+    if roads.is_empty() {
+        return;
+    }
+    // A compact occupancy grid caps neighbourhood checks even in a wood.
+    const SIDE: usize = CELLS * 2;
+    let step = CHUNK / SIDE as f64;
+    let mut occupied = [false; SIDE * SIDE];
+    let index = |x: f64, z: f64| (((z - z0) / step) as usize).min(SIDE - 1) * SIDE + (((x - x0) / step) as usize).min(SIDE - 1);
+    for (_, t) in out.iter() {
+        occupied[index(t[0] as f64, t[2] as f64)] = true;
+    }
+    let start = out.len();
+    for n in 0..SIDE * SIDE {
+        if out.len() - start >= 200 {
+            break;
+        }
+        let k = (n * 239) % (SIDE * SIDE);
+        if occupied[k] {
+            continue;
+        }
+        let (i, j) = (cx * SIDE as i32 + (k % SIDE) as i32, cz * SIDE as i32 + (k / SIDE) as i32);
+        let rand = |salt| hash2(i.wrapping_mul(47).wrapping_add(salt), j.wrapping_mul(59).wrapping_sub(salt));
+        let (x, z) = (step * (i as f64 + 0.24 + 0.52 * rand(1)), step * (j as f64 + 0.24 + 0.52 * rand(2)));
+        let p = (x, z);
+        if !buildings.rural_verge(p) || scene.industrial.at(x, z) || scene.water.at(x, z) || scene.forest.at(x, z) || scene.park.at(x, z) {
+            continue;
+        }
+        // Cluster canopies around gardens and wood edges. Leave irregular
+        // gaps rather than continuing a tree row through every clearing.
+        let grove = hash2(i.div_euclid(5), j.div_euclid(5));
+        if rand(3) > 0.26 + 0.65 * grove {
+            continue;
+        }
+        let garden = scene.allotments.at(x, z) || buildings.yard_at(x, z).is_some();
+        let verge = roads.iter().any(|s| to_segment(p, s.a, s.b) < s.half + 22.);
+        if !verge && !garden {
+            continue;
+        }
+        let Some(y) = ground(x, z) else { continue };
+        if buildings.near(x, z, 1.3) {
+            continue;
+        }
+        let shrub = rand(4) < if garden { 0.51 } else { 0.42 };
+        let kind = if shrub { BUSH } else { climate.kind_at(p, y, false, rand(5), 0.32 + 0.68 * rand(6)) };
+        let size = if kind == BUSH { 0.56 + 0.54 * rand(7) } else { 0.74 + 0.52 * rand(7) };
+        push(out, kind, p, y, size, rand(8));
+    }
+}

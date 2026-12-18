@@ -266,6 +266,7 @@ const ROAD_CLEARANCE: f64 = 5.5;
 pub struct Buildings {
     yards: yards::Yards,
     villages: std::collections::HashSet<(i32, i32)>,
+    verges: std::collections::HashSet<(i32, i32)>,
     by_chunk: HashMap<(i32, i32), Vec<Building>>,
     count: usize,
 }
@@ -598,7 +599,7 @@ impl Buildings {
                     mesh.triangle([at(a, base), at(c, window_base), at(a, window_base)], out, [wall_base, wall_sill, wall_sill], [plain; 3]);
                     let bays = (length / bay_width).round().max(1.0) as f32;
                     if ring_idx == 0 && b.front == Some(i) {
-                        frontage::draw(&mut mesh, b, [a, c], [low, high, top], f64::from(bays), roof);
+                        frontage::draw(&mut mesh, b, [a, c], [low, high, top], [f64::from(bays), pitch, window_base], roof);
                     }
                     if window_base < top {
                         // A whole number of window bays per wall. Floor rows stay horizontal and
