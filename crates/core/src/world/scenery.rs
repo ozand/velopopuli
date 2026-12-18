@@ -1114,8 +1114,12 @@ fn route_road(route: &Route, beside: &Beside, kinds: &[Option<RoadKind>], mapped
     let mut explicit_markings = vec![None; route.n];
     let mut link = vec![false; route.n];
     let mut path_width: Vec<bool> = kinds.iter().map(|kind| kind.is_some_and(|k| k.is_path() || k == RoadKind::Track)).collect();
+    // Distinguish an unmapped paved frontage from a trail. Nearby evidence
+    // affects only the surface of an existing gap, never its alignment.
+    let mut arterial = vec![false; route.n];
+    let mut approach = vec![None; route.n];
     let mut best = vec![f64::INFINITY; route.n];
-    for way in mapped {
+    for (id, way) in mapped.iter().enumerate() {
         let trail = is_trail(&way.highway, way.surface, way.mtb, way.hiking).then(|| match way.mtb {
             Some(g) => Trail { grade: Some(g), estimated: false },
             None => Trail { grade: way.hiking, estimated: way.hiking.is_some() },
@@ -1123,11 +1127,23 @@ fn route_road(route: &Route, beside: &Beside, kinds: &[Option<RoadKind>], mapped
         let width = way.width.or_else(|| if trail.is_some() { Some(TRAIL_WIDTH) } else { highway_width(&way.highway) });
         // Fine enough that every route sample beside the way is the nearest to some piece of it.
         let line = resample(&way.line.iter().map(|p| route.to_local(p[0], p[1])).collect::<Vec<_>>(), (route.step / 2.0).min(4.0));
+        let paved = road_ride && matches!(way.surface, Some(Surface::Asphalt | Surface::Concrete | Surface::Cobbles));
+        let wide = paved && matches!(way.highway.as_str(), "primary" | "secondary" | "tertiary") && width.is_some_and(|w| w >= 10.);
+        let access = paved && matches!(way.highway.as_str(), "service" | "footway" | "pedestrian" | "cycleway");
         for w in line.windows(2) {
+            let mid = ((w[0].0 + w[1].0) / 2.0, (w[0].1 + w[1].1) / 2.0);
+            if wide && beside.along(w[0], w[1], 15., 0.88) {
+                if let Some(i) = beside.nearest(mid, 15.) {
+                    arterial[i] = true;
+                }
+            } else if access {
+                if let Some(i) = beside.nearest(mid, 4.) {
+                    approach[i] = Some(id);
+                }
+            }
             if !beside.along(w[0], w[1], SAME_ROAD_M, SAME_COS) {
                 continue;
             }
-            let mid = ((w[0].0 + w[1].0) / 2.0, (w[0].1 + w[1].1) / 2.0);
             let Some(i) = beside.nearest(mid, SAME_ROAD_M) else { continue };
             let at = (route.x[i], route.z[i]);
             let nearest = nearest_on_segment(at, w[0], w[1]);
@@ -1176,7 +1192,8 @@ fn route_road(route: &Route, beside: &Beside, kinds: &[Option<RoadKind>], mapped
             }
         }
     }
-    // Off the mapped network: a dirt track, where the map is loaded and neither it nor the tags have a road.
+    // A long gap usually indicates a dirt track. Keep a narrow paved surface
+    // only with sustained arterial and independent access evidence.
     let off_map: Vec<bool> = (0..route.n).map(|i| covered[i] && kinds[i].is_none() && best[i].is_infinite()).collect();
     for (from, to, missing) in super::surface::runs(&off_map) {
         let length = (to - from) as f64 * route.step;
@@ -1194,10 +1211,19 @@ fn route_road(route: &Route, beside: &Beside, kinds: &[Option<RoadKind>], mapped
     }
     for (from, to, off) in super::surface::runs(&off_map) {
         if off && (to - from) as f64 * route.step >= OFF_MAP_M {
-            surfaces[from..to].fill(Surface::Dirt);
+            let mut accesses = approach[from..to].iter().flatten();
+            let frontage = (to - from) as f64 * route.step <= 200.
+                && arterial[from..to].iter().filter(|&&near| near).count() * 5 >= (to - from) * 3
+                && accesses.next().is_some_and(|first| accesses.any(|next| next != first));
+            if frontage {
+                surfaces[from..to].fill(Surface::Asphalt);
+                trails[from..to].fill(None);
+            } else {
+                surfaces[from..to].fill(Surface::Dirt);
+                trails[from..to].fill(Some(Trail::default()));
+            }
             widths[from..to].fill(OFF_MAP_WIDTH);
             marked[from..to].fill(false);
-            trails[from..to].fill(Some(Trail::default()));
             path_width[from..to].fill(true);
         }
     }
@@ -2010,6 +2036,31 @@ mod adjacent_carriageway_tests {
     use super::*;
     use crate::gpx::{build_route, RawPoint};
     use crate::world::parse_ways;
+
+    #[test]
+    fn frontage_requires_a_parallel_paved_arterial_and_separate_accesses() {
+        let r = build_route("frontage", &[45., 45.0014].map(|lat| RawPoint { lat, lon: 7., ele: Some(100.) })).unwrap();
+        let way = |a, b, kind, surface| {
+            let geometry = [a, b].map(|(x, z)| {
+                let (lat, lon) = r.to_lat_lon(x, z);
+                serde_json::json!({"lat":lat,"lon":lon})
+            });
+            serde_json::json!({"tags":{"highway":kind,"surface":surface,"lanes":"4"},"geometry":geometry})
+        };
+        let mut elements = vec![way((12., -100.), (12., 100.), "secondary", "asphalt"), way((-10., -25.), (10., -25.), "service", "asphalt")];
+        use crate::world::Surface;
+        let surface = |items: &[serde_json::Value], ride| {
+            let mapped = parse_ways(&serde_json::json!({"elements":items}).to_string()).unwrap();
+            let road = route_road(&r, &Beside::new(&r), &vec![None; r.n], &mapped, &vec![true; r.n], ride);
+            (road.surfaces[r.n / 2], road.marked[r.n / 2], road.widths[r.n / 2])
+        };
+        assert_eq!(surface(&elements, true).0, Surface::Dirt);
+        elements.push(way((-10., 25.), (10., 25.), "footway", "paving_stones"));
+        assert_eq!(surface(&elements, true), (Surface::Asphalt, false, 3.));
+        assert_eq!(surface(&elements, false).0, Surface::Dirt);
+        elements[0] = way((12., -100.), (12., 100.), "secondary", "gravel");
+        assert_eq!(surface(&elements, true).0, Surface::Dirt);
+    }
 
     #[test]
     fn tile_only_dividers_require_a_sustained_opposing_carriageway() {

@@ -20,7 +20,7 @@ Map data is cached per route in the store (see [Data and diagnostics](data-and-d
 - `buildings-<route id>`: footprints, refreshed after 180 days. Completed 20 km stretches survive a failed request. The next load after one hour retries outstanding stretches, rotating past a failing stretch. Tile outlines fill gaps. Matching uses the extent of the footprint because tile IDs differ from OSM IDs.
 - `scenery-<route id>`: everything else, refreshed after 180 days.
 
-Building format 6 and scenery format 8 use road detail version 15 (`WAY_TAGS`). Keep older caches readable offline and change the corresponding version when adding new tags. Both queries keep completed stretches and retry outstanding stretches on the next load after an hour.
+Building format 6 and scenery format 8 use road detail version 16 (`WAY_TAGS`). Keep older caches readable offline and change the corresponding version when adding new tags. Both queries keep completed stretches and retry outstanding stretches on the next load after an hour.
 
 Open **OSM queries** under the ride mini-map to see how many stretches returned a complete reply for each requested layer. One stretch may cover less than 20 km. A complete reply can be empty. A separate count shows how many cached building outlines and parts have a usable height or storey count, before visibility and route clearance checks. Neither measure estimates the completeness of OpenStreetMap itself.
 
@@ -70,11 +70,15 @@ The road ridden is a separate ribbon (`World::road` → `RoadMesh`) along the ro
 
 ### Shared bridges and engineered banks
 
-Road Ride uses the same OSM way-detail request for bridge outlines, bridge ways, retaining walls, embankments, railings and tagged sidewalks. Way tag version 15 includes nearby dams, weirs, waterfalls and lock gates. The optional infrastructure list defaults to empty when loading earlier data.
+Road Ride uses the same OSM way-detail request for bridge outlines, bridge ways, retaining walls, embankments, railings and tagged sidewalks. Way tag version 16 also requests paved walks near the route, including the opposite riverbank. The optional infrastructure list defaults to empty when loading earlier data.
 
 - **Bridge membership** uses the span ends and midpoint inside a closed bridge outline, allowing for vector tile rounding. Explicit layer differences keep structures separate. A common slab supports the roads and paths at their mapped offsets. Tram rails follow its grade. At the ends, connected carriageways that converge around the tracks share pavement up to their junction. A continuing divided street keeps its median.
-- **Bank selection** uses the water polygon and its islands to identify the dry side. The renderer looks for aligned embankments, retaining walls and railings beside that edge. A tagged sidewalk along a river or canal with a parallel main street on the dry side can also qualify over a continuous 20 m section. This requires terrain and water data.
+- **Bank selection** uses the water polygon and its islands to identify the dry side. The renderer looks for aligned embankments, retaining walls and railings beside that edge. A tagged sidewalk or a paved path along a river or canal with a parallel main street on the dry side can also qualify over a continuous 20 m section. This requires terrain and water data.
 - **Visual estimates** use the shared water profile when available, with a fallback drop of 1.65 m. Raised urban walks of at least 40 m can receive a standard guard where a continuous run has no mapped rail sections. Explicit sections determine their own openings. Intersecting streets and route crossings break the wall.
+
+[Riverfront grading](../../crates/core/src/world/riverfront.rs) compares each bank independently with the river axis. A local DEM crest needs lower approaches on both sides, a sustained parallel street and a matching rise in the channel samples. A sparse correction grid adjusts the visual terrain before roads and buildings sample it. The recorded training elevation is unchanged. The quay mesh, verge exclusion and water cut share the same paved outline. Stair landings keep access through the guard.
+
+A 100–200 m gap in mapped geometry can be a paved urban frontage. In Road Ride, a parallel paved arterial must support at least 60% of the gap and at least two distinct paved accesses must be nearby. This affects the fallback surface only. It never relocates the track onto an adjacent street.
 
 ### Road Ride checks at changes of level
 
@@ -133,7 +137,7 @@ Road Ride samples nearby mapped footways and cycleways at intervals of at most 4
 
 ## Rider placement
 
-[Placement](../../crates/core/src/world/placement.rs) projects nearby rider positions onto the local road normal before limiting lateral motion in both directions. The usable width follows connected pavement, with both ends of a fallback ribbon participating at a split. The rendered centreline, lateral position and [diagnostic findings](../../crates/core/src/trajectory.rs) remain separate. A lane change on a moving road axis is judged by the final line.
+[Placement](../../crates/core/src/world/placement.rs) projects nearby rider positions onto the local road normal before limiting lateral motion in both directions. At an entrance, the blend length depends on street width. Short reconstructed turns use a bounded curve. The usable width follows connected pavement, with both ends of a fallback ribbon participating at a split. The rendered centreline, lateral position and [diagnostic findings](../../crates/core/src/trajectory.rs) remain separate. A lane change on a moving road axis is judged by the final line.
 
 ## Street detail
 

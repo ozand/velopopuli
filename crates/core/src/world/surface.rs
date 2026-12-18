@@ -342,7 +342,7 @@ pub struct MappedWay {
 
 /// Version of what `MappedWay` holds, and of the boundaries asked for with them; caches from
 /// older versions are fetched again.
-pub const WAY_TAGS: u32 = 15;
+pub const WAY_TAGS: u32 = 16;
 
 /// Usual carriageway width in metres for an OpenStreetMap `highway` class.
 pub fn highway_width(highway: &str) -> Option<f64> {
@@ -418,6 +418,9 @@ pub fn way_query(route: &Route, from: usize, to: usize, radius_m: f64, spacing_m
             "(way[\"highway\"](around:{radius:.0},{line});",
             "way.bikeWays[~\"^(lanes|width|est_width|lane_markings|bicycle|oneway:bicycle|cycleway|turn:lanes|bus:lanes|psv:lanes)(:.*)?$\"~\".+\"];",
             "way.bikeWays[\"crossing:island\"=\"yes\"];",
+            // A promenade across the river may be tagged as a paved footway
+            // without a separate sidewalk classification.
+            "way.bikeWays[\"highway\"~\"^(footway|path)$\"][\"surface\"~\"^(asphalt|paved|paving_stones|concrete|sett|cobblestone)$\"];",
             "way.bikeWays[\"highway\"=\"cycleway\"];",
             "node[\"highway\"=\"crossing\"][\"crossing:island\"=\"yes\"](around:{nearby:.0},{line});",
             "node[\"natural\"=\"tree\"](around:{nearby:.0},{line});",
@@ -647,8 +650,18 @@ fn infrastructure(e: &Element) -> Option<Infrastructure> {
         (Some("embankment" | "quay"), _) => Embankment,
         (_, Some("retaining_wall")) => RetainingWall,
         (_, Some("railing" | "guard_rail")) => Railing,
+        // The general barrier query already includes fences on both banks.
+        (_, Some("fence")) if tag("fence_type") == Some("railing") => Railing,
         _ if tag("bridge").is_some_and(|v| v != "no") && (tag("highway").is_some() || matches!(tag("railway"), Some("rail" | "tram" | "light_rail"))) => Span,
-        _ if tag("footway") == Some("sidewalk") && tag("tunnel").is_none_or(|v| v == "no") => Sidewalk,
+        _ if at_grade(&tag)
+            && (tag("footway") == Some("sidewalk")
+                || (matches!(tag("highway"), Some("footway" | "path" | "cycleway"))
+                    && tag("footway") != Some("crossing")
+                    && tag("cycleway") != Some("crossing")
+                    && matches!(tag("surface").and_then(Surface::from_osm), Some(Surface::Asphalt | Surface::Concrete | Surface::Cobbles)))) =>
+        {
+            Sidewalk
+        }
         _ => return None,
     };
     let layer = match tag("layer") {
@@ -809,6 +822,7 @@ mod tests {
         assert!(query.contains(r#"way["highway"](around:15,"#));
         assert!(query.contains(r#"way["highway"](around:65,"#));
         assert!(query.contains("way.bikeWays[~"));
+        assert!(query.contains(r#"way.bikeWays["highway"~"^(footway|path)$"]["surface"~"#));
         assert!(query.contains(r#"rel(bw.bikeWays)["type"="route"]["route"="bicycle"];out body;"#));
         for tag in ["turn:lanes", "crossing:island", "tree_row", "street_lamp", "traffic_sign", "public_transport"] {
             assert!(query.contains(tag), "{tag}");
@@ -816,6 +830,33 @@ mod tests {
         assert!(parse_way_details(r#"{"elements":[],"remark":"runtime error: timeout"}"#).is_err());
         assert!(query.contains(r#"nw["ford"]["ford"!="no"](around:15,"#));
         assert!(query.contains(r#"way["barrier"~"^(hedge|hedge_bank|wall|fence)$"](around:120,"#));
+    }
+
+    #[test]
+    fn promenade_evidence_respects_surface_level_and_fence_kind() {
+        let tags = serde_json::json!([
+            {"highway":"footway","surface":"asphalt"},
+            {"highway":"cycleway","surface":"concrete"},
+            {"highway":"path","surface":"gravel"},
+            {"highway":"footway","surface":"paved","layer":"1"},
+            {"highway":"path","surface":"asphalt","tunnel":"yes"},
+            {"highway":"footway","surface":"paved","footway":"crossing"},
+            {"barrier":"fence","fence_type":"railing"},
+            {"barrier":"fence","fence_type":"wood"}
+        ]);
+        let items: Vec<_> = tags
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| {
+                serde_json::json!({
+                    "tags":t,"geometry":[{"lat":45.0,"lon":7.0},{"lat":45.001,"lon":7.0}]
+                })
+            })
+            .collect();
+        let data = parse_way_details(&serde_json::json!({"elements":items}).to_string()).unwrap();
+        use InfrastructureKind::*;
+        assert_eq!(data.infrastructure.iter().map(|e| e.kind).collect::<Vec<_>>(), [Sidewalk, Sidewalk, Railing]);
     }
 
     #[test]

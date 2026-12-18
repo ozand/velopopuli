@@ -234,6 +234,33 @@ fn corner(incoming: &[Point], outgoing: &[Point]) -> Option<Vec<Point>> {
     None
 }
 
+/// Reconstructed junction nodes are exact map corners. Round a short
+/// interval inside both mapped arms instead of pivoting about a node.
+/// The quadratic midpoint cuts at most a quarter of the tangent length
+/// from either arm, leaving room even on a narrow service road.
+fn round_turn(path: &[Point], trim: f64) -> Vec<Point> {
+    let mut out = vec![path[0]];
+    for w in path.windows(3) {
+        let (a, b, c) = (w[0], w[1], w[2]);
+        let (before, after) = (distance(a, b), distance(b, c));
+        let turn = ((b.0 - a.0) * (c.0 - b.0) + (b.1 - a.1) * (c.1 - b.1)) / (before * after);
+        if !(-0.5..0.97).contains(&turn) {
+            out.push(b);
+            continue;
+        }
+        let along = trim.min(before * 0.5).min(after * 0.5);
+        let incoming = ((a.0 - b.0) * along / before, (a.1 - b.1) * along / before);
+        let outgoing = ((c.0 - b.0) * along / after, (c.1 - b.1) * along / after);
+        for k in 0..=4 {
+            let t = k as f64 / 4.;
+            let (f, g) = ((1. - t) * (1. - t), t * t);
+            out.push((b.0 + f * incoming.0 + g * outgoing.0, b.1 + f * incoming.1 + g * outgoing.1));
+        }
+    }
+    out.push(*path.last().unwrap());
+    out
+}
+
 /// A crossing tile omits access and traffic direction. Only use street
 /// preference on a deck if its aligned approach supports that choice.
 fn bridge_entry(index: &HashMap<(i32, i32), Vec<Segment>>, roads: &[&super::Road], kind: RoadKind, a: Point, b: Point) -> Option<usize> {
@@ -621,7 +648,8 @@ pub fn match_road_with_preference(route: &Route, scenery: &Scenery, prefer_bicyc
             continue;
         }
         if let Some((j, path)) = turns.get(&i) {
-            supported_turns.extend(resample(path, REACH));
+            let path = round_turn(path, 5.);
+            supported_turns.extend(resample(&path, REACH));
             let length = path.windows(2).map(|w| distance(w[0], w[1])).sum::<f64>();
             let mut along = 0.0;
             for (k, &(x, z)) in path.iter().enumerate() {
@@ -638,10 +666,26 @@ pub fn match_road_with_preference(route: &Route, scenery: &Scenery, prefer_bicyc
         }
         let base = point(i);
         let (x, z) = candidate.map_or(base, |c| {
-            let blend = [1, 2]
-                .into_iter()
-                .find(|&offset| i.checked_sub(offset).is_some_and(|j| matched[j].is_none()) || matched.get(i + offset).is_some_and(Option::is_none))
-                .map_or(1.0, |offset| offset as f64 / 3.0);
+            // On a broad street a two-fix fade can pull the rider across
+            // several lanes before the visual offset has room to grow. Match
+            // its approach distance to the width of the incoming pavement.
+            let gap = (1..8).find(|&offset| i.checked_sub(offset).is_some_and(|j| matched[j].is_none()) || matched.get(i + offset).is_some_and(Option::is_none));
+            let blend = gap.map_or(1., |offset| {
+                let span = if motor(c.segment, &surface_roads) {
+                    let kind = surface_roads[c.segment.way].kind;
+                    let width = details.mapped_width(kind, c.segment.ends).unwrap_or_else(|| kind.width());
+                    (1.5 * width / route.step).ceil().clamp(3., 8.)
+                } else {
+                    3.
+                };
+                // Ease into a wide street without a heading step at the start of the blend.
+                let t = (offset as f64 / span).min(1.);
+                if span > 3. {
+                    t * t * (3. - 2. * t)
+                } else {
+                    t
+                }
+            });
             (base.0 + (c.foot.0 - base.0) * blend, base.1 + (c.foot.1 - base.1) * blend)
         });
         // Taper at transitions and keep the visual shift off adjacent ways.
@@ -1047,6 +1091,28 @@ mod tests {
         assert!(matched.iter().filter(|&&m| m).count() > route.n * 9 / 10);
         assert!((0..route.n).filter(|&i| (25.0..112.0).contains(&metre(i))).all(|i| level(i).abs() < 1.0));
         assert!((0..route.n).filter(|&i| level(i) > 22.0).all(|i| (metre(i) - 140.0).abs() < 1.0));
+    }
+
+    #[test]
+    fn rounded_connector_stays_on_its_arms_in_both_directions() {
+        for reverse in [false, true] {
+            let mut path = [(-20., 0.), (0., 0.), (0., 20.)];
+            if reverse {
+                path.reverse();
+            }
+            let arc = round_turn(&path, 5.);
+            assert_eq!(arc.first(), path.first());
+            assert_eq!(arc.last(), path.last());
+            assert!(arc.iter().all(|&(x, z)| x.abs().min(z.abs()) <= 1.25));
+            assert!(arc.iter().all(|&p| distance(p, (0., 0.)) > 1.));
+            for w in arc.windows(3) {
+                let (a, b, c) = (w[0], w[1], w[2]);
+                let dot = (b.0 - a.0) * (c.0 - b.0) + (b.1 - a.1) * (c.1 - b.1);
+                assert!(dot > 0.85 * distance(a, b) * distance(b, c));
+            }
+        }
+        let hairpin = [(-30., 0.), (0., 0.), (-30., 1.)];
+        assert_eq!(round_turn(&hairpin, 5.), hairpin);
     }
 
     #[test]
