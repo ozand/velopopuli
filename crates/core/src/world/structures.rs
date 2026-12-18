@@ -119,12 +119,19 @@ impl World {
         if let Some(venue) = &self.venue {
             venue.dress(self, &mut out.lit);
         } else {
+            self.paint_street_bands(&mut out.lit);
             self.paint_cycle_lanes(&mut out);
             self.paint_road_lanes(&mut out.lit);
             self.build_sidewalks(&mut out.lit);
             self.scene.quays.draw(&mut out.lit);
         }
         out
+    }
+
+    pub(super) fn road_paint_point(&self, i: usize, side: f64, height: f64) -> P3 {
+        // On bridges beside() already follows the adjusted deck.
+        let lift = if self.field.kinds()[i] == BRIDGE { 0.0 } else { self.rider_lift(i) };
+        self.beside(i, side * self.half_width(i), height + lift)
     }
 
     /// The fallback route texture has only one centre stripe. Use the same
@@ -141,10 +148,7 @@ impl World {
             {
                 continue;
             }
-            let point = |j, side| {
-                let lift = if self.field.kinds()[j] == BRIDGE { 0.0 } else { self.rider_lift(j) };
-                self.beside(j, side * self.half_width(j), 0.025 + lift)
-            };
+            let point = |j, side| self.road_paint_point(j, side, 0.025);
             let edges = [i, i + 1].map(|j| [point(j, -1.0), point(j, 1.0)]);
             paint_dividers(mesh, lanes, edges, i as f64 * self.route.step);
         }
@@ -161,9 +165,15 @@ impl World {
                 continue;
             }
             for side in 0..2 {
-                let (Some(a), Some(b)) = (section[0][side], section[1][side]) else { continue };
+                let (Some(mut a), Some(mut b)) = (section[0][side], section[1][side]) else { continue };
                 let sign = if side == 0 { 1.0 } else { -1.0 };
                 let point = |j, extra, kerb| self.beside(j, (self.pavement_half(j) + extra) * sign, kerb + 0.015 + self.rider_lift(j));
+                for (j, edge) in [(i, &mut a), (i + 1, &mut b)] {
+                    let p = point(j, 0., 0.);
+                    if let Some(h) = self.scene.paving.kerb_at((p[0], p[2]), self.route.step * 0.5 + 0.5) {
+                        edge.kerb = h;
+                    }
+                }
                 let a0 = point(i, 0.0, a.kerb);
                 let a1 = point(i, a.width, a.kerb);
                 let b0 = point(i + 1, 0.0, b.kerb);
@@ -194,6 +204,20 @@ impl World {
                     mesh.quad([a1, b1, bottom(b1, b.kerb), bottom(a1, a.kerb)], [nx, 0.0, nz], [kerb; 4]);
                 }
             }
+        }
+    }
+
+    /// Exposed GPX ribbons have no terrain road strip to carry the detail.
+    fn paint_street_bands(&self, mesh: &mut TriMesh) {
+        for (i, section) in self.scene.appearance.windows(2).enumerate() {
+            if self.road_follows_map(i) || self.timber(i) || self.field.kinds()[i] == TUNNEL || section[0] != section[1] {
+                continue;
+            }
+            section[0].bands(2. * self.half_width(i), self.left_traffic, |from, to, colour| {
+                let edge = |j, t| self.road_paint_point(j, 2. * t - 1., 0.012);
+                let band = [edge(i, from), edge(i, to), edge(i + 1, to), edge(i + 1, from)];
+                mesh.quad(band, [0., 1., 0.], [super::roads::street_colour(rgb(colour), section[0]); 4]);
+            });
         }
     }
 

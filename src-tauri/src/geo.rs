@@ -146,16 +146,14 @@ pub async fn waymarked_routes(http: &reqwest::Client, kind: Kind, bounds: [f64; 
     if (n - s).abs() > 0.6 || (e - w).abs() > 0.9 {
         return Err("Zoom in a little to search this area.".into());
     }
-    let text = crate::mapdata::overpass_first(http, &velopopuli_core::waymarked::area_query(kind, bounds), std::time::Duration::from_secs(30)).await?;
-    velopopuli_core::waymarked::parse_area(kind, &text)
+    crate::mapdata::overpass_first(http, &velopopuli_core::waymarked::area_query(kind, bounds), std::time::Duration::from_secs(30), |text| velopopuli_core::waymarked::parse_area(kind, text)).await
 }
 
 /// One waymarked route's ways, joined into one line. Road routes can run across a country, so
 /// only the part within `bounds` (the area searched) is fetched for those.
 pub async fn waymarked_route(http: &reqwest::Client, kind: Kind, id: u64, bounds: [f64; 4]) -> Result<velopopuli_core::waymarked::WaymarkedLine, String> {
     let clip = (kind == Kind::Road).then_some(bounds);
-    let text = crate::mapdata::overpass_first(http, &velopopuli_core::waymarked::route_query(id, clip), std::time::Duration::from_secs(45)).await?;
-    velopopuli_core::waymarked::parse_route(kind, &text)
+    crate::mapdata::overpass_first(http, &velopopuli_core::waymarked::route_query(id, clip), std::time::Duration::from_secs(45), |text| velopopuli_core::waymarked::parse_route(kind, text)).await
 }
 
 /// Famous climbs, each as waypoints from the foot to the summit.

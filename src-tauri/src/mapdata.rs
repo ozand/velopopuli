@@ -11,7 +11,6 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use futures::future::select_ok;
 use futures::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use velopopuli_core::gpx::Route;
@@ -20,9 +19,9 @@ use velopopuli_core::world::{corridor_tiles, overpass_query, parse_overpass, par
 use crate::now_ms;
 use crate::store::Store;
 
-/// Public Overpass servers. The first stretch of a route is asked of all of them at once and the
-/// first good answer wins; the rest of the route then goes to that server alone.
-const OVERPASS: [&str; 3] = ["https://overpass-api.de/api/interpreter", "https://overpass.openstreetmap.fr/api/interpreter", "https://overpass.private.coffee/api/interpreter"];
+mod overpass;
+pub use overpass::{clear_shared, overpass_first};
+
 const VECTOR_TILES: &str = "https://vector.openstreetmap.org/shortbread_v1";
 /// Buildings are fetched this far to either side of the road.
 const RADIUS_M: f64 = 350.0;
@@ -39,7 +38,6 @@ const SURFACE_SPACING_M: f64 = 25.0;
 /// Long routes are asked for in stretches, keeping each request small enough for a public server.
 const STRETCH_M: f64 = 20_000.0;
 /// How long a ride start may wait on each source before giving up on it.
-const OVERPASS_FIRST_ANSWER: Duration = Duration::from_secs(12);
 const OVERPASS_BUDGET: Duration = Duration::from_secs(45);
 const TILE_BUDGET: Duration = Duration::from_secs(40);
 const MAX_TILES: usize = 500;
@@ -232,24 +230,6 @@ pub struct MapData {
     pub coverage: MapCoverage,
 }
 
-async fn overpass_text(http: &reqwest::Client, endpoint: &'static str, query: &str) -> Result<(String, &'static str), String> {
-    let res = http.post(endpoint).form(&[("data", query)]).send().await.map_err(|e| e.to_string())?;
-    if !res.status().is_success() {
-        return Err(format!("{endpoint} answered {}", res.status()));
-    }
-    Ok((res.text().await.map_err(|e| e.to_string())?, endpoint))
-}
-
-/// Asks every Overpass server at once and returns the first good answer, within `wait`.
-pub async fn overpass_first(http: &reqwest::Client, query: &str, wait: Duration) -> Result<String, String> {
-    let race = select_ok(OVERPASS.map(|endpoint| Box::pin(overpass_text(http, endpoint, query))));
-    let ((text, _), _) = tokio::time::timeout(wait, race)
-        .await
-        .map_err(|_| "No OpenStreetMap server answered in time; try again in a minute.".to_string())?
-        .map_err(|e| format!("The OpenStreetMap servers are busy ({e}); try again in a minute."))?;
-    Ok(text)
-}
-
 struct StretchBatch<T> {
     found: Vec<T>,
     pending: Vec<usize>,
@@ -267,26 +247,62 @@ impl<T> StretchBatch<T> {
         self.found.push(data);
         self.pending.remove(0);
     }
+
+    // Only subdivide on a later load. Preserve the 20 km coverage unit and
+    // avoid immediately resubmitting work after a throttle or timeout.
+    fn pieces(&self, n: usize, step: usize) -> impl Iterator<Item = (usize, usize)> {
+        let start = self.pending[0];
+        let end = (start + step).min(n);
+        let size = if self.started_from_scratch { step } else { step.div_ceil(4) };
+        (start..end).step_by(size).map(move |a| (a, (a + size).min(end)))
+    }
 }
 
-async fn fetch_stretches<T>(http: &reqwest::Client, n: usize, step: usize, pending: &[usize], query: impl Fn(usize, usize) -> String, parse: fn(&str) -> Result<T, String>) -> StretchBatch<T> {
+async fn fetch_stretches<T>(
+    http: &reqwest::Client,
+    store: &Store,
+    n: usize,
+    step: usize,
+    pending: &[usize],
+    query: impl Fn(usize, usize) -> String,
+    parse: fn(&str) -> Result<T, String>,
+) -> StretchBatch<T> {
     let mut batch = StretchBatch::new(n, step, pending);
     if std::env::var_os("VP_SKIP_OVERPASS").is_some() || batch.pending.is_empty() {
         return batch;
     }
-    let request = |endpoint, text: String| async move {
-        let (body, server) = overpass_text(http, endpoint, &text).await?;
-        Ok::<_, String>((parse(&body)?, server))
-    };
-    let first = query(batch.pending[0], (batch.pending[0] + step).min(n));
-    let race = select_ok(OVERPASS.map(|endpoint| Box::pin(request(endpoint, first.clone()))));
+    let mut providers = overpass::Providers::configured();
+    // Try all shared hits first, even if a missing stretch would stall the network.
+    let mut missing = Vec::new();
+    for &from in &batch.pending {
+        let text = query(from, (from + step).min(n));
+        if let Some(data) = overpass::cached(store, &text, parse) {
+            batch.found.push(data);
+        } else {
+            missing.push(from);
+        }
+    }
+    batch.pending = missing;
     // Keep progress outside the timed future so cancellation cannot discard good replies.
     let requests = async {
-        let Ok(Ok(((data, server), _))) = tokio::time::timeout(OVERPASS_FIRST_ANSWER, race).await else { return };
-        batch.accept(data);
         while let Some(&from) = batch.pending.first() {
-            let Ok((data, _)) = request(server, query(from, (from + step).min(n))).await else { break };
-            batch.accept(data);
+            let end = (from + step).min(n);
+            for (a, b) in batch.pieces(n, step) {
+                let text = query(a, b);
+                let cached = if (a, b) == (from, end) { None } else { overpass::cached(store, &text, parse) };
+                let data = if let Some(hit) = cached {
+                    hit
+                } else {
+                    let Ok((data, body)) = providers.request(http, &text, parse).await else { return };
+                    overpass::remember(store, text, body);
+                    data
+                };
+                if b == end {
+                    batch.accept(data);
+                } else {
+                    batch.found.push(data);
+                }
+            }
         }
     };
     let _ = tokio::time::timeout(OVERPASS_BUDGET, requests).await;
@@ -340,7 +356,16 @@ fn road_tags_stale(cached: &CachedScenery, now: u64) -> bool {
 }
 
 fn scenery_with_cached_details(old: Scenery) -> Scenery {
-    Scenery { objects: old.objects, ways: old.ways, boundaries: old.boundaries, infrastructure: old.infrastructure, mapped_fords: old.mapped_fords, way_tags: old.way_tags, ..Scenery::default() }
+    Scenery {
+        paving: old.paving,
+        objects: old.objects,
+        ways: old.ways,
+        boundaries: old.boundaries,
+        infrastructure: old.infrastructure,
+        mapped_fords: old.mapped_fords,
+        way_tags: old.way_tags,
+        ..Scenery::default()
+    }
 }
 
 impl CachedScenery {
@@ -361,6 +386,7 @@ impl CachedScenery {
             merged.roads.extend(part.roads);
             merged.boundaries.extend(part.boundaries);
             merged.infrastructure.extend(part.infrastructure);
+            merged.paving.extend(part.paving);
             merged.fords.extend(part.fords);
             merged.objects.extend(part.objects);
         }
@@ -368,6 +394,7 @@ impl CachedScenery {
             merged.roads.append(&mut s.ways);
             merged.boundaries.append(&mut s.boundaries);
             merged.infrastructure.append(&mut s.infrastructure);
+            merged.paving.append(&mut s.paving);
             merged.fords.append(&mut s.mapped_fords);
             merged.objects.append(&mut s.objects);
         }
@@ -389,6 +416,9 @@ impl CachedScenery {
         s.ways = merged.roads;
         s.boundaries = merged.boundaries;
         s.infrastructure = merged.infrastructure;
+        let mut paving = HashSet::new();
+        merged.paving.retain(|p| paving.insert(p.key()));
+        s.paving = merged.paving;
         s.mapped_fords = merged.fords;
         s.objects = merged.objects;
     }
@@ -410,11 +440,11 @@ pub async fn load(http: &reqwest::Client, store: &Store, route_id: &str, route: 
     let building_pending = cached.as_ref().map_or(&[][..], |c| c.pending.as_slice());
     let way_pending = cached_scenery.as_ref().filter(|c| c.surfaces_tried_version == WAY_TAGS).map_or(&[][..], |c| c.surfaces_pending.as_slice());
 
-    // The sources are different servers; ask them all at once.
+    // Buildings, vector tiles and road detail are independent requests. Each query uses one provider at a time.
     let (overpass, tiles, surfaces) = tokio::join!(
         async {
             if need_buildings {
-                Some(fetch_stretches(http, route.n, step, building_pending, |a, b| overpass_query(route, a, b, RADIUS_M, SPACING_M), parse_overpass).await)
+                Some(fetch_stretches(http, store, route.n, step, building_pending, |a, b| overpass_query(route, a, b, RADIUS_M, SPACING_M), parse_overpass).await)
             } else {
                 None
             }
@@ -428,7 +458,7 @@ pub async fn load(http: &reqwest::Client, store: &Store, route_id: &str, route: 
         },
         async {
             if need_surfaces {
-                Some(fetch_stretches(http, route.n, step, way_pending, |a, b| way_query(route, a, b, SURFACE_RADIUS_M, SURFACE_SPACING_M), parse_way_details).await)
+                Some(fetch_stretches(http, store, route.n, step, way_pending, |a, b| way_query(route, a, b, SURFACE_RADIUS_M, SURFACE_SPACING_M), parse_way_details).await)
             } else {
                 None
             }
@@ -522,6 +552,15 @@ pub async fn load(http: &reqwest::Client, store: &Store, route_id: &str, route: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delayed_retries_split_only_the_pending_stretch_and_clip_the_tail() {
+        let mut batch = StretchBatch::new(37, 20, &[]);
+        assert_eq!(batch.pieces(37, 20).collect::<Vec<_>>(), [(0, 20)]);
+        batch.accept(1);
+        let retry = StretchBatch::<u8>::new(37, 20, &batch.pending);
+        assert_eq!(retry.pieces(37, 20).collect::<Vec<_>>(), [(20, 25), (25, 30), (30, 35), (35, 37)]);
+    }
 
     fn house(id: u64, lon: f64, height: f32, levels: Option<u16>, measured: bool) -> Footprint {
         Footprint { id, height, levels, measured, ring: vec![[45., lon], [45.0002, lon], [45.0002, lon + 0.00015], [45., lon + 0.00015], [45., lon]], ..Default::default() }

@@ -15,6 +15,7 @@ mod mesh;
 mod mvt;
 mod objects;
 mod pavement;
+mod paving;
 mod placement;
 mod profiles;
 mod quays;
@@ -22,6 +23,7 @@ mod riverfront;
 mod road_match;
 mod roads;
 mod scenery;
+mod stairs;
 mod structures;
 mod surface;
 mod trees;
@@ -41,12 +43,15 @@ pub use landmarks::{landmarks, Landmark};
 pub use mesh::TriMesh;
 pub use mvt::{corridor_tiles, parse_building_tile, parse_tile, route_corridor, Label, MapTile, MAP_ZOOM};
 pub use objects::StreetObject;
+pub use paving::Paving;
 pub use road_match::{match_road, match_road_with_preference};
 pub use scenery::{route_structures, Area, AreaKind, Crossing, Deck, Overbridge, Road, RoadKind, Scene, Scenery, SceneryCounts, Waterway, WaterwayKind};
+pub use stairs::Steps;
 pub use structures::Structures;
 pub use surface::{
     highway_marked, highway_width, hiking_grade, is_trail, mtb_grade, parse_way_details, parse_ways, runs as surface_runs, smooth_widths, tagged_width, way_query, BicycleAccess, CyclingDetail,
-    Infrastructure, InfrastructureKind, MappedWay, Sidewalk, StreetDetail, Surface, Trail, WayDetails, FORD, PLAIN_ASPHALT, SINGLETRACK, SINGLETRACK_WIDTH, TIMBER, TRACK, UNMARKED, WAY_TAGS,
+    Infrastructure, InfrastructureKind, MappedWay, Sidewalk, StreetDetail, Surface, Trail, WayDetails, WayNetwork, FORD, PLAIN_ASPHALT, SINGLETRACK, SINGLETRACK_WIDTH, TIMBER, TRACK, UNMARKED,
+    WAY_TAGS,
 };
 pub use trees::{sprite_frame, tree_model, Climate as TreeClimate, BIRCH, BROADLEAF, BUSH, COLUMN, KINDS as TREE_KINDS, PINE, SPRITES_FROM, SPRITE_SPREAD, SPRUCE, TREE_FLOATS};
 pub use venue::Venue;
@@ -822,7 +827,7 @@ impl World {
             Some(kerb)
         };
         let profile = |s: &scenery::RoadStrip, p| self.road_top(s, p);
-        let covered_edge = |s: &scenery::RoadStrip, p| self.covered_road_edge(s, p) || (s.kind.is_path() && scene.quays.covers_verge(p));
+        let covered_edge = |s: &scenery::RoadStrip, p| scene.paving.contains(p) || self.covered_road_edge(s, p) || (s.kind.is_path() && scene.quays.covers_verge(p));
         let ground = roads::Ground {
             x0,
             z0,
@@ -848,6 +853,8 @@ impl World {
             covered_edge: &covered_edge,
         };
         let mut laid = TriMesh::default();
+        scene.stairs.draw((cx, cz), &ground, &mut mesh.buildings);
+        scene.paving.draw(self, (cx, cz), &ground, &mut laid, &mut mesh.buildings);
         ground.lay_network(&mut laid, scene.roads_in(cx, cz), &scene.marked_crossings, &scene.road_marks);
         // The narrow soil band is solid ground. Keep it in the depth-writing
         // geometry so it cannot paint over crossings or adjacent road markings.
@@ -863,7 +870,7 @@ impl World {
             let (fx, fz) = ((tx - x0) / cell + m as f64, (tz - z0) / cell + m as f64);
             let k = (fz as usize).min(pad - 2) * pad + (fx as usize).min(pad - 2);
             let corners = [k, k + 1, k + pad, k + pad + 1];
-            if corners.iter().any(|&c| wet[c]) || streams.iter().any(|s| scenery::to_segment((tx, tz), s.a, s.b) < s.half + 1.5) {
+            if scene.paving.contains((tx, tz)) || corners.iter().any(|&c| wet[c]) || streams.iter().any(|s| scenery::to_segment((tx, tz), s.a, s.b) < s.half + 1.5) {
                 return None;
             }
             // Mapped positions were checked against precise road edges during indexing.

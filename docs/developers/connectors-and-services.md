@@ -100,6 +100,14 @@ There's no clock sync or prediction: a rider is drawn where they last said they 
 
 The page shows the map with [Leaflet](https://leafletjs.com) and OpenStreetMap's tiles.
 
+## Overpass providers and shared stretches
+
+The desktop app asks [Private.coffee](https://overpass.private.coffee/) first and [VK Maps](https://maps.vk.com/osm/tools/overpass/) second. See the [provider directory and usage guidance](https://wiki.openstreetmap.org/wiki/Overpass_API#Public_Overpass_API_instances). A provider receives the sampled route corridor or the waymarked search area. Separate building and road queries can run concurrently. Each query tries providers in order, at most once per provider. After a successful reply that provider gets the next stretch first. Each provider before the last gets up to 12 seconds. The final provider can use the remaining time in the 45-second map layer budget. Completed stretches survive timeouts. On a subsequent retry each pending 20 km stretch is requested in pieces of at most 5 km. All pieces must succeed before that stretch counts as complete.
+
+Set `VP_OVERPASS_ENDPOINTS` to a comma-separated list of complete HTTPS interpreter URLs to replace the defaults. For example, `VP_OVERPASS_ENDPOINTS=https://example.org/api/interpreter` selects only that server. HTTP is accepted only on loopback. An empty or invalid list disables public fallback. Set `VP_SKIP_OVERPASS` to skip ride detail queries during testing. The app observes `Retry-After` on HTTP 429, 503 and 504 in the running process, with a one-minute pause when it is absent.
+
+The route-specific cache remains primary. A shared cache in the data directory (`overpass-0.json` through `overpass-31.json`) allows different rides to reuse fully parsed responses to identical stretch queries for seven days. It stores the sampled query coordinates and response locally. Each slot accepts up to 8 MiB of query and response text before JSON encoding. The app checks both query text and data versions and parses the reply again. Partial overlaps and error replies cannot satisfy an entire query. Deleting a saved route clears all shared slots, since their coordinates can belong to multiple rides. Deleting these shared files while the app is closed clears this extra cache.
+
 ## Live weather
 
 `weather_now` asks [Open-Meteo](https://open-meteo.com) (no key) for the current WMO weather code at the route's centre. The page turns it into clear, cloudy, fog, rain or snow (see [Drawing](drawing.md#light-and-weather)). If it can't be had, the ride is a clear day.

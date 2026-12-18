@@ -21,3 +21,4 @@
 | [ADR-017](ADR-017-osm-detail.md) Retain typed OSM detail and track route coverage separately | Accepted |
 | [ADR-018](ADR-018-ground-and-facades.md) Share local ground grades and retain facade material identity | Accepted |
 | [ADR-019](ADR-019-ride-continuity.md) Preserve GPX source and derive the visible ride and water surfaces | Accepted |
+| [ADR-020](ADR-020-osm-network.md) Keep surveyed road identity and reuse complete map responses | Accepted |

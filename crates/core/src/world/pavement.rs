@@ -815,6 +815,7 @@ mod tests {
                 assert!((top(i) - top(i - 1)).abs() < 0.05);
                 assert!((road.positions[(i * ROAD_SECTION + 2) * 3 + 1] as f64 - top(i)).abs() < 0.001);
             }
+            assert!((world.road_paint_point(mid, 0.5, 0.012)[1] - top(mid) - 0.012).abs() < 0.001);
             assert!(world.field.height(route.x[mid], route.z[mid]).0 < top(mid) - 4.0);
             assert!(route.ele.iter().all(|&y| y == height));
         }

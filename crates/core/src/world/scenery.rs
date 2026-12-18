@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use super::height::{BRIDGE, OPEN, TUNNEL};
 use super::mvt::{MapTile, MAP_ZOOM};
+use super::surface::StreetAppearance;
 use super::{CELLS, CHUNK};
 use crate::gpx::Route;
 
@@ -174,6 +175,8 @@ pub struct Scenery {
     pub ways: Vec<super::surface::MappedWay>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub infrastructure: Vec<super::Infrastructure>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paving: Vec<super::Paving>,
     /// Hedges, walls and fences mapped near the route (from the Overpass API, with the road tags).
     #[serde(default)]
     pub boundaries: Vec<super::fields::MappedBoundary>,
@@ -282,6 +285,7 @@ pub(super) struct RoadStrip {
     pub oneway: bool,
     /// Number of lanes used to draw interior separators.
     pub lanes: Option<u8>,
+    pub appearance: StreetAppearance,
     /// Connected ground road and segment used for the longitudinal profile.
     pub profile_segment: Option<(usize, usize)>,
     /// The white that shows along each edge of a main road. A main road is drawn twice: first
@@ -376,6 +380,8 @@ pub struct SceneryCounts {
 /// Scenery placed in a route's local frame.
 #[derive(Default)]
 pub struct Scene {
+    pub(super) stairs: super::stairs::Stairs,
+    pub(super) paving: super::paving::PavingMap,
     pub(super) objects: super::objects::Objects,
     pub(super) quays: super::quays::Quays,
     road_ride: bool,
@@ -407,6 +413,7 @@ pub struct Scene {
     pub marked: Vec<bool>,
     /// Reserved lane widths on the left and right in the direction of the ride.
     pub(super) cycle_lanes: Vec<[Option<f64>; 2]>,
+    pub(super) appearance: Vec<super::surface::StreetAppearance>,
     pub(super) paint_lanes: Vec<Option<u8>>,
     pub(super) sidewalks: Vec<[Option<super::Sidewalk>; 2]>,
     pub(super) rider_offsets: Vec<f64>,
@@ -749,16 +756,19 @@ struct CarriagewayDetail {
     lanes: Option<u8>,
 }
 
-struct TaggedRoadPiece {
+struct TaggedRoadPiece<T> {
     edge: [(f64, f64); 2],
     kind: RoadKind,
-    detail: CarriagewayDetail,
+    detail: T,
 }
+
+type DetailIndex<T> = HashMap<(i32, i32), Vec<TaggedRoadPiece<T>>>;
 
 #[derive(Default)]
 pub(super) struct NearbyRoadDetails {
-    tags: HashMap<(i32, i32), Vec<TaggedRoadPiece>>,
-    centres: HashMap<(i32, i32), Vec<TaggedRoadPiece>>,
+    tags: DetailIndex<CarriagewayDetail>,
+    appearance: DetailIndex<StreetAppearance>,
+    centres: DetailIndex<()>,
     directions: HashMap<(i32, i32), Vec<[(f64, f64); 2]>>,
 }
 
@@ -775,7 +785,9 @@ impl NearbyRoadDetails {
         for way in ways {
             let lanes = way.street.and_then(|street| street.adjacent_lanes);
             let Some(kind) = super::mvt::road_kind(&way.highway, false, false) else { continue };
-            if (kind.is_path() && kind != RoadKind::Footway) || kind.is_rail() || (way.width.is_none() && lanes.is_none()) {
+            let appearance = way.street.map(|s| s.appearance).unwrap_or_default();
+            let dimensioned = (!kind.is_path() || kind == RoadKind::Footway || appearance.split_width().is_some()) && (way.width.is_some() || lanes.is_some());
+            if kind.is_rail() || (!dimensioned && appearance == StreetAppearance::default()) {
                 continue;
             }
             let line: Vec<_> = way.line.iter().map(|p| route.to_local(p[0], p[1])).collect();
@@ -786,17 +798,24 @@ impl NearbyRoadDetails {
                     continue;
                 }
                 let detail = CarriagewayDetail { width: way.width, lanes, link: way.highway.ends_with("_link") };
-                details.tags.entry(Self::cell(a, b)).or_default().push(TaggedRoadPiece { edge: [a, b], kind, detail });
+                // Keep lighting and materials independent of geometry. A lit-only
+                // way must not change resampling, precedence or road widths.
+                if dimensioned {
+                    details.tags.entry(Self::cell(a, b)).or_default().push(TaggedRoadPiece { edge: [a, b], kind, detail });
+                }
+                if appearance != StreetAppearance::default() {
+                    details.appearance.entry(Self::cell(a, b)).or_default().push(TaggedRoadPiece { edge: [a, b], kind, detail: appearance });
+                }
             }
         }
-        if !details.tags.is_empty() {
-            for road in roads.iter().filter(|road| road.kind == RoadKind::Footway || (!road.kind.is_path() && !road.kind.is_rail())) {
+        if !details.tags.is_empty() || !details.appearance.is_empty() {
+            for road in roads.iter().filter(|road| !road.kind.is_rail()) {
                 let line: Vec<_> = road.line.iter().map(|p| route.to_local(p[0], p[1])).collect();
                 for piece in resample(&line, 12.0).windows(2) {
                     let [a, b] = [piece[0], piece[1]];
                     let (x, z) = Self::cell(a, b);
-                    if (x - 1..=x + 1).any(|x| (z - 1..=z + 1).any(|z| details.tags.contains_key(&(x, z)))) {
-                        details.centres.entry((x, z)).or_default().push(TaggedRoadPiece { edge: [a, b], kind: road.kind, detail: CarriagewayDetail::default() });
+                    if (x - 1..=x + 1).any(|x| (z - 1..=z + 1).any(|z| details.tags.contains_key(&(x, z)) || details.appearance.contains_key(&(x, z)))) {
+                        details.centres.entry((x, z)).or_default().push(TaggedRoadPiece { edge: [a, b], kind: road.kind, detail: () });
                     }
                 }
             }
@@ -867,28 +886,44 @@ impl NearbyRoadDetails {
     }
 
     fn find(&self, kind: RoadKind, a: (f64, f64), b: (f64, f64)) -> Option<CarriagewayDetail> {
+        self.match_piece(&self.tags, kind, a, b).map(|p| p.detail)
+    }
+
+    fn appearance(&self, kind: RoadKind, a: (f64, f64), b: (f64, f64)) -> StreetAppearance {
+        let Some(p) = self.match_piece(&self.appearance, kind, a, b) else { return StreetAppearance::default() };
+        let [u, v] = p.edge;
+        if (v.0 - u.0) * (b.0 - a.0) + (v.1 - u.1) * (b.1 - a.1) < 0. {
+            p.detail.reversed()
+        } else {
+            p.detail
+        }
+    }
+
+    fn match_piece<'a, T: PartialEq>(&self, index: &'a DetailIndex<T>, kind: RoadKind, a: (f64, f64), b: (f64, f64)) -> Option<&'a TaggedRoadPiece<T>> {
+        if index.is_empty() {
+            return None;
+        }
         let (cx, cz) = Self::cell(a, b);
         let mid = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
         let (dx, dz) = (b.0 - a.0, b.1 - a.1);
-        fn around(index: &HashMap<(i32, i32), Vec<TaggedRoadPiece>>, x: i32, z: i32) -> impl Iterator<Item = &TaggedRoadPiece> {
+        fn around<T>(index: &DetailIndex<T>, x: i32, z: i32) -> impl Iterator<Item = &TaggedRoadPiece<T>> {
             (x - 1..=x + 1).flat_map(move |x| (z - 1..=z + 1).flat_map(move |z| index.get(&(x, z)).into_iter().flatten()))
         }
-        let eligible = |piece: &TaggedRoadPiece| {
-            let [u, v] = piece.edge;
+        let eligible = |other: RoadKind, [u, v]: [(f64, f64); 2]| {
             let (ax, az) = (v.0 - u.0, v.1 - u.1);
             let span = ax.hypot(az);
-            piece.kind == kind && span > 0.01 && (dx * ax + dz * az).abs() >= 0.95 * dx.hypot(dz) * span
+            other == kind && span > 0.01 && (dx * ax + dz * az).abs() >= 0.95 * dx.hypot(dz) * span
         };
-        let distance_to = |piece: &TaggedRoadPiece| to_segment(mid, piece.edge[0], piece.edge[1]);
-        let candidates = || around(&self.tags, cx, cz).filter(|piece| eligible(piece) && distance_to(piece) <= Self::REACH);
+        let distance_to = |piece: &TaggedRoadPiece<T>| to_segment(mid, piece.edge[0], piece.edge[1]);
+        let candidates = || around(index, cx, cz).filter(|piece| eligible(piece.kind, piece.edge) && distance_to(piece) <= Self::REACH);
         let nearest = candidates().min_by(|a, b| distance_to(a).total_cmp(&distance_to(b)))?;
         let distance = distance_to(nearest);
         let point = nearest_on_segment(mid, nearest.edge[0], nearest.edge[1]);
         let (x, z) = Self::cell(point, point);
         // An untagged parallel carriageway must not borrow a tag closer to another tile centreline.
-        let transferred = around(&self.centres, x, z).any(|piece| eligible(piece) && to_segment(point, piece.edge[0], piece.edge[1]) + 0.6 < to_segment(point, a, b));
+        let transferred = around(&self.centres, x, z).any(|piece| eligible(piece.kind, piece.edge) && to_segment(point, piece.edge[0], piece.edge[1]) + 0.6 < to_segment(point, a, b));
         let ambiguous = candidates().any(|other| other.detail != nearest.detail && distance_to(other) < distance + 0.6);
-        (!transferred && !ambiguous).then_some(nearest.detail)
+        (!transferred && !ambiguous).then_some(nearest)
     }
 }
 
@@ -1067,6 +1102,7 @@ struct RouteRoad {
     widths: Vec<f64>,
     marked: Vec<bool>,
     cycle_lanes: Vec<[Option<f64>; 2]>,
+    appearance: Vec<super::surface::StreetAppearance>,
     sidewalks: Vec<[Option<super::Sidewalk>; 2]>,
     placement_lanes: Vec<Option<u8>>,
     paint_lanes: Vec<Option<u8>>,
@@ -1108,6 +1144,7 @@ fn route_road(route: &Route, beside: &Beside, kinds: &[Option<RoadKind>], mapped
     let mut trails: Vec<Option<Trail>> = kinds.iter().map(|k| matches!(k, Some(RoadKind::Path)).then(Trail::default)).collect();
     // Mapped tags, on the stretches of road that run along the route (not ones crossing it).
     let mut cycle_lanes = vec![[None; 2]; route.n];
+    let mut appearance = vec![super::surface::StreetAppearance::default(); route.n];
     let mut sidewalks = vec![[None; 2]; route.n];
     let mut placement_lanes = vec![None; route.n];
     let mut paint_lanes = vec![None; route.n];
@@ -1173,6 +1210,7 @@ fn route_road(route: &Route, beside: &Beside, kinds: &[Option<RoadKind>], mapped
                 trails[i] = trail;
                 link[i] = way.highway.ends_with("_link");
                 path_width[i] = trail.is_some() || matches!(way.highway.as_str(), "cycleway" | "footway" | "path" | "bridleway" | "track" | "steps");
+                appearance[i] = way.street.filter(|_| road_ride).map(|s| s.appearance).unwrap_or_default();
                 let mut lanes = way.cycle_lanes.unwrap_or([None; 2]);
                 // A GPS line already riding near the edge must not receive another lane shift.
                 let centred = d <= (widths[i] * 0.18).min(1.2);
@@ -1186,6 +1224,7 @@ fn route_road(route: &Route, beside: &Beside, kinds: &[Option<RoadKind>], mapped
                 if (route.x[b] - route.x[a]) * (w[1].0 - w[0].0) + (route.z[b] - route.z[a]) * (w[1].1 - w[0].1) < 0.0 {
                     lanes.swap(0, 1);
                     walks.swap(0, 1);
+                    appearance[i] = appearance[i].reversed();
                 }
                 cycle_lanes[i] = lanes;
                 sidewalks[i] = walks;
@@ -1253,7 +1292,7 @@ fn route_road(route: &Route, beside: &Beside, kinds: &[Option<RoadKind>], mapped
             *marked = value;
         }
     }
-    RouteRoad { surfaces, widths, marked, cycle_lanes, sidewalks, placement_lanes, paint_lanes, trails }
+    RouteRoad { surfaces, widths, marked, cycle_lanes, appearance, sidewalks, placement_lanes, paint_lanes, trails }
 }
 
 impl Scene {
@@ -1266,6 +1305,7 @@ impl Scene {
         let mut scene = Scene { road_ride, tiles: scenery.tiles.iter().map(|t| (t[0], t[1])).collect(), ..Default::default() };
 
         if road_ride {
+            scene.stairs = super::stairs::Stairs::new(route, &scenery.ways);
             scene.road_marks = super::roads::RoadMarks::new(route, scenery);
             scene.marked_crossings = scenery.ways.iter().filter(|way| way.street.is_some_and(|s| s.marked_crossing)).map(|way| local(&way.line)).collect();
         }
@@ -1435,6 +1475,7 @@ impl Scene {
         scene.sidewalks = road.sidewalks;
         (scene.surfaces, scene.widths, scene.marked, scene.trails) = (road.surfaces, road.widths, road.marked, road.trails);
         scene.cycle_lanes = road.cycle_lanes;
+        scene.appearance = road.appearance;
         scene.banks = super::berms::banks(route, &scene.trails, &scene.widths, &scene.kinds);
         let streams: Vec<Vec<(f64, f64)>> = scenery.waterways.iter().filter(|w| w.kind == WaterwayKind::Stream).map(|w| local(&w.line)).collect();
         let mapped_fords: Vec<_> = scenery.mapped_fords.iter().filter_map(|p| beside.nearest(route.to_local(p[0], p[1]), SAME_PATH_M)).collect();
@@ -1529,6 +1570,9 @@ impl Scene {
             }
         }
         scene.counts.boundaries = scenery.boundaries.len();
+        if road_ride {
+            scene.paving = super::paving::PavingMap::new(route, &scene, &scenery.paving);
+        }
         scene.objects = super::objects::Objects::prepare(&scene, route, &scenery.objects);
         scene
     }
@@ -1819,6 +1863,7 @@ impl Scene {
             let (na, nb) = (side(i), side(i + 1));
             let [ha, hb] = [(half_at(i.saturating_sub(1)) + half_at(i)) / 2.0, (half_at(i) + half_at((i + 1).min(n - 2))) / 2.0];
             let lanes = details[i].lanes;
+            let appearance = nearby.appearance(kind, a, b);
             let edged = kind.marked() && lanes != Some(1);
             // Fixed width rails, or a full-width pavement with optional narrow edge casing.
             let mut ribbons = vec![(0.0, [ha, hb], false, edged)];
@@ -1846,6 +1891,7 @@ impl Scene {
                         casing,
                         cap: false,
                         lanes,
+                        appearance,
                         profile_segment: profile_line.map(|line| (line, i)),
                     },
                 );
@@ -1873,6 +1919,7 @@ impl Scene {
             casing,
             cap: true,
             lanes: None,
+            appearance: StreetAppearance::default(),
             profile_segment: None,
         };
         if edged {

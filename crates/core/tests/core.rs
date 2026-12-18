@@ -1563,6 +1563,8 @@ mod scenery {
                 // to one side), a gravel road across it at 900 m, a short patch of concrete at 1500 m,
                 // and a main road 9 m wide from 2000 to 2400 m.
                 MappedWay {
+                    network: Default::default(),
+                    steps: None,
                     highway: "residential".into(),
                     surface: Some(Surface::Cobbles),
                     width: None,
@@ -1576,6 +1578,8 @@ mod scenery {
                     line: geo(&route, &[(1.0, 0.0), (1.0, 300.0)]),
                 },
                 MappedWay {
+                    network: Default::default(),
+                    steps: None,
                     highway: "unclassified".into(),
                     surface: Some(Surface::Gravel),
                     width: None,
@@ -1589,6 +1593,8 @@ mod scenery {
                     line: geo(&route, &[(-300.0, 900.0), (300.0, 900.0)]),
                 },
                 MappedWay {
+                    network: Default::default(),
+                    steps: None,
                     highway: "service".into(),
                     surface: Some(Surface::Concrete),
                     width: None,
@@ -1602,6 +1608,8 @@ mod scenery {
                     line: geo(&route, &[(0.0, 1500.0), (0.0, 1510.0)]),
                 },
                 MappedWay {
+                    network: Default::default(),
+                    steps: None,
                     highway: "primary".into(),
                     surface: None,
                     width: Some(9.0),
@@ -1616,6 +1624,7 @@ mod scenery {
                 },
             ],
             boundaries: Vec::new(),
+            paving: Vec::new(),
             mapped_fords: Vec::new(),
             way_tags: WAY_TAGS,
         };
@@ -1709,6 +1718,8 @@ mod scenery {
         // as many trails are), then a paved shared path from 2000 m.
         let route = Arc::new(build_route("trail", &straight(3000.0, |_| Some(100.0))).unwrap());
         let way = |highway: &str, surface: Option<Surface>, mtb: Option<u8>, from: f64, to: f64| MappedWay {
+            network: Default::default(),
+            steps: None,
             highway: highway.into(),
             surface,
             width: None,
@@ -1749,6 +1760,8 @@ mod scenery {
         // A walking trail's hiking grade stands in for a mountain-bike one, marked as estimated.
         let mut hike = scenery.clone();
         hike.ways[0] = MappedWay {
+            network: Default::default(),
+            steps: None,
             highway: "footway".into(),
             surface: Some(Surface::Dirt),
             width: None,
@@ -1782,7 +1795,21 @@ mod scenery {
         let route = Arc::new(build_route("berm", &raw).unwrap());
         let trail = |mtb: Option<u8>, hiking: Option<u8>| Scenery {
             tiles: corridor_tiles(&route, 500.0).into_iter().map(|(x, y)| [x, y]).collect(),
-            ways: vec![MappedWay { osm_id: None, cycling: None, highway: "path".into(), surface: None, width: None, mtb, hiking, bicycle: None, cycle_lanes: None, street: None, line: pts.clone() }],
+            ways: vec![MappedWay {
+                network: Default::default(),
+                steps: None,
+                osm_id: None,
+                cycling: None,
+                highway: "path".into(),
+                surface: None,
+                width: None,
+                mtb,
+                hiking,
+                bicycle: None,
+                cycle_lanes: None,
+                street: None,
+                line: pts.clone(),
+            }],
             way_tags: WAY_TAGS,
             ..Default::default()
         };
@@ -1829,6 +1856,8 @@ mod scenery {
             roads: vec![Road { kind: RoadKind::Minor, oneway: false, bicycle: None, line: geo(&route, &[(2.0, 0.0), (2.0, 3000.0)]) }],
             ways: if trail {
                 vec![MappedWay {
+                    network: Default::default(),
+                    steps: None,
                     highway: "path".into(),
                     surface: None,
                     width: None,
@@ -1894,6 +1923,8 @@ mod scenery {
             roads: vec![Road { kind: RoadKind::Minor, oneway: false, bicycle: None, line: geo(&route, &[(0.0, 0.0), (0.0, 3000.0)]) }],
             ways: if trail {
                 vec![MappedWay {
+                    network: Default::default(),
+                    steps: None,
                     highway: "path".into(),
                     surface: None,
                     width: None,
@@ -2058,6 +2089,8 @@ mod scenery {
         // A road with tags but missing from the tiles is still a road.
         let mut tagged = scenery(corridor_tiles(&route, 500.0).into_iter().map(|(x, y)| [x, y]).collect());
         tagged.ways = vec![MappedWay {
+            network: Default::default(),
+            steps: None,
             highway: "unclassified".into(),
             surface: None,
             width: None,
@@ -2266,7 +2299,7 @@ mod scenery {
         assert_eq!((hiking_grade(Some("alpine_hiking")), hiking_grade(Some("strolling"))), (Some(3), None));
         let route = build_route("q", &straight(1000.0, |_| Some(100.0))).unwrap();
         let q = way_query(&route, 0, route.n, 12.0, 40.0);
-        assert!(q.contains("way[\"highway\"](around:12,") && q.contains("way[\"barrier\"") && q.ends_with("out tags geom;"), "{q}");
+        assert!(q.contains("way[\"highway\"](around:12,") && q.contains("way[\"barrier\"") && q.ends_with("out body geom;"), "{q}");
     }
 
     #[test]
@@ -2555,6 +2588,7 @@ mod scenery {
             labels: Vec::new(),
             ways: Vec::new(),
             boundaries: Vec::new(),
+            paving: Vec::new(),
             mapped_fords: Vec::new(),
             way_tags: WAY_TAGS,
         };
@@ -2635,6 +2669,8 @@ mod scenery {
         let points: Vec<RawPoint> = (0..=300).map(|i| RawPoint { lat: 50.7 + i as f64 * 10.0 / M_PER_DEG, lon: -3.5, ele: None }).collect();
         let route = Arc::new(build_route("devon", &points).unwrap());
         let lane = MappedWay {
+            network: Default::default(),
+            steps: None,
             highway: "unclassified".into(),
             surface: None,
             width: None,
