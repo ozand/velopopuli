@@ -18,6 +18,7 @@ mod pavement;
 mod placement;
 mod profiles;
 mod quays;
+mod riverfront;
 mod road_match;
 mod roads;
 mod scenery;
@@ -234,12 +235,16 @@ impl World {
         if road_ride {
             field.use_visual_ground(&scene.fords);
         }
+        let water_levels = water_levels::WaterLevels::new(&route, &field, scenery);
+        if road_ride {
+            field.riverfront = riverfront::Riverfront::new(&water_levels, &scene, |(x, z)| field.roadbed_ground(x, z));
+        }
         let mut junction_points = std::mem::take(&mut scene.profile_junctions);
         junction_points.extend(scene.profile_lines.iter().flat_map(|line| line.first().into_iter().chain(line.last()).copied()));
         let road_profiles =
             std::mem::take(&mut scene.profile_lines).into_iter().map(|line| profiles::corridor_profile(&line, profiles::NEARBY_PROFILE_RADIUS, |x, z| field.roadbed_ground(x, z))).collect();
         let mut world = Self {
-            water_levels: water_levels::WaterLevels::new(&route, &field, scenery),
+            water_levels,
             route,
             field,
             buildings: Buildings::default(),

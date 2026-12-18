@@ -16,6 +16,7 @@ pub(super) struct WaterLevels {
     pub(super) banks: Banks,
     areas: Vec<Body>,
     segments: Vec<Segment>,
+    reaches: Vec<std::ops::Range<usize>>,
     nearby: HashMap<Cell, Vec<usize>>,
 }
 
@@ -201,6 +202,7 @@ impl WaterLevels {
                 if reach.len() < 2 {
                     continue;
                 }
+                let first = out.segments.len();
                 let heights = fit(reach, &ground);
                 for (pair, h) in reach.windows(2).zip(heights.windows(2)) {
                     let (a, b) = (pair[0], pair[1]);
@@ -226,9 +228,14 @@ impl WaterLevels {
                         }
                     }
                 }
+                out.reaches.push(first..out.segments.len());
             }
         }
         out
+    }
+
+    pub(super) fn reaches(&self) -> impl Iterator<Item = Vec<(Point, f64)>> + '_ {
+        self.reaches.iter().map(|range| self.segments[range.clone()].iter().map(|s| (s.a, s.start)).collect())
     }
 
     fn closest<'a>(&self, ids: impl Iterator<Item = &'a usize>, p: Point) -> Option<(f64, f64)> {

@@ -110,6 +110,7 @@ pub struct HeightField {
     route: Arc<Route>,
     dem: Option<Dem>,
     dem_offset: f64,
+    pub(super) riverfront: super::riverfront::Riverfront,
     settled_roads: bool,
     visual_ground_fords: Option<Vec<usize>>,
     /// Fitted deck levels, before the small rendering lift. The recorded
@@ -178,6 +179,7 @@ impl HeightField {
             route,
             dem,
             dem_offset,
+            riverfront: Default::default(),
             settled_roads: false,
             visual_ground_fords: None,
             bridge_levels: HashMap::new(),
@@ -233,7 +235,7 @@ impl HeightField {
         if let Some(dem) = &self.dem {
             let h = dem.height_at(&self.route, x, z);
             if h.is_finite() {
-                return h + self.dem_offset + rough * 0.8;
+                return h + self.dem_offset - self.riverfront.correction(x, z) + rough * 0.8;
             }
         }
         let (lx, lz) = (cell(x, CHUNK), cell(z, CHUNK));

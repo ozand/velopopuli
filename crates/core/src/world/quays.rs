@@ -28,10 +28,17 @@ struct Edge {
     wet: Point,
     height: [f64; 2],
     water: [f64; 2],
-    apron: [f64; 2],
+    /// Actual dry edge shared by the paved apron, the water cut and the verge mask.
+    apron: [Point; 2],
     rail: bool,
     urban_walk: bool,
     explicit: bool,
+}
+
+impl Edge {
+    fn pavement(&self) -> [Point; 4] {
+        [self.a, self.b, self.apron[1], self.apron[0]]
+    }
 }
 
 fn shift(p: Point, n: Point, d: f64) -> Point {
@@ -107,7 +114,7 @@ impl Quays {
                     };
                     let mut explicit = false;
                     let mut rail = false;
-                    let mut walk = false;
+                    let mut walk = None;
                     for &(kind, u, v) in features {
                         if !aligned(u, v, wet) {
                             continue;
@@ -121,11 +128,11 @@ impl Quays {
                         match kind {
                             Kind::Embankment | Kind::RetainingWall if d < 2.0 => explicit = true,
                             Kind::Railing if d < 1.6 => rail = true,
-                            Kind::Sidewalk if d <= WALK_REACH && across < -0.5 => walk = true,
+                            Kind::Sidewalk if d <= WALK_REACH && across < -0.5 && walk.is_none_or(|(distance, _, _)| d < distance) => walk = Some((d, u, v)),
                             _ => {}
                         }
                     }
-                    if !explicit && !rail && !walk {
+                    if !explicit && !rail && walk.is_none() {
                         out.add_run(&mut run);
                         continue;
                     }
@@ -144,6 +151,7 @@ impl Quays {
                     });
                     let mut road = false;
                     let mut blocked = false;
+                    let mut opening = false;
                     for strip in world.scene.roads_in(key.0, key.1).filter(|s| !s.cap && !s.casing && !s.steel) {
                         let q = nearest_on_segment(middle, strip.a, strip.b);
                         let gap = to_segment(middle, strip.a, strip.b);
@@ -152,31 +160,56 @@ impl Quays {
                                 road = true;
                             }
                         } else if gap < strip.half + length * 0.5 {
-                            blocked = true;
-                            break;
+                            // A stair landing can end inside the apron. Keep the
+                            // opening in the guard, but do not cut away the paving.
+                            if strip.kind.is_path() && side(middle, q, wet) < -strip.half {
+                                opening = true;
+                            } else {
+                                blocked = true;
+                                break;
+                            }
                         }
                     }
                     if blocked
-                        || !(explicit || rail || walk && road && river)
+                        || !(explicit || rail || walk.is_some() && road && river)
                         || world.scene.beside_route(&world.route, middle).is_some_and(|k| k.d < 0.7 || k.d < k.half + length * 0.5 && (k.heading.0 * wet.0 + k.heading.1 * wet.1).abs() > 0.35)
                     {
                         out.add_run(&mut run);
                         continue;
                     }
                     let path = [a, b].map(|p| {
+                        // Select the strip following the surveyed promenade. The
+                        // nearest line to the river may be an unconnected landing.
+                        let target = walk.map_or(p, |(_, u, v)| nearest_on_segment(p, u, v));
+                        let key = chunk(p);
                         let closest = world
                             .scene
                             .roads_in(key.0, key.1)
-                            .filter(|s| !s.cap && !s.casing && s.kind.is_path() && aligned(s.a, s.b, wet))
-                            .map(|s| (s, nearest_on_segment(p, s.a, s.b), to_segment(p, s.a, s.b)))
-                            .filter(|&(_, q, d)| d <= WALK_REACH && side(p, q, wet) < 0.0)
-                            .min_by(|a, b| a.2.total_cmp(&b.2));
-                        closest.and_then(|(s, q, d)| world.road_top(s, q).map(|height| (height, (d - s.half + 0.1).max(2.5)))).unwrap_or_else(|| (world.field.roadbed_ground(p.0, p.1), 2.5))
+                            .filter(|s| !s.cap && !s.casing && s.kind.is_path() && s.profile_segment.is_some() && aligned(s.a, s.b, wet))
+                            .map(|s| (s, nearest_on_segment(p, s.a, s.b)))
+                            .filter(|&(_, q)| (p.0 - q.0).hypot(p.1 - q.1) <= WALK_REACH && side(p, q, wet) < 0.)
+                            .min_by(|&(_, q), &(_, r)| (q.0 - target.0).hypot(q.1 - target.1).total_cmp(&(r.0 - target.0).hypot(r.1 - target.1)));
+                        if let Some((s, q)) = closest {
+                            let [a, b, c, d] = s.corners;
+                            let near = if to_segment(p, a, d) < to_segment(p, b, c) { nearest_on_segment(p, a, d) } else { nearest_on_segment(p, b, c) };
+                            // Overlap by a hand's breadth to cover sub-metre tile
+                            // quantisation and sample the actual mitred edge height.
+                            let apron = shift(near, wet, -0.1);
+                            if side(p, apron, wet) < -0.26 {
+                                if let Some(y) = world.road_top(s, apron) {
+                                    return (y, apron);
+                                }
+                            }
+                            if let Some(y) = world.road_top(s, q) {
+                                return (y, shift(p, wet, -0.4));
+                            }
+                        }
+                        (world.field.roadbed_ground(p.0, p.1), shift(p, wet, -2.5))
                     });
                     let height = path.map(|p| p.0);
                     let apron = path.map(|p| p.1);
                     let water = [0, 1].map(|i| world.water_levels.level_at(shift([a, b][i], wet, 0.15)).unwrap_or(height[i] - WATER_BELOW));
-                    run.push(Edge { a, b, wet, height, water, apron, rail, urban_walk: walk && road && river, explicit: explicit || rail });
+                    run.push(Edge { a, b, wet, height, water, apron, rail: rail && !opening, urban_walk: !opening && walk.is_some() && road && river, explicit: explicit || rail });
                 }
                 out.add_run(&mut run);
             }
@@ -186,6 +219,21 @@ impl Quays {
 
     fn add_run(&mut self, run: &mut Vec<Edge>) {
         let length = run.iter().map(|e| (e.a.0 - e.b.0).hypot(e.a.1 - e.b.1)).sum::<f64>();
+        // Both neighbouring strips must use one dry-side vertex at a bend.
+        // Leave sharp corners and marked openings independent.
+        for i in 1..run.len() {
+            let (left, right) = run.split_at_mut(i);
+            let (a, b) = (&mut left[i - 1], &mut right[0]);
+            if a.b == b.a && a.wet.0 * b.wet.0 + a.wet.1 * b.wet.1 > 0.7 {
+                let (p, q) = (a.apron[1], b.apron[0]);
+                let seam = ((p.0 + q.0) * 0.5, (p.1 + q.1) * 0.5);
+                let height = (a.height[1] + b.height[0]) * 0.5;
+                a.apron[1] = seam;
+                b.apron[0] = seam;
+                a.height[1] = height;
+                b.height[0] = height;
+            }
+        }
         // Use a standard guard only on a sustained raised pedestrian quay.
         // Partial OSM railing coverage defines its own openings on this run.
         let guard = length >= 2.0 * RUN && !run.iter().any(|e| e.rail);
@@ -213,11 +261,16 @@ impl Quays {
                 for i in (x - 1).max(0)..=(x + 1).min(pad as i32 - 1) {
                     let k = j as usize * pad + i as usize;
                     let p = (x0 + i as f64 * GRID, z0 + j as f64 * GRID);
-                    if trench[k] || side(e.a, p, e.wet) < -2.5 || to_segment(p, e.a, e.b) > 10.0 {
+                    if trench[k] || to_segment(p, e.a, e.b) > GRID {
                         continue;
                     }
-                    let water = e.water[0].min(e.water[1]);
-                    h[k] = h[k].min(water - 0.65);
+                    if side(e.a, p, e.wet) >= -2.5 {
+                        let water = e.water[0].min(e.water[1]);
+                        h[k] = h[k].min(water - 0.65);
+                    } else if super::pavement::contains(&e.pavement(), p) {
+                        // A wider apron can reach a dry vertex on the next tile.
+                        h[k] = h[k].min(e.height[0].min(e.height[1]) - 0.08);
+                    }
                 }
             }
         }
@@ -226,15 +279,16 @@ impl Quays {
     /// Avoid extending a grassy shoulder through the stone coping into the water.
     pub(super) fn covers_verge(&self, p: Point) -> bool {
         let (cx, cz) = chunk(p);
-        self.in_chunk(cx, cz).any(|e| {
-            let width = e.apron[0].max(e.apron[1]);
-            to_segment(p, e.a, e.b) <= width && side(e.a, p, e.wet) >= -width
-        })
+        self.in_chunk(cx, cz).any(|e| super::pavement::contains(&e.pavement(), p))
     }
 
     pub(super) fn clip_land(&self, cx: i32, cz: i32, footprints: &mut Vec<[Point; 4]>) {
-        for edge in self.in_chunk(cx, cz).filter(|e| chunk(e.a) == (cx, cz) || chunk(e.b) == (cx, cz)) {
-            footprints.push([edge.a, edge.b, shift(edge.b, edge.wet, -3.0), shift(edge.a, edge.wet, -3.0)]);
+        let (x, z) = (cx as f64 * CHUNK, cz as f64 * CHUNK);
+        for edge in self.in_chunk(cx, cz) {
+            let quad = edge.pavement();
+            if !quad.iter().all(|p| p.0 < x) && !quad.iter().all(|p| p.0 > x + CHUNK) && !quad.iter().all(|p| p.1 < z) && !quad.iter().all(|p| p.1 > z + CHUNK) {
+                footprints.push(quad);
+            }
         }
     }
 
@@ -254,7 +308,8 @@ impl Quays {
             mesh.quad([p(0, 0., 0.12), p(1, 0., 0.12), p(1, -0.26, 0.12), p(0, -0.26, 0.12)], up, [stone; 4]);
             let dry = [-normal[0], 0., -normal[2]];
             mesh.quad([p(0, -0.26, 0.12), p(1, -0.26, 0.12), p(1, -0.26, -0.25), p(0, -0.26, -0.25)], dry, [stone; 4]);
-            mesh.quad([p(0, -0.26, -0.04), p(1, -0.26, -0.04), p(1, -e.apron[1], -0.025), p(0, -e.apron[0], -0.025)], up, [stone; 4]);
+            let walk = |i: usize| [e.apron[i].0, e.height[i] - 0.025, e.apron[i].1];
+            mesh.quad([p(0, -0.26, -0.04), p(1, -0.26, -0.04), walk(1), walk(0)], up, [stone; 4]);
             if e.rail {
                 for y in [0.35, 0.98] {
                     let rail = [p(0, -0.1, y), p(1, -0.1, y), p(1, -0.1, y + 0.07), p(0, -0.1, y + 0.07)];
@@ -343,7 +398,7 @@ mod tests {
         setback.roads.push(Road { kind: RoadKind::Footway, oneway: false, bicycle: None, line: path });
         let setback_world = fixture(setback, 0.);
         let middle: Vec<_> = setback_world.scene.quays.edges.iter().filter(|e| e.a.1.abs() < 40.).collect();
-        assert!(!middle.is_empty() && middle.iter().all(|edge| edge.apron[0] > 4. && edge.rail));
+        assert!(!middle.is_empty() && middle.iter().all(|edge| edge.apron[0].0 - edge.a.0 > 4. && edge.rail));
         assert!(setback_world.scene.quays.covers_verge((1.8, 0.)));
         assert!(!setback_world.scene.quays.covers_verge((3.0, 0.)));
         let mut partial = scene.clone();
@@ -353,6 +408,38 @@ mod tests {
         assert!(marked.scene.quays.edges.iter().filter(|e| e.a.1.abs() < 20.).all(|e| !e.rail));
         scene.infrastructure[0].line = line(&[(0., -3.), (0., 3.)]);
         assert!(fixture(scene, 0.).scene.quays.edges.is_empty());
+    }
+
+    #[test]
+    fn both_paved_banks_keep_their_own_walks_and_guard_openings() {
+        let road = |kind, x| Road { kind, oneway: false, bicycle: None, line: line(&[(x, -100.), (x, 100.)]) };
+        let mut scene = Scenery::default();
+        scene.waterways.push(Waterway { kind: WaterwayKind::River, line: line(&[(-12., -100.), (-12., 100.)]) });
+        scene.roads = vec![road(RoadKind::Main, 10.), road(RoadKind::Main, -30.), road(RoadKind::Footway, 3.), road(RoadKind::Footway, -24.)];
+        // An untagged stair landing is nearer to the water than the through sidewalk.
+        scene.roads.push(Road { kind: RoadKind::Steps, oneway: false, bicycle: None, line: line(&[(-0.5, 0.), (-0.5, 12.)]) });
+        scene.roads.push(Road { kind: RoadKind::Footway, oneway: false, bicycle: None, line: line(&[(3., 0.), (-0.5, 0.)]) });
+        scene.roads.push(Road { kind: RoadKind::Footway, oneway: false, bicycle: None, line: line(&[(-0.5, 12.), (-0.5, 17.)]) });
+        for x in [3., -24.] {
+            scene.infrastructure.push(Infrastructure { kind: Kind::Sidewalk, layer: 0, line: line(&[(x, -100.), (x, 100.)]) });
+        }
+        let world = fixture(scene, 0.);
+        let quays = &world.scene.quays;
+        for (x, normal) in [(-2., -1.), (-22., 1.)] {
+            let bank: Vec<_> = quays.edges.iter().filter(|e| (e.a.0 - x).abs() < 0.05 && e.a.1.abs() < 70.).collect();
+            assert!(bank.len() > 48);
+            assert!(bank.iter().all(|e| e.wet.0 * normal > 0.99));
+            assert!(bank.iter().filter(|e| e.a.1.abs() > 10.).all(|e| e.rail));
+            assert_eq!(bank.iter().any(|e| !e.rail), normal < 0.);
+        }
+        for z in -20..=20 {
+            assert!(quays.covers_verge((2., f64::from(z))), "gap near landing {z}");
+            assert!(!quays.covers_verge((3., f64::from(z))));
+        }
+        // Both endpoints of the shore edge lie in the neighbouring chunk.
+        let mut clips = vec![];
+        quays.clip_land(0, 0, &mut clips);
+        assert!(clips.iter().any(|p| super::super::pavement::contains(p, (1., 13.))));
     }
 
     #[test]

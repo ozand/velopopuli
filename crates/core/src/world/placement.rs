@@ -94,6 +94,43 @@ fn ease(v: &mut [f64], step: f64) {
     }
 }
 
+/// Ease the displayed line in world coordinates before reapplying the lane
+/// change limit. A shift in the road axis can amplify a small offset change.
+fn smooth_entrances(world: &World, normals: &[Point], offsets: &mut [f64]) {
+    let r = &world.route;
+    let mut next = offsets.to_vec();
+    for _ in 0..4 {
+        for i in 1..r.n - 1 {
+            next[i] = offsets[i];
+            if offsets[i - 1] == 0. && offsets[i] == 0. && offsets[i + 1] == 0. {
+                continue;
+            }
+            let (nx, nz) = normals[i];
+            let across = |j: usize| {
+                let (u, v) = normals[j];
+                (r.x[j] - r.x[i] + u * offsets[j]) * nx + (r.z[j] - r.z[i] + v * offsets[j]) * nz
+            };
+            let correction = (across(i - 1) + across(i + 1) - 2. * offsets[i]) * 0.3;
+            if correction.abs() < 0.03 {
+                continue;
+            }
+            let candidate = offsets[i] + correction;
+            // Do not pull a rider through the centre line at a merge. Explicit
+            // contraflow keeps its own sign rather than assuming a driving side.
+            if offsets[i - 1..=i + 1].iter().all(|d| *d * candidate <= 0.) || candidate * offsets[i] < 0. {
+                continue;
+            }
+            next[i] = if candidate.abs() <= offsets[i].abs() {
+                candidate
+            } else {
+                let limit = available(world, i, normals[i], candidate);
+                candidate.clamp(-limit, limit)
+            };
+        }
+        offsets.copy_from_slice(&next);
+    }
+}
+
 pub(super) fn positions(world: &World) -> Vec<f64> {
     let r = &world.route;
     if world.scene.rider_offsets.is_empty() {
@@ -112,6 +149,8 @@ pub(super) fn positions(world: &World) -> Vec<f64> {
         })
         .collect();
     ease(&mut out, r.step);
+    smooth_entrances(world, &normals, &mut out);
+    ease(&mut out, r.step);
     if r.closed {
         let last = r.n - 1;
         let seam = if out[0] * out[last] <= 0. { 0. } else { out[0].signum() * out[0].abs().min(out[last].abs()) };
@@ -123,6 +162,31 @@ pub(super) fn positions(world: &World) -> Vec<f64> {
 }
 
 impl World {
+    /// The local heading check needs continuous paved support at the
+    /// bend, including an entry or exit with one unmatched interval.
+    pub(crate) fn mapped_bend(&self, i: usize) -> bool {
+        let r = &self.route;
+        let start = i.saturating_sub(1);
+        let end = (i + 2).min(r.n - 1);
+        // A broad chord may include an earlier bend, so check the local
+        // change of heading and that a real paved interval supports it.
+        (start..end).any(|k| {
+            if !self.road_follows_map(k) {
+                return false;
+            }
+            let (a, b) = (normal(r, k), normal(r, k + 1));
+            let dot = a.0 * b.0 + a.1 * b.1;
+            if !(0.8..0.999).contains(&dot) {
+                return false;
+            }
+            let p = self.rider_position(k);
+            let q = self.rider_position(k + 1);
+            self.strips_at(p).any(|s| {
+                super::pavement::contains(&s.corners, p) && self.strips_at(q).any(|t| t.profile_segment.map(|id| id.0) == s.profile_segment.map(|id| id.0) && super::pavement::contains(&t.corners, q))
+            })
+        })
+    }
+
     /// Horizontal location in local metres at the renderer's route knots.
     pub fn rider_position(&self, i: usize) -> Point {
         let r = &self.route;
@@ -181,6 +245,53 @@ mod tests {
                 assert!((0..r.n).all(|i| source.rider_position(i) == (r.x[i], r.z[i])));
             }
         }
+    }
+
+    #[test]
+    fn approach_from_an_unmapped_verge_stays_on_the_recorded_side() {
+        let line = vec![point(0., 0.), point(200., 0.)];
+        let geometry: Vec<_> = line.iter().map(|p| serde_json::json!({"lat":p[0],"lon":p[1]})).collect();
+        let tags = serde_json::json!({"elements":[{"tags":{"highway":"secondary","lanes":"5","lanes:forward":"3"},"geometry":geometry}]});
+        let road = Road { kind: RoadKind::Main, oneway: false, bicycle: None, line };
+        let scene = Scenery { roads: vec![road], ways: parse_ways(&tags.to_string()).unwrap(), ..Default::default() };
+        for reverse in [false, true] {
+            for left in [false, true] {
+                let sign = if reverse == left { 1. } else { -1. };
+                let mut line = [(-90., 16. * sign), (-12., 7. * sign), (35., 5. * sign), (180., 5. * sign)];
+                if reverse {
+                    line.reverse();
+                }
+                let source = route(&line, 5.);
+                let (r, _) = crate::world::match_road(&source, &scene).unwrap();
+                let world = World::with_map_course(Arc::new(r), None, 0., Some(&scene), &[], true).with_left_traffic(left);
+                let mut last = None::<f64>;
+                for i in 0..world.route.n {
+                    let (x, z) = world.rider_position(i);
+                    let (lat, lon) = world.route.to_lat_lon(x, z);
+                    let lateral = -lat * crate::gpx::M_PER_DEG * sign;
+                    if (-25. ..=50.).contains(&(lon * crate::gpx::M_PER_DEG)) {
+                        assert!(lateral > 0., "crossed the road axis at {i}: {lateral}");
+                        if let Some(previous) = last {
+                            assert!((lateral - previous).abs() < 2., "jump at {i}: {previous} to {lateral}");
+                        }
+                        last = Some(lateral);
+                    }
+                }
+                assert!(last.is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn local_heading_exception_requires_a_bend_on_one_paved_profile() {
+        let line = [(-100., 0.), (-20., 0.), (0., 8.), (20., 24.), (90., 80.)];
+        let r = Arc::new(route(&line, 5.));
+        let surface = Road { kind: RoadKind::Service, oneway: false, bicycle: None, line: r.lat.iter().zip(&r.lon).map(|(&lat, &lon)| [lat, lon]).collect() };
+        let world = World::with_map_course(r.clone(), None, 0., Some(&Scenery { roads: vec![surface], ..Default::default() }), &[], true);
+        let empty = World::with_map_course(r.clone(), None, 0., Some(&Scenery::default()), &[], true);
+        assert!((1..r.n - 1).any(|i| world.mapped_bend(i)));
+        assert!(!world.mapped_bend(4));
+        assert!(!(1..r.n - 1).any(|i| empty.mapped_bend(i)));
     }
 
     #[test]
