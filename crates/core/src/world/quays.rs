@@ -226,7 +226,10 @@ impl Quays {
     /// Avoid extending a grassy shoulder through the stone coping into the water.
     pub(super) fn covers_verge(&self, p: Point) -> bool {
         let (cx, cz) = chunk(p);
-        self.in_chunk(cx, cz).any(|e| to_segment(p, e.a, e.b) <= 2.5 && side(e.a, p, e.wet) >= -2.5)
+        self.in_chunk(cx, cz).any(|e| {
+            let width = e.apron[0].max(e.apron[1]);
+            to_segment(p, e.a, e.b) <= width && side(e.a, p, e.wet) >= -width
+        })
     }
 
     pub(super) fn clip_land(&self, cx: i32, cz: i32, footprints: &mut Vec<[Point; 4]>) {
@@ -341,6 +344,8 @@ mod tests {
         let setback_world = fixture(setback, 0.);
         let middle: Vec<_> = setback_world.scene.quays.edges.iter().filter(|e| e.a.1.abs() < 40.).collect();
         assert!(!middle.is_empty() && middle.iter().all(|edge| edge.apron[0] > 4. && edge.rail));
+        assert!(setback_world.scene.quays.covers_verge((1.8, 0.)));
+        assert!(!setback_world.scene.quays.covers_verge((3.0, 0.)));
         let mut partial = scene.clone();
         partial.infrastructure.push(Infrastructure { kind: Kind::Railing, layer: 0, line: line(&[(-2., -70.), (-2., -40.)]) });
         let marked = fixture(partial, 0.);
