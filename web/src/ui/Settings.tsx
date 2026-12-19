@@ -492,7 +492,7 @@ function FanCard(): React.JSX.Element {
   )
 }
 
-export function SettingsScreen(): React.JSX.Element {
+export function SettingsScreen({ about }: { about: React.ReactNode }): React.JSX.Element {
   const { settings, update } = useSettings()
   const rider = (patch: Partial<Settings['rider']>): void => update((s) => ({ ...s, rider: { ...s.rider, ...patch } }))
   const physics = (patch: Partial<Settings['physics']>): void => update((s) => ({ ...s, physics: { ...s.physics, ...patch } }))
@@ -838,6 +838,7 @@ export function SettingsScreen(): React.JSX.Element {
         </div>
       </section>
 
+      {about}
       <section className="card">
         <h2>Ride files</h2>
         <p className="muted">

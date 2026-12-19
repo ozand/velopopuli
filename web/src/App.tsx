@@ -9,6 +9,7 @@ import { Home } from './ui/Home'
 import { ResumeRide } from './ui/ResumeRide'
 import { Ride } from './ui/Ride'
 import { SettingsScreen } from './ui/Settings'
+import { About, UpdateOffer, useUpdates } from './ui/Updates'
 import { Summary } from './ui/Summary'
 import { Workouts } from './ui/Workouts'
 
@@ -108,6 +109,7 @@ export function App(): React.JSX.Element | null {
   const [screen, setScreen] = useState<Screen>({ name: 'home' })
   const [cutShort, setCutShort] = useState<RideCheckpoint | null>(null)
   const { devices } = useDevices()
+  const updates = useUpdates()
 
   // A ride cut short by the app quitting (or one that couldn't be saved or carried on): offer
   // to carry it on or save it. A ride being ridden clears its own when it's saved.
@@ -196,12 +198,13 @@ export function App(): React.JSX.Element | null {
           </div>
         </header>
         <main className="page">
+          {screen.name !== 'settings' && !updates.dismissed && <UpdateOffer updates={updates} />}
           {screen.name === 'home' && <Home onRide={(request) => setScreen({ name: 'ride', request })} />}
           {screen.name === 'workouts' && <Workouts />}
           {screen.name === 'explore' && <Explore onSaved={() => undefined} />}
           {screen.name === 'devices' && <Devices />}
           {screen.name === 'history' && <History profile={profile} onProfileChange={setProfile} />}
-          {screen.name === 'settings' && <SettingsScreen />}
+          {screen.name === 'settings' && <SettingsScreen about={<About updates={updates} />} />}
           {screen.name === 'summary' && <Summary ride={screen.ride} onDone={() => setScreen({ name: 'home' })} />}
         </main>
         {cutShort && (

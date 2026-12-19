@@ -15,7 +15,7 @@
 - **Intervals.icu.** Connect it under **Settings → Intervals.icu** with your athlete ID and API key. Rides upload to it like they do to Strava, and the workouts planned on your Intervals.icu calendar show on the **Workouts** screen, ready to add and ride.
 - **Target power in your rides.** In ERG and workouts, the `.FIT` file now records the power the trainer was asked to hold, so sites like Intervals.icu and GoldenCheetah can show it next to the power you rode. Thanks to david-uhlig for adding it.
 - **Steep climbs.** On a very steep climb at low power, the rider now crawls up slowly instead of stalling at 0 km/h. Thanks to david-uhlig for reporting it.
-- **AppImage updates.** On Linux, the AppImage can be updated with AppImageUpdate, which downloads only what has changed.
+- **Desktop updates.** In Stable releases from the fork, use **Settings → About** to check for signed updates on Windows, macOS and Linux AppImage.
 - **Trainers that stop answering.** A trainer that went quiet or turned down a request part-way through connecting, often one still holding on to the app from moments before, made the app give up, sometimes after waiting 25 seconds. Each step now has a time limit, the app tries again by itself, and if the controls still don't answer the trainer is kept for its power and cadence. Thanks to ciampo77 for the logs.
 - **The 3D view on older graphics.** If the 3D view can't start, it tries again with plainer graphics settings instead of stopping, and the diagnostics log records why the system turned it down. Thanks to ciampo77 for reporting it from a 2013 MacBook Air.
 - **The group-ride relay on Docker.** Host group rides on a home server, a NAS or a Raspberry Pi with one command: `docker run -d --restart unless-stopped -p 47800:47800 ghcr.io/pepperstm/velopopuli-relay` (on a release candidate, add `:next` to the end). See [Group rides and self-hosting](https://github.com/pepperstm/velopopuli/wiki/Group-rides-and-self-hosting#running-a-relay-with-docker) in the wiki.
@@ -28,7 +28,7 @@
 | **Windows** 10/11 (64-bit) | `VeloPopuli_*_x64-setup.exe` or `VeloPopuli_*_x64_en-US.msi` | Not code-signed yet: if SmartScreen warns, choose **More info → Run anyway**. ANT+ sticks need the WinUSB driver ([Zadig](https://zadig.akeo.ie)). |
 | **Ubuntu / Debian** (and Mint, Pop!_OS…; 64-bit) | `VeloPopuli_*_amd64.deb` | `sudo apt install ./VeloPopuli_*_amd64.deb`. It installs the ANT+ stick permission rule too. |
 | **Arch Linux** (and Manjaro, EndeavourOS…) | `velopopuli-bin-*-x86_64.pkg.tar.zst` | `sudo pacman -U velopopuli-bin-*.pkg.tar.zst`. The `PKGBUILD` is attached too. Install `bluez` for Bluetooth. |
-| **Any other Linux** (64-bit) | `VeloPopuli_*_amd64.AppImage` | `chmod +x` and run. Later versions can be installed with AppImageUpdate, which downloads only what has changed. |
+| **Any other Linux** (64-bit) | `VeloPopuli_*_amd64.AppImage` | `chmod +x` and run. Save the AppImage in a location you can write to for in-app updates. |
 
 **Group-ride relay** (optional, for hosting rides with friends): `velopopuli-relay-*` for macOS, Windows and Linux; see [Group rides and self-hosting](https://github.com/pepperstm/velopopuli/wiki/Group-rides-and-self-hosting).
 

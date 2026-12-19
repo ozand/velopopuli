@@ -17,6 +17,8 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: ${{ startsWith(github.ref, 'refs/tags/v') && '0' || '1' }}
       # The app crate (src-tauri) needs these to compile, so its tests can run.
       - name: Linux build dependencies
         run: |
@@ -36,16 +38,14 @@ jobs:
       - run: cargo fmt --all --check
       - run: npx prettier --check "web/src/**/*.{ts,tsx,css}"
       - run: cargo test --workspace
+      - run: python3 -m unittest discover -s packaging -p '*_test.py'
       - name: Tag matches the version
         # v0.4.0 and its release candidates (v0.4.0-rc.1, -rc.2, …) are built from version 0.4.0.
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
-          version=$(sed -n 's/^  "version": "\(.*\)",/\1/p' src-tauri/tauri.conf.json | head -1)
           tag=${GITHUB_REF_NAME#v}
-          if [ "${tag%%-*}" != "$version" ]; then
-            echo "::error::Tag $GITHUB_REF_NAME doesn't match version $version in tauri.conf.json"
-            exit 1
-          fi
+          node packaging/release-version.mjs "${tag%%-*}" --check
+          git merge-base --is-ancestor HEAD origin/main
 
   app:
     needs: test
@@ -87,15 +87,33 @@ jobs:
       - name: Intel target for the universal Mac build
         if: runner.os == 'macOS'
         run: rustup target add x86_64-apple-darwin
-      - run: npx tauri build ${{ matrix.args }}
-      - name: Update information in the AppImage
-        # So AppImageUpdate and similar tools can update it from the latest release (or, for a
-        # release candidate, from the newest release of any kind).
-        if: runner.os == 'Linux'
+      - name: Build installers
+        if: github.repository != 'ozand/velopopuli' || !startsWith(github.ref, 'refs/tags/v') || contains(github.ref_name, '-')
+        run: npx tauri build ${{ matrix.args }}
+      - name: Build signed Stable installers
+        if: github.repository == 'ozand/velopopuli' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
+        shell: bash
+        env:
+          VP_UPDATER_PUBLIC_KEY: ${{ vars.TAURI_SIGNING_PUBLIC_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
-          curl -fsSL -o "$RUNNER_TEMP/appimagetool" https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
-          chmod +x "$RUNNER_TEMP/appimagetool"
-          APPIMAGETOOL="$RUNNER_TEMP/appimagetool" packaging/appimage-update-info.sh target/release/bundle/appimage/VeloPopuli_*_amd64.AppImage
+          if [[ -z "$VP_UPDATER_PUBLIC_KEY" || -z "$TAURI_SIGNING_PRIVATE_KEY" ]]; then
+            echo "::error::Configure the Tauri update signing keys before releasing Stable."
+            exit 1
+          fi
+          # Tauri keys are single-line base64. Secret input via stdin can add a final newline.
+          TAURI_SIGNING_PRIVATE_KEY="${TAURI_SIGNING_PRIVATE_KEY//$'\r'/}"
+          TAURI_SIGNING_PRIVATE_KEY="${TAURI_SIGNING_PRIVATE_KEY//$'\n'/}"
+          node -e 'console.log(JSON.stringify({
+            bundle: { createUpdaterArtifacts: true },
+            plugins: { updater: {
+              pubkey: process.env.VP_UPDATER_PUBLIC_KEY.trim(),
+              requireSignedVersion: true,
+              endpoints: ["https://github.com/ozand/velopopuli/releases/latest/download/latest.json"]
+            } }
+          }))' > "$RUNNER_TEMP/velopopuli-updater.json"
+          npx tauri build ${{ matrix.args }} --config "$RUNNER_TEMP/velopopuli-updater.json"
       - name: Relay server
         run: cargo build --release -p velopopuli-relay
       - uses: actions/upload-artifact@v6
@@ -103,11 +121,15 @@ jobs:
           name: VeloPopuli-${{ runner.os }}
           path: |
             target/universal-apple-darwin/release/bundle/**/*.dmg
+            target/universal-apple-darwin/release/bundle/**/*.app.tar.gz
+            target/universal-apple-darwin/release/bundle/**/*.app.tar.gz.sig
             target/release/bundle/**/*.msi
+            target/release/bundle/**/*.msi.sig
             target/release/bundle/**/*-setup.exe
+            target/release/bundle/**/*-setup.exe.sig
             target/release/bundle/**/*.deb
             target/release/bundle/**/*.AppImage
-            target/release/bundle/**/*.AppImage.zsync
+            target/release/bundle/**/*.AppImage.sig
             target/release/velopopuli-relay
             target/release/velopopuli-relay.exe
           if-no-files-found: warn
@@ -225,27 +247,35 @@ jobs:
       - name: Collect the files
         run: |
           mkdir out
-          find artifacts -type f \( -name '*.dmg' -o -name '*.msi' -o -name '*-setup.exe' -o -name '*.deb' -o -name '*.AppImage' -o -name '*.AppImage.zsync' -o -name '*.pkg.tar.zst' -o -name 'PKGBUILD' \) -exec cp {} out/ \;
+          find artifacts -type f \( -name '*.dmg' -o -name '*.msi' -o -name '*-setup.exe' -o -name '*.deb' -o -name '*.AppImage' -o -name '*.app.tar.gz' -o -name '*.sig' -o -name '*.pkg.tar.zst' -o -name 'PKGBUILD' \) -exec cp {} out/ \;
           # The relay has the same name on every system; tell them apart.
           relay() { find "artifacts/VeloPopuli-$1" -type f -name "$2" | head -1; }
           cp "$(relay macOS velopopuli-relay)" out/velopopuli-relay-macos-arm64
           cp "$(relay Linux velopopuli-relay)" out/velopopuli-relay-linux-x86_64
           cp "$(relay Windows velopopuli-relay.exe)" out/velopopuli-relay-windows-x86_64.exe
-          (cd out && sha256sum * > SHA256SUMS.txt)
-          ls -la out
       - name: Release notes
         # A release candidate says so at the top of its notes.
         run: |
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then
             final=${GITHUB_REF_NAME%%-*}
             {
-              echo "> **Release candidate.** This is a test build of VeloPopuli ${final#v}, for trying the new features before the full release. Things may still change or break. Please report anything that goes wrong with **Report a problem → Report on GitHub** in the app. For everyday riding, use the [latest full release](https://github.com/pepperstm/velopopuli/releases/latest)."
+              echo "> **Release candidate.** This is a test build of VeloPopuli ${final#v}, for trying the new features before the full release. Things may still change or break. Please report anything that goes wrong with **Report a problem → Report on GitHub** in the app. For everyday riding, use the [latest full release](https://github.com/$GITHUB_REPOSITORY/releases/latest)."
               echo
               cat packaging/RELEASE_NOTES.md
             } > notes.md
           else
             cp packaging/RELEASE_NOTES.md notes.md
           fi
+      - name: Generate the Stable update manifest
+        if: github.repository == 'ozand/velopopuli' && !contains(github.ref_name, '-')
+        env:
+          VP_UPDATER_PUBLIC_KEY: ${{ vars.TAURI_SIGNING_PUBLIC_KEY }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends minisign
+          python3 packaging/updater_release.py out "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" notes.md
+      - name: Checksums
+        run: cd out && sha256sum * > SHA256SUMS.txt
       - uses: softprops/action-gh-release@v3
         with:
           name: VeloPopuli ${{ github.ref_name }}
@@ -254,6 +284,7 @@ jobs:
           prerelease: ${{ contains(github.ref_name, '-') }}
           # Releases are immutable once published, so the files go up while it's a draft…
           draft: true
+          fail_on_unmatched_files: true
           files: out/*
       - name: Publish it
         # …and it's published once they're all there.
