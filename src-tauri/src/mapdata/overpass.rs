@@ -12,15 +12,92 @@ use super::{now_ms, Store, FORMAT, WAY_TAGS};
 const DEFAULTS: &str = "https://overpass.private.coffee/api/interpreter,https://maps.vk.com/osm/tools/overpass/api/interpreter";
 static RETRY_AT: LazyLock<Mutex<HashMap<String, u64>>> = LazyLock::new(Default::default);
 
+const SOURCE_KEY: &str = "overpass-source";
+
+// Overpass POSTs disclose sampled locations. A 307 from a private proxy must
+// never replay the body to a third party. Other services keep their own policy.
+pub(super) fn http() -> Result<&'static Client, String> {
+    static HTTP: LazyLock<Result<Client, reqwest::Error>> = LazyLock::new(|| {
+        Client::builder()
+            .user_agent(concat!("VeloPopuli/", env!("CARGO_PKG_VERSION"), " (open-source indoor cycling app)"))
+            .connect_timeout(Duration::from_secs(8))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+    });
+    HTTP.as_ref().map_err(|_| "Could not initialise the Overpass client.".to_owned())
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Source {
+    direct: bool,
+    proxy_url: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceView {
+    source: Source,
+    managed: bool,
+    has_default: bool,
+}
+
+fn default_proxy() -> Option<String> {
+    std::env::var_os("VP_OVERPASS_PROXY_URL").map(|s| s.to_str().unwrap_or_default().to_owned()).or_else(|| option_env!("VP_OVERPASS_PROXY_URL").map(str::to_owned))
+}
+
+impl Source {
+    fn load(store: &Store, has_default: bool) -> Result<Self, String> {
+        Ok(store.read(SOURCE_KEY)?.unwrap_or(Self { direct: !has_default, proxy_url: String::new() }))
+    }
+
+    fn providers(&self, default: Option<&str>) -> Result<Providers, String> {
+        if self.direct {
+            return Ok(Providers::new(DEFAULTS));
+        }
+        let url = if self.proxy_url.is_empty() { default.unwrap_or_default() } else { &self.proxy_url };
+        let invalid = "Enter one HTTPS interpreter URL or a local HTTP URL, without credentials, query parameters or a fragment.";
+        if url.contains([',', '?']) || url.chars().any(char::is_whitespace) {
+            return Err(invalid.into());
+        }
+        let providers = Providers::new(url);
+        if providers.0.len() != 1 {
+            return Err(invalid.into());
+        }
+        Ok(providers)
+    }
+}
+
+pub fn source_view(store: &Store) -> Result<SourceView, String> {
+    let has_default = default_proxy().is_some();
+    let managed = std::env::var_os("VP_OVERPASS_ENDPOINTS").is_some();
+    Ok(SourceView { source: Source::load(store, has_default)?, managed, has_default })
+}
+
+pub fn save_source(store: &Store, mut source: Source) -> Result<(), String> {
+    if std::env::var_os("VP_OVERPASS_ENDPOINTS").is_some() {
+        return Err("The Overpass source is managed by VP_OVERPASS_ENDPOINTS.".into());
+    }
+    // The URL field is hidden in direct mode. Keep only the previously
+    // validated URL, never an unfinished edit that could include credentials.
+    source.proxy_url = if source.direct { store.get::<Source>(SOURCE_KEY).map(|s| s.proxy_url).unwrap_or_default() } else { source.proxy_url.trim().to_owned() };
+    source.providers(default_proxy().as_deref())?;
+    store.set(SOURCE_KEY, &source)
+}
+
 pub(super) struct Providers(Vec<String>);
 
 impl Providers {
-    pub(super) fn configured() -> Self {
-        match std::env::var("VP_OVERPASS_ENDPOINTS") {
-            Ok(value) => Self::new(&value),
-            Err(std::env::VarError::NotPresent) => Self::new(DEFAULTS),
-            Err(_) => Self(Vec::new()),
+    pub(super) fn configured(store: &Store) -> Result<Self, String> {
+        let admin = std::env::var_os("VP_OVERPASS_ENDPOINTS");
+        Self::select(store, admin.as_deref().map(|s| s.to_str().unwrap_or_default()), default_proxy().as_deref())
+    }
+
+    fn select(store: &Store, admin: Option<&str>, default: Option<&str>) -> Result<Self, String> {
+        if let Some(list) = admin {
+            return Ok(Self::new(list));
         }
+        Source::load(store, default.is_some())?.providers(default)
     }
 
     fn new(list: &str) -> Self {
@@ -134,9 +211,9 @@ fn retry_at(value: Option<&str>, now: u64) -> u64 {
 }
 
 /// Waymarked routes use the same policy as ride preparation.
-pub async fn overpass_first<T>(http: &Client, query: &str, wait: Duration, parse: impl Fn(&str) -> Result<T, String>) -> Result<T, String> {
-    let mut providers = Providers::configured();
-    let request = providers.request_with_limit(http, query, Duration::from_secs(12), |body| {
+pub async fn overpass_first<T>(store: &Store, query: &str, wait: Duration, parse: impl Fn(&str) -> Result<T, String>) -> Result<T, String> {
+    let mut providers = Providers::configured(store)?;
+    let request = providers.request_with_limit(http()?, query, Duration::from_secs(12), |body| {
         // Waymarked route parsers do not check for Overpass runtime errors.
         #[derive(Deserialize)]
         struct Status {
@@ -209,6 +286,84 @@ mod tests {
     use crate::mapdata::parse_overpass;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn source_selection_survives_restart() {
+        let path = std::env::temp_dir().join(format!("vp-source-{}", uuid::Uuid::new_v4()));
+        let store = Store::new(path.clone());
+        let proxy = "https://cache.example/api/interpreter";
+        let direct = Providers::new(DEFAULTS).0;
+        assert_eq!(Providers::select(&store, None, None).unwrap().0, direct);
+        assert_eq!(Providers::select(&store, None, Some(proxy)).unwrap().0, [proxy]);
+        let mut source = Source { direct: true, proxy_url: "http://127.0.0.1:8000/api/interpreter".into() };
+        store.set(SOURCE_KEY, &source).unwrap();
+        let reopened = Store::new(path.clone());
+        assert_eq!(Providers::select(&reopened, None, Some(proxy)).unwrap().0, direct);
+        source.direct = false;
+        store.set(SOURCE_KEY, &source).unwrap();
+        assert_eq!(Providers::select(&reopened, None, Some(proxy)).unwrap().0, [source.proxy_url]);
+        assert_eq!(Providers::select(&reopened, Some("https://admin.example/api"), Some(proxy)).unwrap().0, ["https://admin.example/api"]);
+        assert!(Providers::select(&reopened, Some(""), Some(proxy)).unwrap().0.is_empty());
+        store.set(SOURCE_KEY, &Source { direct: false, proxy_url: String::new() }).unwrap();
+        assert!(Providers::select(&reopened, None, None).is_err());
+        store.set(SOURCE_KEY, &"corrupt").unwrap();
+        assert!(Providers::select(&reopened, None, None).is_err());
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn proxy_rejects_unsafe_endpoints() {
+        for url in ["", "http://example.org/api", "https://u:p@server/api", "https://host/path#here", "https://host/?key=value", "https://host,https://other", "broken"] {
+            let source = Source { direct: false, proxy_url: url.into() };
+            assert!(source.providers(None).is_err());
+        }
+        let source = Source { direct: false, proxy_url: String::new() };
+        assert!(source.providers(Some("http://[::1]:8000/api/interpreter")).is_ok());
+        assert!(source.providers(Some("http://example.org/api")).is_err());
+    }
+
+    #[tokio::test]
+    async fn proxy_refuses_redirects() {
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let other = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut providers = Providers::new(&format!("http://{}", proxy.local_addr().unwrap()));
+        let status = format!("307 Temporary Redirect\r\nLocation: http://{}/api", other.local_addr().unwrap());
+        let client = http().unwrap();
+        let (response, _) = tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(providers.request(client, "query", parse_overpass), reply(&proxy, &status, "")) }).await.unwrap();
+        assert!(response.is_err());
+        assert!(tokio::time::timeout(Duration::from_millis(50), other.accept()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn proxy_serves_ride_and_waymarked_queries() {
+        // Never send this test to an operator override or bypass a requested offline run.
+        if std::env::var_os("VP_OVERPASS_ENDPOINTS").is_some() || std::env::var_os("VP_SKIP_OVERPASS").is_some() {
+            return;
+        }
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let path = std::env::temp_dir().join(format!("vp-proxy-{}", uuid::Uuid::new_v4()));
+        let store = Store::new(path.clone());
+        save_source(&store, Source { direct: false, proxy_url: format!("http://{}/api/interpreter", proxy.local_addr().unwrap()) }).unwrap();
+        let saved_url = source_view(&store).unwrap().source.proxy_url;
+        save_source(&store, Source { direct: true, proxy_url: "https://bad:secret@example.com".into() }).unwrap();
+        let mut saved = source_view(&store).unwrap().source;
+        assert!(saved.direct);
+        assert_eq!(saved.proxy_url, saved_url);
+        saved.direct = false;
+        save_source(&store, saved).unwrap();
+        let serve = async {
+            reply(&proxy, "200 OK", r#"{"elements":[]}"#).await;
+            reply(&proxy, "200 OK", r#"{"elements":[{"type":"relation","id":9,"tags":{"name":"Canal"}}]}"#).await;
+        };
+        let request = async {
+            let batch = super::super::fetch_stretches("buildings", &store, (3, 3), &[], |_, _| "query".into(), parse_overpass).await;
+            assert!(batch.pending.is_empty());
+            let routes = crate::geo::waymarked_routes(&store, velopopuli_core::waymarked::Kind::Road, [44.12, 8.22, 44.28, 8.42]).await.unwrap();
+            assert_eq!(routes[0].id, 9);
+        };
+        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(request, serve) }).await.unwrap();
+        std::fs::remove_dir_all(path).unwrap();
+    }
 
     #[tokio::test]
     async fn dispatcher_failure_can_recover_and_failover_keeps_previous_provider() {

@@ -32,6 +32,16 @@ fn blocking_err(e: tauri::Error) -> String {
 // ── Storage ────────────────────────────────────────────────────────────────
 
 #[tauri::command]
+pub fn overpass_source(state: State<AppState>) -> Res<crate::mapdata::SourceView> {
+    crate::mapdata::source_view(&state.store)
+}
+
+#[tauri::command]
+pub fn save_overpass_source(state: State<AppState>, source: crate::mapdata::Source) -> Res<()> {
+    crate::mapdata::save_source(&state.store, source)
+}
+
+#[tauri::command]
 pub fn kv_get(state: State<AppState>, name: String) -> Res<Option<Value>> {
     let _lock = matches!(name.as_str(), "profile" | "rides").then(|| history::lock(&state.store)).transpose()?;
     Ok(state.store.get(&name))
@@ -1156,14 +1166,14 @@ pub async fn geo_round_trip(state: State<'_, AppState>, start: [f64; 2], distanc
 /// The waymarked routes of a kind (mountain-bike or road) within `[south, west, north, east]`.
 #[tauri::command]
 pub async fn geo_waymarked_routes(state: State<'_, AppState>, kind: velopopuli_core::waymarked::Kind, bounds: [f64; 4]) -> Res<Vec<velopopuli_core::waymarked::WaymarkedSummary>> {
-    geo::waymarked_routes(&state.http, kind, bounds).await
+    geo::waymarked_routes(&state.store, kind, bounds).await
 }
 
 /// One waymarked route, ready to preview and save, with elevation from the terrain. `bounds`
 /// is the area it was found in: a road route is cut down to its part in there.
 #[tauri::command]
 pub async fn geo_waymarked_route(state: State<'_, AppState>, kind: velopopuli_core::waymarked::Kind, id: u64, bounds: [f64; 4]) -> Res<Planned> {
-    let way = geo::waymarked_route(&state.http, kind, id, bounds).await?;
+    let way = geo::waymarked_route(&state.store, kind, id, bounds).await?;
     let raw: Vec<velopopuli_core::gpx::RawPoint> = way.line.iter().map(|p| velopopuli_core::gpx::RawPoint { lat: p[0], lon: p[1], ele: None }).collect();
     let mut route = build_route(&way.name, &raw)?;
     // The relation has no heights; the terrain tiles do.

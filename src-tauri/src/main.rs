@@ -150,6 +150,8 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            commands::overpass_source,
+            commands::save_overpass_source,
             updates::update_info,
             updates::update_check,
             updates::update_install,
