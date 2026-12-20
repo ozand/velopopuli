@@ -27,4 +27,5 @@
 | [ADR-023](ADR-023-rural-detail.md) Distinguish inferred rural detail from surveyed features | Accepted |
 | [ADR-024](ADR-024-roadside-detail.md) Use surveyed utility connectivity and local roadside detail | Accepted |
 | [ADR-025](ADR-025-map-recovery.md) Preserve usable map coverage during interrupted loads | Accepted |
-| [ADR-026](ADR-026-overpass-source.md) Select a single trusted Overpass source for map requests | Proposed |
+| [ADR-026](ADR-026-signed-desktop-updates.md) Publish signed desktop updates through the fork's GitHub Releases | Proposed |
+| [ADR-027](ADR-027-overpass-source.md) Select a single trusted Overpass source for map requests | Proposed |

@@ -1,4 +1,4 @@
-# ADR-026 Select a single trusted Overpass source for map requests
+# ADR-027 Select a single trusted Overpass source for map requests
 
 **Status**: Proposed
 **Date**: 2026-12-20

@@ -25,8 +25,7 @@ A new minor version (0.4.0, say) goes out first as numbered **release candidates
 - **The files keep the plain version.** Every file in the table below says `0.4.0`, from the first candidate to the full release: Windows installers can't carry a suffix like `-rc.1`. Only the tag says which candidate it is.
 - **The app knows which candidate it is.** CI builds a tagged release with `VP_RELEASE_VERSION` set from the tag, and the app reports that (`0.4.0-rc.2`) in diagnostics and bug reports. Any other build reports the crate version.
 - **The tag has to match.** CI stops a release whose tag, without its suffix, isn't the version in `tauri.conf.json`.
-- **Pre-releases stay out of the way.** GitHub marks them as pre-releases, so they're never the latest release: the website's links, the AppImage catalog and AppImage updates for riders on a full release don't see them. A candidate's notes start with a note saying it's a test build.
-- **Testers move forward.** A candidate's AppImage updates to the newest release of any kind (the `latest-all` channel), so it moves on to the next candidate and then the full release, never back to the last full release.
+- **Pre-releases are hand-installed.** GitHub marks them as pre-releases. Testers download each candidate from its release page. Stable installations check the latest full release.
 - **What's in it** is tracked by the [milestone](https://github.com/pepperstm/velopopuli/milestones) for the version. When the milestone's issues are all closed, it's ready for the full release.
 
 To make a candidate, follow the steps below: the first candidate bumps the version to 0.4.0 and writes the release notes; later candidates need no new version bump, only any notes updates, and every one is tagged on `main`:
@@ -42,7 +41,7 @@ The full release is then tagged `v0.4.0` on `main` once the last candidate has b
 ## Making a release
 
 1. **Branch** `release/vX.Y.Z` from an up-to-date `main`. (Only for the first release candidate or a patch release; the version is already bumped for later candidates and the full release.)
-2. **Bump the version** everywhere above.
+2. **Bump the version** with `node packaging/release-version.mjs X.Y.Z --write` and update the status heading in `HANDOFF.md`. The tag build checks every package's version.
 3. **Write the release notes** in [`packaging/RELEASE_NOTES.md`](../../packaging/RELEASE_NOTES.md): rewrite *What's new* for this version in plain words, thanking contributors and reporters by their GitHub names. The rest (downloads, first launch on each system) changes only when that does. This file is the release's description on GitHub.
 4. **Open a pull request**, let CI pass, and squash-merge it ("Release vX.Y.Z (#N)").
 5. **Tag** the merge commit and push the tag:
@@ -65,7 +64,7 @@ The `release` job in [`build.yml`](../../.github/workflows/build.yml) collects t
 | `VeloPopuli_X.Y.Z_universal.dmg` | macOS, Apple silicon and Intel |
 | `VeloPopuli_X.Y.Z_x64_en-US.msi`, `VeloPopuli_X.Y.Z_x64-setup.exe` | Windows |
 | `VeloPopuli_X.Y.Z_amd64.deb`, `VeloPopuli_X.Y.Z_amd64.AppImage` | Linux |
-| `VeloPopuli_X.Y.Z_amd64.AppImage.zsync` | Updating the AppImage (below) |
+| `latest.json`, `*.sig`, `VeloPopuli.app.tar.gz` | In-app updates for the fork's Stable releases |
 | `velopopuli-bin-X.Y.Z-1-x86_64.pkg.tar.zst`, `PKGBUILD` | Arch Linux |
 | `velopopuli-relay-macos-arm64`, `-linux-x86_64`, `-windows-x86_64.exe` | The group-ride relay |
 | `SHA256SUMS.txt` | Checksums of all of the above |
@@ -87,16 +86,20 @@ docker build -f packaging/relay.Dockerfile -t velopopuli-relay .
 docker run --rm -p 47800:47800 velopopuli-relay
 ```
 
-### Updating the AppImage
+### In-app updates for the fork
 
-The AppImage carries update information, so [AppImageUpdate](https://github.com/AppImageCommunity/AppImageUpdate) and tools like it can update an installed copy from the latest release, downloading only what changed. After `tauri build`, the Linux job runs [`packaging/appimage-update-info.sh`](../../packaging/appimage-update-info.sh), which unpacks the AppImage, packs it again with [appimagetool](https://github.com/AppImage/appimagetool) and `-u "gh-releases-zsync|pepperstm|velopopuli|latest|VeloPopuli_*_amd64.AppImage.zsync"`, and checks the result. The `.zsync` file it makes is published with the release. A full release uses `latest`, so pre-releases are never offered as updates to it; a release candidate uses `latest-all` instead (see [Release candidates](#release-candidates)).
+In [ozand/velopopuli](https://github.com/ozand/velopopuli), install the first Stable release with the updater by hand. Use a release version higher than existing installer builds so Windows can upgrade in place. After that, use **Settings → About → Check for updates**, or leave the startup check on. When a new release is available, choose **Update and restart** after finishing your ride. The supported packages are Windows MSI and NSIS, the macOS app installed in Applications, and the Linux AppImage in a writable location. Debian and Arch users update through their package workflow.
 
-VeloPopuli is also listed in the [AppImage catalog](https://appimage.github.io), which reads the newest release from GitHub itself.
+Before tagging the first Stable release, generate one [Tauri updater key pair](https://v2.tauri.app/plugin/updater/#signing-updates) outside the checkout and store an encrypted backup. In GitHub Actions settings for the fork, set the repository variable `TAURI_SIGNING_PUBLIC_KEY` to the contents of the public key file. Set the repository secret `TAURI_SIGNING_PRIVATE_KEY` to the contents of the private key file and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` to its password if used. Keep the same key for the releases installed by existing users.
+
+The tag must point to a commit on `main`. CI builds and signs the installers and places the signatures and `latest.json` in the same draft release as the installers. The manifest generator requires both Windows installers, the AppImage and the universal macOS archive before release publication. The app checks [the Stable manifest](https://github.com/ozand/velopopuli/releases/latest/download/latest.json) and Tauri verifies the download and its signed version against the manifest and the embedded key before installation.
+
+To verify rollout, install the first signed release on each supported package type, publish a newer version from the same key, and check version, notes, installation and restart. Confirm **Later** keeps the current version and that an update cannot restart the app during a ride.
 
 ### Signing
 
 - **macOS** builds are ad-hoc signed (`signingIdentity: "-"`, hardened runtime off), not notarised. The first launch needs *Open Anyway* in System Settings → Privacy & Security. A Developer ID certificate and notarisation would remove that.
-- **Windows** builds are unsigned, so SmartScreen warns on first run.
+- **Windows** builds lack Authenticode signing, so SmartScreen can warn even when Tauri verifies the update signature.
 - **Linux:** the binary is built on Ubuntu 22.04 (glibc 2.35), so it runs on that and anything newer, Arch included.
 
 The release notes explain each first launch to riders.

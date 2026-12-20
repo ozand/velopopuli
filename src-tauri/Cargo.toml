@@ -32,6 +32,7 @@ wgpu = "25"
 bytemuck = { version = "1", features = ["derive"] }
 pollster = "0.4"
 raw-window-handle = "0.6"
+tauri-plugin-updater = { version = "2", default-features = false, features = ["rustls-tls"] }
 
 # Strava tokens go in the OS keychain where one is reliably available.
 # The native renderer's own view, beneath the web page.
