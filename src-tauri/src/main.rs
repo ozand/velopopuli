@@ -29,6 +29,7 @@ mod smart;
 mod snapshot;
 mod store;
 mod terrain;
+mod updates;
 mod webgl;
 
 use std::path::PathBuf;
@@ -56,6 +57,7 @@ pub struct AppState {
     pub ant: Ant,
     pub demo: Arc<DemoRider>,
     pub session: Mutex<Option<Arc<Session>>>,
+    pub updates: updates::Updates,
     /// The native renderer, while a ride uses it.
     pub native: Mutex<Option<native::Native>>,
     /// The ordinary window, while the ride is shown as a floating overlay.
@@ -98,6 +100,9 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
+            if updates::configured(app.handle()) {
+                app.handle().plugin(tauri_plugin_updater::Builder::new().build())?;
+            }
             // VP_DATA_DIR redirects all storage, for tests and portable installs.
             let data_dir = match std::env::var_os("VP_DATA_DIR") {
                 Some(dir) => PathBuf::from(dir),
@@ -120,6 +125,7 @@ fn main() {
                 ant: Ant::default(),
                 demo: Arc::new(DemoRider::default()),
                 session: Mutex::new(None),
+                updates: updates::Updates::default(),
                 native: Mutex::new(None),
                 overlay: Mutex::new(None),
                 http,
@@ -144,6 +150,9 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            updates::update_info,
+            updates::update_check,
+            updates::update_install,
             commands::kv_get,
             commands::kv_set,
             commands::diag_report,

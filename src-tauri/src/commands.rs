@@ -325,6 +325,7 @@ fn grid_response(mesh: GridMesh) -> Response {
 
 #[tauri::command]
 pub async fn ride_start(app: AppHandle, state: State<'_, AppState>, request: RideRequest) -> Res<RideInit> {
+    let _operation = state.updates.ride_operation()?;
     if let Some(old) = state.session.lock().unwrap().take() {
         old.halt();
         state.demo.disconnect(&state.devices);
@@ -498,6 +499,7 @@ pub fn ride_update_settings(state: State<AppState>, settings: Settings) {
 /// Ends the ride and saves it. Resolves to `null` for a demo or a short ride.
 #[tauri::command]
 pub async fn ride_finish(app: AppHandle, state: State<'_, AppState>) -> Res<Option<RideSummary>> {
+    let _operation = state.updates.ride_operation()?;
     if let Some(n) = state.native.lock().unwrap().take() {
         n.stop();
     }
@@ -523,6 +525,7 @@ pub fn ride_checkpoint(state: State<AppState>) -> Option<checkpoint::CheckpointI
 /// Saves a ride cut short as it was, as if it had been ended there.
 #[tauri::command]
 pub async fn ride_checkpoint_save(app: AppHandle, state: State<'_, AppState>) -> Res<Option<RideSummary>> {
+    let _operation = state.updates.ride_operation()?;
     let saved = checkpoint::load(&state.store).ok_or("That ride is no longer there to save.")?;
     if saved.progress.used_simulated_input {
         return Err("Demo rides cannot be saved.".into());

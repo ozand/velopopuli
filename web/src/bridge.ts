@@ -39,6 +39,11 @@ function on<T>(event: string, cb: (payload: T) => void): () => void {
 }
 
 export const api = {
+  updates: {
+    info: () => invoke<{ version: string; build: string | null; updates: boolean }>('update_info'),
+    check: () => invoke<{ version: string; notes: string | null } | null>('update_check'),
+    install: (version: string) => invoke<void>('update_install', { version })
+  },
   kv: {
     get: <T>(name: string) => invoke<T | null>('kv_get', { name }),
     set: (name: string, value: unknown) => invoke<void>('kv_set', { name, value }),
