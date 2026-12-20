@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { errorText } from '../bridge'
+import { errorText, type OverpassView } from '../bridge'
 import * as sound from '../core/sound'
 import { api, useSettings } from '../state'
 import type { ConnectorEntry, ConnectorInfo, ConnectorStatus, GearPreview, GearSettings, Settings } from '../types'
@@ -101,6 +101,100 @@ function KeyList(props: { label: string; keys: string[]; onChange: (keys: string
         </button>
       </div>
     </div>
+  )
+}
+
+function OverpassCard(): React.JSX.Element {
+  const [view, setView] = useState<OverpassView | null>(null)
+  const [error, setError] = useState('')
+  const [saving, setSaving] = useState(false)
+  const [saved, setSaved] = useState(false)
+  useEffect(() => {
+    void api.overpass.get().then(setView, (e) => setError(errorText(e)))
+  }, [])
+
+  const save = async (): Promise<void> => {
+    if (!view) return
+    setSaving(true)
+    setError('')
+    try {
+      await api.overpass.save(view.source)
+      setSaved(true)
+    } catch (e) {
+      setError(errorText(e))
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <section className="card">
+      <h2>Overpass map details</h2>
+      {view?.managed ? (
+        <p className="muted small">This installation uses the servers set by VP_OVERPASS_ENDPOINTS.</p>
+      ) : view ? (
+        <>
+          <div className="fields map-source">
+            <label className="field">
+              <span>Source</span>
+              <select
+                disabled={saving}
+                value={view.source.direct ? 'direct' : 'proxy'}
+                onChange={(e) => {
+                  setSaved(false)
+                  setError('')
+                  setView({ ...view, source: { ...view.source, direct: e.target.value === 'direct' } })
+                }}
+              >
+                <option value="proxy">Shared proxy</option>
+                <option value="direct">Direct to public servers</option>
+              </select>
+            </label>
+            {!view.source.direct && (
+              <label className="field">
+                <span>Proxy interpreter URL</span>
+                <input
+                  type="url"
+                  spellCheck={false}
+                  autoComplete="off"
+                  disabled={saving}
+                  placeholder={view.hasDefault ? 'Use the configured proxy' : 'https://host/api/interpreter'}
+                  value={view.source.proxyUrl}
+                  onChange={(e) => {
+                    setSaved(false)
+                    setError('')
+                    setView({ ...view, source: { ...view.source, proxyUrl: e.target.value } })
+                  }}
+                />
+                <small>{view.hasDefault ? 'Leave blank to use the configured proxy.' : 'Use HTTPS or local HTTP. Do not enter credentials.'}</small>
+              </label>
+            )}
+          </div>
+          <p className="muted small">
+            {view.source.direct
+              ? 'Public Overpass servers receive the sampled route or search area.'
+              : 'The proxy receives the sampled route or search area and may cache it or forward requests upstream. The app will not switch to public servers automatically.'}{' '}
+            Saved maps stay on this device. Changes apply to the next network request.
+          </p>
+          <div className="row wrap">
+            <button
+              type="button"
+              className="primary"
+              disabled={saving || saved || (!view.source.direct && !view.hasDefault && !view.source.proxyUrl.trim())}
+              onClick={() => void save()}
+            >
+              {saving ? 'Saving…' : 'Save map source'}
+            </button>
+            {saved && <span role="status">Saved</span>}
+          </div>
+        </>
+      ) : null}
+      {error && (
+        <div role="alert" className="error">
+          {error}
+        </div>
+      )}
+    </section>
   )
 }
 
@@ -631,6 +725,7 @@ export function SettingsScreen(): React.JSX.Element {
       </section>
 
       <GearsCard />
+      <OverpassCard />
 
       <section className="card">
         <h2>Virtual world</h2>

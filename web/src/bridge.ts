@@ -38,7 +38,22 @@ function on<T>(event: string, cb: (payload: T) => void): () => void {
   return () => void pending.then((unlisten) => unlisten())
 }
 
+export interface OverpassSource {
+  direct: boolean
+  proxyUrl: string
+}
+
+export interface OverpassView {
+  source: OverpassSource
+  managed: boolean
+  hasDefault: boolean
+}
+
 export const api = {
+  overpass: {
+    get: () => invoke<OverpassView>('overpass_source'),
+    save: (source: OverpassSource) => invoke<void>('save_overpass_source', { source })
+  },
   kv: {
     get: <T>(name: string) => invoke<T | null>('kv_get', { name }),
     set: (name: string, value: unknown) => invoke<void>('kv_set', { name, value }),

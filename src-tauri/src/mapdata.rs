@@ -21,7 +21,7 @@ use crate::store::Store;
 mod overpass;
 mod reuse;
 mod tiles;
-pub use overpass::{clear_shared, overpass_first};
+pub use overpass::{clear_shared, overpass_first, save_source, source_view, Source, SourceView};
 pub use reuse::reuse_for_import;
 
 const VECTOR_TILES: &str = "https://vector.openstreetmap.org/shortbread_v1";
@@ -309,20 +309,11 @@ impl<T> StretchBatch<T> {
     }
 }
 
-async fn fetch_stretches<T>(
-    layer: &str,
-    http: &reqwest::Client,
-    store: &Store,
-    (n, step): (usize, usize),
-    pending: &[usize],
-    query: impl Fn(usize, usize) -> String,
-    parse: fn(&str) -> Result<T, String>,
-) -> StretchBatch<T> {
+async fn fetch_stretches<T>(layer: &str, store: &Store, (n, step): (usize, usize), pending: &[usize], query: impl Fn(usize, usize) -> String, parse: fn(&str) -> Result<T, String>) -> StretchBatch<T> {
     let mut batch = StretchBatch::new(n, step, pending);
     if std::env::var_os("VP_SKIP_OVERPASS").is_some() || batch.pending.is_empty() {
         return batch;
     }
-    let mut providers = overpass::Providers::configured();
     // Try all shared hits first, even if a missing stretch would stall the network.
     let mut missing = Vec::new();
     for &from in &batch.pending {
@@ -334,6 +325,13 @@ async fn fetch_stretches<T>(
         }
     }
     batch.pending = missing;
+    if batch.pending.is_empty() {
+        return batch;
+    }
+    let (Ok(mut providers), Ok(http)) = (overpass::Providers::configured(store), overpass::http()) else {
+        crate::diag::event("map", "Overpass source unavailable. Check the map settings.");
+        return batch;
+    };
     // Keep progress outside the timed future so cancellation cannot discard good replies.
     let requests = async {
         while let Some(&from) = batch.pending.first() {
@@ -480,7 +478,7 @@ pub async fn load(http: &reqwest::Client, store: &Store, route_id: &str, route: 
     let (overpass, tiles, surfaces) = tokio::join!(
         async {
             if need_buildings {
-                Some(fetch_stretches("buildings", http, store, (route.n, step), building_pending, |a, b| overpass_query(route, a, b, RADIUS_M, SPACING_M), parse_overpass).await)
+                Some(fetch_stretches("buildings", store, (route.n, step), building_pending, |a, b| overpass_query(route, a, b, RADIUS_M, SPACING_M), parse_overpass).await)
             } else {
                 None
             }
@@ -488,7 +486,7 @@ pub async fn load(http: &reqwest::Client, store: &Store, route_id: &str, route: 
         tiles::fetch(http, &requested),
         async {
             if need_surfaces {
-                Some(fetch_stretches("ways", http, store, (route.n, step), way_pending, |a, b| way_query(route, a, b, SURFACE_RADIUS_M, SURFACE_SPACING_M), parse_way_details).await)
+                Some(fetch_stretches("ways", store, (route.n, step), way_pending, |a, b| way_query(route, a, b, SURFACE_RADIUS_M, SURFACE_SPACING_M), parse_way_details).await)
             } else {
                 None
             }

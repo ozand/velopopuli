@@ -144,6 +144,8 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            commands::overpass_source,
+            commands::save_overpass_source,
             commands::kv_get,
             commands::kv_set,
             commands::diag_report,
